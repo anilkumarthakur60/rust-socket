@@ -1,0 +1,40 @@
+# ── Rust ──────────────────────────────────────────────────────────────────────
+target/
+# Cargo.lock is intentionally committed for binaries (reproducible builds).
+# Remove this line only if you publish this crate as a library.
+
+# ── Secrets / local config ────────────────────────────────────────────────────
+.env
+# Keep .env.example tracked (no real secrets)
+!.env.example
+
+# config.json contains app keys/secrets — keep it local.
+# Commit config.example.json instead.
+config.json
+!config.example.json
+
+# ── Debug / profiling artifacts ───────────────────────────────────────────────
+*.pdb
+*.dSYM/
+perf.data
+perf.data.old
+flamegraph.svg
+*.profdata
+*.profraw
+
+# ── macOS ─────────────────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ── Editors ───────────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.helix/
+
+# ── OS / misc ─────────────────────────────────────────────────────────────────
+Thumbs.db
+*.log
