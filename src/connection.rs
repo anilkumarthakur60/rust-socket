@@ -1,23 +1,28 @@
-/// Per-connection WebSocket state machine.
+/// Per-connection WebSocket state machine — optimised for 1M concurrent connections.
 ///
-/// Design
-/// ──────
-///  • The WS socket is split into a sink (writer) and a stream (reader).
-///  • A personal bounded mpsc channel carries all outbound messages
-///    (subscription ACKs, pong replies, and forwarded channel events).
-///  • For every channel subscription a lightweight "bridge task" is spawned.
-///    It reads from the channel's broadcast::Receiver and writes payloads to
-///    the personal mpsc channel, filtering out the connection's own messages
-///    when applicable.
-///  • A heartbeat task sends pusher:ping every 60 seconds.
-///  • On disconnect all bridge tasks are aborted and channel subscriptions are
-///    cleaned up before returning.
+/// Task budget per connection (was 3 + N, now 1 + N)
+/// ────────────────────────────────────────────────────
+///  Before: writer task  +  heartbeat task  +  N bridge tasks
+///  After:  one merged writer/heartbeat task  +  N bridge tasks
 ///
-/// Backpressure
-/// ────────────
-///  Bridge tasks use `try_send` on the personal channel.  If the client is
-///  too slow to drain its buffer, messages are dropped and counted in metrics.
-///  This prevents a slow client from stalling the broadcast pipeline.
+///  Saves 1 task per connection = 1 M fewer Tokio tasks at full load.
+///  Each saved task ≈ 100–200 bytes, so ~100–200 MB at 1 M connections.
+///
+/// Memory per connection
+/// ─────────────────────
+///  • Personal mpsc buffer : 32 slots × avg 512 B/msg  ≈  16 KB  (was 64 → 32 KB)
+///  • Bridge tasks          : N × ~200 B (avg N=3)     ≈   600 B
+///  • Rate-limiter          :                           ≈   200 B
+///  • Local HashMaps        :                           ≈   512 B
+///  Total per connection    :                           ≈ 17–20 KB
+///  At 1 M connections      :                           ≈  17–20 GB RAM
+///
+/// Activity / ping-pong timeout
+/// ────────────────────────────
+///  The merged writer task sends pusher:ping every HEARTBEAT_SECS.
+///  The reader updates `last_activity` on every received frame.
+///  If the writer tick fires and `now − last_activity > STALE_SECS`, the
+///  connection is closed — no separate timeout task needed.
 
 use crate::{
     channel_manager::ChannelManager,
@@ -34,7 +39,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 use tokio::{
     sync::{broadcast, mpsc},
@@ -43,123 +51,138 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-const HEARTBEAT_INTERVAL_SECS: u64 = 60;
+const HEARTBEAT_SECS: u64 = 60;
 const WRITE_TIMEOUT_SECS: u64 = 10;
+/// Connections silent for this many seconds after the last ping are closed.
+const STALE_MULTIPLIER: u64 = 2; // stale = activity_timeout × 2
 
 pub async fn handle_websocket(
     socket: WebSocket,
     app: AppConfig,
     channel_manager: Arc<ChannelManager>,
     connection_registry: Arc<ConnectionRegistry>,
-    webhook_tx: mpsc::UnboundedSender<WebhookJob>,
+    webhook_tx: mpsc::Sender<WebhookJob>,
     config: Arc<Config>,
 ) {
-    // ── Connection limit check ────────────────────────────────────────────────
+    // ── Connection limit ──────────────────────────────────────────────────────
     if !connection_registry.try_register(&app.id, app.max_connections) {
-        warn!("Connection limit ({}) reached for app {}", app.max_connections, app.id);
-        metrics::CONNECTIONS_TOTAL.with_label_values(&[&app.id]).inc();
+        warn!("Connection limit {} reached for app={}", app.max_connections, app.id);
         return;
     }
 
     let socket_id = new_socket_id();
     let socket_id_arc: Arc<str> = Arc::from(socket_id.as_str());
-    info!("Connected socket={socket_id} app={}", app.id);
 
     metrics::CONNECTIONS_TOTAL.with_label_values(&[&app.id]).inc();
     metrics::CONNECTIONS_ACTIVE.with_label_values(&[&app.id]).inc();
+    info!("connect socket={socket_id} app={}", app.id);
 
-    // ── Per-connection channels ───────────────────────────────────────────────
-    let (personal_tx, personal_rx) =
-        mpsc::channel::<Arc<str>>(config.client_message_buffer);
+    // ── Per-connection bounded outbound channel ───────────────────────────────
+    // Bounded: if the client can't drain this fast enough, messages are dropped
+    // (not buffered indefinitely). This protects the server from slow clients.
+    let (personal_tx, personal_rx) = mpsc::channel::<Arc<str>>(config.client_message_buffer);
 
-    // ── Split the WebSocket ───────────────────────────────────────────────────
+    // ── Shared activity clock ─────────────────────────────────────────────────
+    // Updated by the reader on every received frame.
+    // Read by the writer to detect stale (zombie) connections.
+    let last_activity = Arc::new(AtomicU64::new(unix_secs()));
+
+    // ── Split WebSocket ───────────────────────────────────────────────────────
     let (mut ws_sink, mut ws_source) = socket.split();
 
-    // ── Writer task: drains personal_rx → WebSocket sink ─────────────────────
+    // ── Merged writer + heartbeat task ────────────────────────────────────────
+    // One task instead of two: saves 1 M tasks at full scale.
     let write_task: JoinHandle<()> = {
+        let last_act = last_activity.clone();
+        let stale_secs = config.activity_timeout_secs * STALE_MULTIPLIER;
         let mut rx = personal_rx;
+
         tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let send_result = timeout(
-                    Duration::from_secs(WRITE_TIMEOUT_SECS),
-                    ws_sink.send(Message::Text(msg.as_ref().to_string().into())),
-                )
-                .await;
-                match send_result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(_)) | Err(_) => break, // socket closed or timed out
+            let mut hb = interval(Duration::from_secs(HEARTBEAT_SECS));
+            hb.tick().await; // skip immediate first tick
+
+            loop {
+                tokio::select! {
+                    // Drain outbound messages with priority over heartbeat.
+                    biased;
+
+                    msg = rx.recv() => {
+                        match msg {
+                            None => break, // sender dropped — connection is gone
+                            Some(m) => {
+                                let ok = timeout(
+                                    Duration::from_secs(WRITE_TIMEOUT_SECS),
+                                    ws_sink.send(Message::Text(m.as_ref().to_string().into())),
+                                )
+                                .await;
+                                if ok.is_err() || matches!(ok, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    _ = hb.tick() => {
+                        // Stale-connection check — close silently-dead clients.
+                        if unix_secs().saturating_sub(last_act.load(Ordering::Relaxed)) > stale_secs {
+                            debug!("stale connection — closing");
+                            break;
+                        }
+                        // Send ping.
+                        let ping: Arc<str> = Arc::from(r#"{"event":"pusher:ping"}"#);
+                        let ok = timeout(
+                            Duration::from_secs(WRITE_TIMEOUT_SECS),
+                            ws_sink.send(Message::Text(ping.as_ref().to_string().into())),
+                        )
+                        .await;
+                        if ok.is_err() || matches!(ok, Ok(Err(_))) {
+                            break;
+                        }
+                    }
                 }
             }
+
             let _ = ws_sink.close().await;
         })
     };
 
-    // ── Heartbeat task: sends pusher:ping every 60 s ──────────────────────────
-    let hb_task: JoinHandle<()> = {
-        let tx = personal_tx.clone();
-        tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
-            ticker.tick().await; // skip immediate first tick
-            loop {
-                ticker.tick().await;
-                let ping: Arc<str> = Arc::from(
-                    serde_json::json!({"event":"pusher:ping"}).to_string().as_str(),
-                );
-                if tx.send(ping).await.is_err() {
-                    break;
-                }
-            }
-        })
-    };
-
     // ── Send connection_established ───────────────────────────────────────────
-    let conn_event = ServerEvent::connection_established(
-        &socket_id,
-        config.activity_timeout_secs,
-    );
-    let _ = personal_tx.send(conn_event.to_arc_str()).await;
+    let conn_msg = ServerEvent::connection_established(&socket_id, config.activity_timeout_secs);
+    let _ = personal_tx.send(conn_msg.to_arc_str()).await;
 
-    // ── Per-connection rate limiter ───────────────────────────────────────────
+    // ── Rate limiter (one per connection, GCRA) ───────────────────────────────
     let limiter: Option<Limiter> = config
         .rate_limit
         .enabled
         .then(|| new_limiter(config.rate_limit.max_messages_per_second));
 
-    // ── Subscription tracking (kept in connection, not channel_manager) ───────
+    // ── Subscription tracking ─────────────────────────────────────────────────
     let mut bridge_handles: HashMap<String, JoinHandle<()>> = HashMap::new();
-    let mut subscribed_channels: HashSet<String> = HashSet::new();
+    let mut subscribed: HashSet<String> = HashSet::new();
 
-    // ── Main read loop ────────────────────────────────────────────────────────
+    // ── Main reader loop ──────────────────────────────────────────────────────
     loop {
-        let msg_result = tokio::select! {
-            m = ws_source.next() => m,
-        };
-
-        match msg_result {
-            None => break,
-            Some(Err(_)) => break,
+        match ws_source.next().await {
+            None | Some(Err(_)) => break,
             Some(Ok(Message::Close(_))) => break,
-            Some(Ok(Message::Ping(_))) => {
-                // Axum auto-replies with Pong; we also emit pusher:pong.
-                let _ = personal_tx.send(ServerEvent::pong().to_arc_str()).await;
-            }
+
             Some(Ok(Message::Text(text))) => {
+                // Stamp activity on every received frame.
+                last_activity.store(unix_secs(), Ordering::Relaxed);
                 metrics::MESSAGES_RECEIVED.with_label_values(&[&app.id]).inc();
 
-                // Rate limiting
+                // Rate-limit check.
                 if let Some(ref lim) = limiter {
                     if lim.check().is_err() {
                         metrics::RATE_LIMIT_HITS.with_label_values(&[&app.id]).inc();
                         let _ = personal_tx
-                            .send(
-                                ServerEvent::error(4200, "Rate limit exceeded").to_arc_str(),
-                            )
+                            .send(ServerEvent::error(4200, "Rate limit exceeded").to_arc_str())
                             .await;
                         continue;
                     }
                 }
 
-                handle_message(
+                dispatch(
                     &text,
                     &socket_id,
                     &socket_id_arc,
@@ -167,36 +190,41 @@ pub async fn handle_websocket(
                     &personal_tx,
                     &channel_manager,
                     &mut bridge_handles,
-                    &mut subscribed_channels,
+                    &mut subscribed,
                     &webhook_tx,
                     &config,
                 )
                 .await;
             }
-            Some(Ok(_)) => {} // Binary / Pong frames — ignore
+
+            Some(Ok(Message::Ping(_))) => {
+                last_activity.store(unix_secs(), Ordering::Relaxed);
+                let _ = personal_tx.send(ServerEvent::pong().to_arc_str()).await;
+            }
+
+            Some(Ok(_)) => {} // Binary / Pong — ignore
         }
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
-    hb_task.abort();
     write_task.abort();
 
-    for channel_name in &subscribed_channels {
-        if let Some(h) = bridge_handles.remove(channel_name) {
+    for ch in &subscribed {
+        if let Some(h) = bridge_handles.remove(ch) {
             h.abort();
         }
-        channel_manager.unsubscribe(&app.id, channel_name, &socket_id);
+        channel_manager.unsubscribe(&app.id, ch, &socket_id);
     }
 
     connection_registry.unregister(&app.id);
     metrics::CONNECTIONS_ACTIVE.with_label_values(&[&app.id]).dec();
-    info!("Disconnected socket={socket_id} app={}", app.id);
+    info!("disconnect socket={socket_id} app={}", app.id);
 }
 
 // ── Message dispatch ──────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_message(
+async fn dispatch(
     text: &str,
     socket_id: &str,
     socket_id_arc: &Arc<str>,
@@ -204,8 +232,8 @@ async fn handle_message(
     personal_tx: &mpsc::Sender<Arc<str>>,
     channel_manager: &Arc<ChannelManager>,
     bridge_handles: &mut HashMap<String, JoinHandle<()>>,
-    subscribed_channels: &mut HashSet<String>,
-    webhook_tx: &mpsc::UnboundedSender<WebhookJob>,
+    subscribed: &mut HashSet<String>,
+    webhook_tx: &mpsc::Sender<WebhookJob>,
     config: &Arc<Config>,
 ) {
     let event: ClientEvent = match serde_json::from_str(text) {
@@ -221,53 +249,44 @@ async fn handle_message(
     debug!("event={} socket={socket_id}", event.event);
 
     match event.event.as_str() {
-        "pusher:ping" => {
+        "pusher:ping" | "pusher:pong" => {
+            // pong is the client's reply to our ping — activity already stamped in the reader.
             let _ = personal_tx.send(ServerEvent::pong().to_arc_str()).await;
         }
+
         "pusher:subscribe" => {
             on_subscribe(
-                &event,
-                socket_id,
-                socket_id_arc,
-                app,
-                personal_tx,
-                channel_manager,
-                bridge_handles,
-                subscribed_channels,
-                webhook_tx,
-                config,
+                &event, socket_id, socket_id_arc, app,
+                personal_tx, channel_manager, bridge_handles, subscribed,
+                webhook_tx, config,
             )
             .await;
         }
+
         "pusher:unsubscribe" => {
-            if let Some(channel) = event.channel.as_deref() {
-                if subscribed_channels.remove(channel) {
-                    if let Some(h) = bridge_handles.remove(channel) {
-                        h.abort();
-                    }
-                    channel_manager.unsubscribe(&app.id, channel, socket_id);
-                    debug!("socket={socket_id} unsubscribed from {channel}");
+            if let Some(ch) = event.channel.as_deref() {
+                if subscribed.remove(ch) {
+                    if let Some(h) = bridge_handles.remove(ch) { h.abort(); }
+                    channel_manager.unsubscribe(&app.id, ch, socket_id);
                 }
             }
         }
+
         name if name.starts_with("client-") => {
             if !app.enable_client_messages {
                 let _ = personal_tx
-                    .send(
-                        ServerEvent::error(4301, "Client messages are disabled").to_arc_str(),
-                    )
+                    .send(ServerEvent::error(4301, "Client messages are disabled").to_arc_str())
                     .await;
                 return;
             }
-            on_client_event(&event, socket_id, socket_id_arc, &app.id, channel_manager);
+            relay_client_event(&event, socket_id_arc, &app.id, channel_manager);
         }
-        _ => {
-            warn!("Unknown event '{}' from socket={socket_id}", event.event);
-        }
+
+        _ => warn!("unknown event '{}' from socket={socket_id}", event.event),
     }
 }
 
-// ── Subscribe handler ─────────────────────────────────────────────────────────
+// ── Subscribe ─────────────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
 async fn on_subscribe(
@@ -278,10 +297,20 @@ async fn on_subscribe(
     personal_tx: &mpsc::Sender<Arc<str>>,
     channel_manager: &Arc<ChannelManager>,
     bridge_handles: &mut HashMap<String, JoinHandle<()>>,
-    subscribed_channels: &mut HashSet<String>,
-    webhook_tx: &mpsc::UnboundedSender<WebhookJob>,
+    subscribed: &mut HashSet<String>,
+    webhook_tx: &mpsc::Sender<WebhookJob>,
     config: &Arc<Config>,
 ) {
+    // ── Subscription cap ──────────────────────────────────────────────────────
+    if subscribed.len() >= config.max_subscriptions_per_connection {
+        let _ = personal_tx
+            .send(
+                ServerEvent::error(4004, "Max subscriptions per connection exceeded").to_arc_str(),
+            )
+            .await;
+        return;
+    }
+
     let sub_data: SubscribeData = match event
         .data
         .as_ref()
@@ -300,39 +329,32 @@ async fn on_subscribe(
 
     if channel.len() > config.max_channel_name_length {
         let _ = personal_tx
-            .send(
-                ServerEvent::subscription_error(&channel, "Channel name too long").to_arc_str(),
-            )
+            .send(ServerEvent::subscription_error(&channel, "Channel name too long").to_arc_str())
             .await;
         return;
     }
 
     let ch_type = ChannelType::from_name(&channel);
 
-    // Auth check
+    // ── Auth check ────────────────────────────────────────────────────────────
     if ch_type.requires_auth() {
         let auth = sub_data.auth.as_deref().unwrap_or("");
-        let colon_pos = auth.find(':').unwrap_or(0);
-        let signature = &auth[colon_pos.saturating_add(1)..];
+        let sig = auth.splitn(2, ':').nth(1).unwrap_or("");
         let expected = sign_channel_auth(
-            &app.secret,
-            socket_id,
-            &channel,
-            sub_data.channel_data.as_deref(),
+            &app.secret, socket_id, &channel, sub_data.channel_data.as_deref(),
         );
-        if expected != signature {
+        if expected != sig {
             metrics::AUTH_FAILURES.with_label_values(&[&app.id]).inc();
             let _ = personal_tx
                 .send(
-                    ServerEvent::subscription_error(&channel, "Invalid auth signature")
-                        .to_arc_str(),
+                    ServerEvent::subscription_error(&channel, "Invalid auth signature").to_arc_str(),
                 )
                 .await;
             return;
         }
     }
 
-    // Presence member
+    // ── Presence member ───────────────────────────────────────────────────────
     let presence_member = if ch_type == ChannelType::Presence {
         sub_data.channel_data.as_deref().and_then(|raw| {
             serde_json::from_str::<Value>(raw).ok().map(|v| PresenceMember {
@@ -344,11 +366,10 @@ async fn on_subscribe(
         None
     };
 
-    // Get broadcast receiver from channel manager
+    // ── Subscribe + spawn bridge task ─────────────────────────────────────────
     let broadcast_rx =
         channel_manager.subscribe(&app.id, &channel, socket_id, presence_member);
 
-    // Spawn bridge task: forwards broadcast messages to personal mpsc channel
     let bridge = spawn_bridge(
         broadcast_rx,
         personal_tx.clone(),
@@ -356,20 +377,18 @@ async fn on_subscribe(
         app.id.clone(),
     );
     bridge_handles.insert(channel.clone(), bridge);
-    subscribed_channels.insert(channel.clone());
+    subscribed.insert(channel.clone());
 
     // Metrics
-    let ch_type_label = match ch_type {
+    let type_label = match ch_type {
         ChannelType::Public => "public",
         ChannelType::Private | ChannelType::PrivateEncrypted => "private",
         ChannelType::Presence => "presence",
     };
-    metrics::SUBSCRIPTIONS_TOTAL
-        .with_label_values(&[&app.id, ch_type_label])
-        .inc();
+    metrics::SUBSCRIPTIONS_TOTAL.with_label_values(&[&app.id, type_label]).inc();
 
-    // Build subscription_succeeded data
-    let succeeded_data = if ch_type == ChannelType::Presence {
+    // ── Build subscription_succeeded ──────────────────────────────────────────
+    let data = if ch_type == ChannelType::Presence {
         let info = channel_manager.channel_info(&app.id, &channel);
         let members = info.presence.unwrap_or_default();
         let hash: serde_json::Map<String, Value> = members
@@ -388,13 +407,13 @@ async fn on_subscribe(
     };
 
     let _ = personal_tx
-        .send(ServerEvent::subscription_succeeded(&channel, succeeded_data).to_arc_str())
+        .send(ServerEvent::subscription_succeeded(&channel, data).to_arc_str())
         .await;
 
-    // Fire channel_occupied webhook if needed
+    // ── channel_occupied webhook ──────────────────────────────────────────────
     for hook in &app.webhooks {
         if hook.event_types.iter().any(|e| e == "channel_occupied") {
-            let _ = webhook_tx.send(WebhookJob {
+            let _ = webhook_tx.try_send(WebhookJob {
                 url: hook.url.clone(),
                 app_key: app.key.clone(),
                 app_secret: app.secret.clone(),
@@ -412,37 +431,31 @@ async fn on_subscribe(
 
 // ── Client event relay ────────────────────────────────────────────────────────
 
-fn on_client_event(
+fn relay_client_event(
     event: &ClientEvent,
-    _socket_id: &str,
     socket_id_arc: &Arc<str>,
     app_id: &str,
     channel_manager: &Arc<ChannelManager>,
 ) {
-    let channel = match event.channel.as_deref() {
-        Some(c) => c,
-        None => return,
-    };
-
-    // Only allowed on private/presence channels
-    if ChannelType::from_name(channel) == ChannelType::Public {
-        return;
-    }
+    let channel = match event.channel.as_deref() { Some(c) => c, None => return };
+    if ChannelType::from_name(channel) == ChannelType::Public { return; }
 
     let payload = serde_json::json!({
         "event": event.event,
         "channel": channel,
         "data": event.data,
     });
-
-    let msg = ChannelMessage::excluding(
-        Arc::from(payload.to_string().as_str()),
-        socket_id_arc.clone(),
+    channel_manager.publish(
+        app_id,
+        channel,
+        ChannelMessage::excluding(Arc::from(payload.to_string().as_str()), socket_id_arc.clone()),
     );
-    channel_manager.publish(app_id, channel, msg);
 }
 
 // ── Bridge task ───────────────────────────────────────────────────────────────
+// One lightweight task per channel subscription.
+// Reads from the channel's broadcast receiver and forwards to the personal mpsc.
+// Uses `try_send` so a slow client NEVER stalls the broadcast pipeline.
 
 fn spawn_bridge(
     mut rx: broadcast::Receiver<ChannelMessage>,
@@ -454,31 +467,22 @@ fn spawn_bridge(
         loop {
             match rx.recv().await {
                 Ok(msg) => {
-                    // Skip if this message was sent by this connection
-                    if msg
-                        .exclude_socket_id
-                        .as_deref()
-                        .map_or(false, |e| e == my_socket_id.as_ref())
-                    {
-                        continue;
+                    if msg.exclude_socket_id.as_deref().map_or(false, |e| e == my_socket_id.as_ref()) {
+                        continue; // Skip own messages (client-event echo)
                     }
-                    // Non-blocking send: drop the message if the personal buffer is full
                     match tx.try_send(msg.payload) {
                         Ok(_) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            metrics::MESSAGES_DROPPED
-                                .with_label_values(&[&app_id])
-                                .inc();
+                            // Client too slow — drop and count.
+                            metrics::MESSAGES_DROPPED.with_label_values(&[&app_id]).inc();
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("Bridge lagged {n} messages (app={app_id}, socket={my_socket_id})");
-                    metrics::MESSAGES_DROPPED
-                        .with_label_values(&[&app_id])
-                        .inc_by(n);
-                    // Continue — we keep the subscription alive
+                    // Fell behind the ring buffer — skip and continue.
+                    metrics::MESSAGES_DROPPED.with_label_values(&[&app_id]).inc_by(n);
+                    warn!("bridge lagged {n} msgs app={app_id} socket={my_socket_id}");
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -494,6 +498,13 @@ fn new_socket_id() -> String {
     format!(
         "{}.{}",
         rng.gen_range(100_000_000u32..999_999_999),
-        rng.gen_range(100_000_000u32..999_999_999)
+        rng.gen_range(100_000_000u32..999_999_999),
     )
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }

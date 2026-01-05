@@ -17,7 +17,7 @@ pub struct AppState {
     pub app_manager: Arc<AppManager>,
     pub channel_manager: Arc<ChannelManager>,
     pub connection_registry: Arc<ConnectionRegistry>,
-    pub webhook_tx: mpsc::UnboundedSender<WebhookJob>,
+    pub webhook_tx: mpsc::Sender<WebhookJob>,
     pub config: Arc<Config>,
     pub redis: Option<Arc<crate::redis_adapter::RedisAdapter>>,
 }

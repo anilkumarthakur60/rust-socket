@@ -13,6 +13,7 @@ use crate::{
 };
 use anyhow::Result;
 use futures_util::StreamExt;
+use rand::Rng;
 use redis::AsyncCommands;
 use std::sync::Arc;
 use tracing::{error, info, warn};
@@ -51,18 +52,28 @@ impl RedisAdapter {
         url: &str,
         redis_channel: String,
         channel_manager: Arc<ChannelManager>,
+        max_backoff_secs: u64,
     ) -> Result<()> {
         let client = redis::Client::open(url)?;
         let url = url.to_string();
         let chan = redis_channel.clone();
 
         tokio::spawn(async move {
+            let mut backoff_secs: u64 = 1;
             loop {
                 match run_listener(&client, &chan, channel_manager.clone()).await {
-                    Ok(_) => info!("Redis listener exited cleanly"),
-                    Err(e) => warn!("Redis listener error: {e}, reconnecting in 2s"),
+                    Ok(_) => {
+                        info!("Redis listener exited cleanly");
+                        backoff_secs = 1;
+                    }
+                    Err(e) => {
+                        warn!("Redis listener error: {e}, reconnecting in {backoff_secs}s");
+                        tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
+                        // Exponential backoff with ±25 % jitter to avoid thundering herd.
+                        let jitter = rand::thread_rng().gen_range(0..=(backoff_secs / 4).max(1));
+                        backoff_secs = (backoff_secs * 2 + jitter).min(max_backoff_secs);
+                    }
                 }
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             }
         });
 

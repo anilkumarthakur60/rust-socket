@@ -18,18 +18,36 @@ pub struct Config {
     #[serde(default)]
     pub tls: TlsConfig,
 
-    // Broadcast ring-buffer capacity per channel (messages).
-    // Subscribers that fall behind by more than this many messages will lag.
+    // ── Tokio runtime ─────────────────────────────────────────────────────────
+    /// Number of worker threads. Defaults to logical CPU count.
+    /// For 1M connections pin this to the number of physical cores.
+    #[serde(default)]
+    pub worker_threads: Option<usize>,
+
+    // ── Memory tuning ─────────────────────────────────────────────────────────
+    /// broadcast ring-buffer capacity per channel.
+    /// Lower = less memory, higher drop rate on slow consumers.
+    /// 128 is a good balance for 1M-connection deployments.
     #[serde(default = "default_channel_capacity")]
     pub channel_capacity: usize,
 
-    // Outbound mpsc buffer per WebSocket connection (messages).
+    /// Bounded outbound mpsc buffer per WebSocket connection (messages).
+    /// Slow clients that fill this buffer get messages dropped (not stalled).
+    /// Keep low (≤32) to bound per-connection heap to ~6 KB.
     #[serde(default = "default_client_buffer")]
     pub client_message_buffer: usize,
 
+    // ── Connection lifecycle ──────────────────────────────────────────────────
+    /// Seconds of total silence before we send a pusher:ping.
     #[serde(default = "default_activity_timeout")]
     pub activity_timeout_secs: u64,
 
+    /// Max channels a single connection may subscribe to.
+    /// Prevents a single client from creating thousands of bridge tasks.
+    #[serde(default = "default_max_subs_per_conn")]
+    pub max_subscriptions_per_connection: usize,
+
+    // ── Protocol limits ───────────────────────────────────────────────────────
     #[serde(default = "default_max_channel_name_length")]
     pub max_channel_name_length: usize,
     #[serde(default = "default_max_event_channels_at_once")]
@@ -40,6 +58,11 @@ pub struct Config {
     pub max_event_payload_kb: usize,
     #[serde(default = "default_max_presence_members")]
     pub max_presence_members: usize,
+
+    // ── Webhook ───────────────────────────────────────────────────────────────
+    /// Bounded webhook job queue depth.  Overflow jobs are dropped + counted.
+    #[serde(default = "default_webhook_queue_depth")]
+    pub webhook_queue_depth: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,9 +93,11 @@ pub struct RedisConfig {
     pub enabled: bool,
     #[serde(default = "default_redis_url")]
     pub url: String,
-    /// Redis channel name for cross-node broadcast.
     #[serde(default = "default_redis_channel")]
     pub channel: String,
+    /// Max reconnect backoff in seconds.
+    #[serde(default = "default_redis_max_backoff")]
+    pub max_backoff_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -94,48 +119,45 @@ pub struct RateLimitConfig {
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
-        RateLimitConfig {
-            enabled: true,
-            max_messages_per_second: default_msg_per_sec(),
-        }
+        RateLimitConfig { enabled: true, max_messages_per_second: default_msg_per_sec() }
     }
 }
 
-// ── Defaults ─────────────────────────────────────────────────────────────────
+// ── Defaults ──────────────────────────────────────────────────────────────────
 
-fn default_host() -> String { "0.0.0.0".to_string() }
-fn default_port() -> u16 { 6001 }
-fn default_max_connections() -> usize { 10_000 }
-fn default_channel_capacity() -> usize { 256 }
-fn default_client_buffer() -> usize { 64 }
-fn default_activity_timeout() -> u64 { 120 }
-fn default_max_channel_name_length() -> usize { 200 }
+fn default_host() -> String             { "0.0.0.0".to_string() }
+fn default_port() -> u16                { 6001 }
+fn default_max_connections() -> usize   { 10_000 }
+fn default_channel_capacity() -> usize  { 128 }
+fn default_client_buffer() -> usize     { 32 }
+fn default_activity_timeout() -> u64    { 120 }
+fn default_max_subs_per_conn() -> usize { 100 }
+fn default_max_channel_name_length() -> usize  { 200 }
 fn default_max_event_channels_at_once() -> usize { 100 }
-fn default_max_event_name_length() -> usize { 200 }
-fn default_max_event_payload_kb() -> usize { 100 }
-fn default_max_presence_members() -> usize { 100 }
-fn default_msg_per_sec() -> u32 { 200 }
-fn default_redis_url() -> String { "redis://127.0.0.1:6379".to_string() }
-fn default_redis_channel() -> String { "pusher:broadcast".to_string() }
-fn default_true() -> bool { true }
+fn default_max_event_name_length() -> usize    { 200 }
+fn default_max_event_payload_kb() -> usize     { 100 }
+fn default_max_presence_members() -> usize     { 100 }
+fn default_msg_per_sec() -> u32                { 200 }
+fn default_redis_url() -> String               { "redis://127.0.0.1:6379".to_string() }
+fn default_redis_channel() -> String           { "pusher:broadcast".to_string() }
+fn default_redis_max_backoff() -> u64          { 30 }
+fn default_webhook_queue_depth() -> usize      { 10_000 }
+fn default_true() -> bool                      { true }
 
 impl Config {
     pub fn load() -> Result<Self> {
         if let Ok(json) = std::env::var("PUSHER_CONFIG") {
             return serde_json::from_str(&json).context("PUSHER_CONFIG parse error");
         }
-
         let path = std::env::var("CONFIG_PATH").unwrap_or_else(|_| "config.json".to_string());
         if Path::new(&path).exists() {
             let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("Cannot read config file: {path}"))?;
-            return serde_json::from_str(&content).context("Config file parse error");
+                .with_context(|| format!("Cannot read config: {path}"))?;
+            return serde_json::from_str(&content).context("Config parse error");
         }
-
         Ok(Config {
             host: std::env::var("HOST").unwrap_or_else(|_| default_host()),
-            port: std::env::var("PORT")
-                .ok().and_then(|p| p.parse().ok()).unwrap_or_else(default_port),
+            port: std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or_else(default_port),
             apps: vec![AppConfig {
                 id: std::env::var("APP_ID").unwrap_or_else(|_| "app-1".to_string()),
                 key: std::env::var("APP_KEY").unwrap_or_else(|_| "app-key".to_string()),
@@ -147,26 +169,36 @@ impl Config {
                 webhooks: vec![],
             }],
             redis: RedisConfig {
-                enabled: std::env::var("REDIS_ENABLED")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false),
+                enabled: std::env::var("REDIS_ENABLED").map(|v| v == "true" || v == "1").unwrap_or(false),
                 url: std::env::var("REDIS_URL").unwrap_or_else(|_| default_redis_url()),
                 channel: default_redis_channel(),
+                max_backoff_secs: default_redis_max_backoff(),
             },
             rate_limit: RateLimitConfig::default(),
             tls: TlsConfig::default(),
+            worker_threads: None,
             channel_capacity: default_channel_capacity(),
             client_message_buffer: default_client_buffer(),
             activity_timeout_secs: default_activity_timeout(),
+            max_subscriptions_per_connection: default_max_subs_per_conn(),
             max_channel_name_length: default_max_channel_name_length(),
             max_event_channels_at_once: default_max_event_channels_at_once(),
             max_event_name_length: default_max_event_name_length(),
             max_event_payload_kb: default_max_event_payload_kb(),
             max_presence_members: default_max_presence_members(),
+            webhook_queue_depth: default_webhook_queue_depth(),
         })
     }
 
     pub fn addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        self.worker_threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
     }
 }

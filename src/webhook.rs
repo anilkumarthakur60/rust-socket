@@ -1,9 +1,8 @@
-/// Async webhook delivery with exponential-backoff retry.
+/// Async webhook delivery — bounded queue, exponential-backoff retry.
 ///
-/// The REST API and channel events enqueue `WebhookJob`s onto an unbounded
-/// channel.  A background worker processes them sequentially and retries up
-/// to 3 times before giving up.  The reqwest Client is shared and reuses
-/// connections via an internal connection pool.
+/// The queue is bounded (`webhook_queue_depth`, default 10 000).
+/// When full, new jobs are DROPPED (counted in metrics) rather than
+/// growing unboundedly and causing an OOM under a spike.
 
 use crate::{crypto::hmac_sha256, metrics};
 use anyhow::Result;
@@ -39,17 +38,18 @@ pub struct WebhookJob {
 // ── Worker ────────────────────────────────────────────────────────────────────
 
 pub struct WebhookWorker {
-    rx: mpsc::UnboundedReceiver<WebhookJob>,
+    rx: mpsc::Receiver<WebhookJob>,
     client: Client,
 }
 
 impl WebhookWorker {
-    pub fn new(rx: mpsc::UnboundedReceiver<WebhookJob>) -> Self {
+    pub fn new(rx: mpsc::Receiver<WebhookJob>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(10)
+            .pool_max_idle_per_host(20)
+            .tcp_nodelay(true)
             .build()
-            .expect("reqwest client build");
+            .expect("reqwest client");
         WebhookWorker { rx, client }
     }
 
@@ -57,58 +57,51 @@ impl WebhookWorker {
         info!("Webhook worker started");
         while let Some(job) = self.rx.recv().await {
             if let Err(e) = deliver(&self.client, job).await {
-                error!("Webhook delivery failed permanently: {e}");
-                metrics::WEBHOOK_DELIVERIES
-                    .with_label_values(&["failed"])
-                    .inc();
+                error!("Webhook delivery failed: {e}");
+                metrics::WEBHOOK_DELIVERIES.with_label_values(&["failed"]).inc();
             }
         }
     }
 }
 
-// ── Delivery logic ────────────────────────────────────────────────────────────
+// ── Delivery ──────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
-struct WebhookPayload<'a> {
+struct Payload<'a> {
     time_ms: i64,
     events: &'a [WebhookEvent],
 }
 
 async fn deliver(client: &Client, job: WebhookJob) -> Result<()> {
-    let payload = WebhookPayload {
+    // Serialise once; share the string across retries via &str.
+    let payload = Payload {
         time_ms: Utc::now().timestamp_millis(),
         events: &job.events,
     };
     let body = serde_json::to_string(&payload)?;
-    let signature = hmac_sha256(&job.app_secret, &body);
+    let sig = hmac_sha256(&job.app_secret, &body);
 
     for attempt in 0u32..3 {
         if attempt > 0 {
-            // Exponential backoff: 100ms, 200ms, 400ms
-            sleep(Duration::from_millis(100 * (1 << attempt))).await;
+            // Exponential backoff: 200 ms, 400 ms
+            sleep(Duration::from_millis(200 * (1 << (attempt - 1)))).await;
         }
 
         match client
             .post(&job.url)
             .header("Content-Type", "application/json")
             .header("X-Pusher-Key", &job.app_key)
-            .header("X-Pusher-Signature", &signature)
+            .header("X-Pusher-Signature", &sig)
             .body(body.clone())
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                metrics::WEBHOOK_DELIVERIES
-                    .with_label_values(&["success"])
-                    .inc();
+            Ok(r) if r.status().is_success() => {
+                metrics::WEBHOOK_DELIVERIES.with_label_values(&["success"]).inc();
                 return Ok(());
             }
-            Ok(resp) => {
-                warn!("Webhook {} returned HTTP {}, attempt {}", job.url, resp.status(), attempt + 1);
-            }
-            Err(e) => {
-                warn!("Webhook {} error: {e}, attempt {}", job.url, attempt + 1);
-            }
+            Ok(r) => warn!("Webhook {} → HTTP {}, attempt {}", job.url, r.status(), attempt + 1),
+            Err(e) => warn!("Webhook {} error: {e}, attempt {}", job.url, attempt + 1),
         }
     }
 

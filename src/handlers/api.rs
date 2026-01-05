@@ -1,4 +1,5 @@
 use crate::{
+    channel_manager::ChannelManager,
     crypto::verify_pusher_signature,
     error::{AppError, ApiResult},
     handlers::websocket::AppState,
@@ -15,9 +16,16 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use futures_util::Stream;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tracing::info;
@@ -133,7 +141,7 @@ fn fire_broadcast_webhooks(
     for hook in &app.webhooks {
         if hook.event_types.iter().any(|e| e == "client_event") {
             for ch in channels {
-                let _ = state.webhook_tx.send(WebhookJob {
+                let _ = state.webhook_tx.try_send(WebhookJob {
                     url: hook.url.clone(),
                     app_key: app.key.clone(),
                     app_secret: app.secret.clone(),
@@ -314,14 +322,30 @@ pub async fn sse_handler(
         return Err(AppError::Unauthorized);
     }
 
+    // Each SSE connection needs a unique socket_id so presence/exclusion
+    // tracking and subscriber_count are correct across concurrent connections.
+    let socket_id = {
+        let mut rng = rand::thread_rng();
+        format!("sse-{}.{}", rng.gen::<u32>(), rng.gen::<u32>())
+    };
+
     let rx = state
         .channel_manager
-        .subscribe(&app.id, &channel_name, "sse-internal", None);
+        .subscribe(&app.id, &channel_name, &socket_id, None);
 
-    let stream = BroadcastStream::new(rx).filter_map(|result| match result {
+    let guard = SseCleanup {
+        channel_manager: state.channel_manager.clone(),
+        app_id: app.id.clone(),
+        channel_name: channel_name.clone(),
+        socket_id,
+    };
+
+    let inner = BroadcastStream::new(rx).filter_map(|result| match result {
         Ok(msg) => Some(Ok::<_, std::convert::Infallible>(Event::default().data(msg.payload.as_ref().to_string()))),
         Err(_) => None, // lagged — skip
     });
+
+    let stream = GuardedStream { inner, _guard: guard };
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
@@ -395,4 +419,36 @@ fn build_payload(event_name: &str, data: &str, channel: &str) -> String {
         "data": data,
     })
     .to_string()
+}
+
+// ── SSE lifecycle helpers ─────────────────────────────────────────────────────
+
+/// Calls channel_manager.unsubscribe when the SSE connection drops.
+struct SseCleanup {
+    channel_manager: Arc<ChannelManager>,
+    app_id: String,
+    channel_name: String,
+    socket_id: String,
+}
+
+impl Drop for SseCleanup {
+    fn drop(&mut self) {
+        self.channel_manager
+            .unsubscribe(&self.app_id, &self.channel_name, &self.socket_id);
+    }
+}
+
+/// Wraps a stream and keeps a cleanup guard alive for the stream's lifetime.
+struct GuardedStream<S> {
+    inner: S,
+    _guard: SseCleanup,
+}
+
+impl<S: Unpin> Unpin for GuardedStream<S> {}
+
+impl<S: Stream + Unpin> Stream for GuardedStream<S> {
+    type Item = S::Item;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
 }
