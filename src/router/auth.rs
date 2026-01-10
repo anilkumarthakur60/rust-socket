@@ -1,8 +1,8 @@
 use crate::{
     crypto::sign_channel_auth,
-    error::{AppError, ApiResult},
-    handlers::websocket::AppState,
+    error::{ApiResult, AppError},
     protocol::ChannelType,
+    router::state::AppState,
 };
 use axum::{extract::{Path, State}, Json};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub struct AuthRequest {
-    pub socket_id: String,
+    pub socket_id:    String,
     pub channel_name: String,
     pub channel_data: Option<String>,
 }
@@ -22,20 +22,18 @@ pub struct AuthResponse {
     pub channel_data: Option<String>,
 }
 
-/// POST /apps/{app_id}/auth
-/// Signs a channel auth token for private/presence channel subscriptions.
+/// `POST /apps/{app_id}/auth` — sign a channel auth token.
 pub async fn auth_handler(
     Path(app_id): Path<String>,
     State(state): State<Arc<AppState>>,
     Json(body): Json<AuthRequest>,
 ) -> ApiResult<Json<AuthResponse>> {
     let app = state
-        .app_manager
-        .find_by_id(&app_id)
+        .apps
+        .get_by_id(&app_id)
         .ok_or_else(|| AppError::AppNotFound(app_id.clone()))?;
 
-    let ch_type = ChannelType::from_name(&body.channel_name);
-    if !ch_type.requires_auth() {
+    if !ChannelType::from_name(&body.channel_name).requires_auth() {
         return Err(AppError::Unauthorized);
     }
 

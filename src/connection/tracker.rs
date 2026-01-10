@@ -5,24 +5,29 @@ use std::sync::{
 };
 
 /// Tracks live WebSocket connection counts per app and globally.
-/// Used to enforce per-app connection limits.
+///
+/// Used to enforce per-app `max_connections` limits without a mutex on the
+/// hot accept path — all operations use atomics.
 #[derive(Clone)]
-pub struct ConnectionRegistry {
+pub struct ConnectionTracker {
     counts: Arc<DashMap<String, Arc<AtomicUsize>>>,
-    total: Arc<AtomicUsize>,
+    total:  Arc<AtomicUsize>,
 }
 
-impl ConnectionRegistry {
-    pub fn new() -> Self {
-        ConnectionRegistry {
+impl Default for ConnectionTracker {
+    fn default() -> Self {
+        Self {
             counts: Arc::new(DashMap::new()),
-            total: Arc::new(AtomicUsize::new(0)),
+            total:  Arc::new(AtomicUsize::new(0)),
         }
     }
+}
 
-    /// Try to register a new connection for `app_id`.
-    /// Returns `true` and increments counters if `max_connections` is not exceeded.
-    /// Returns `false` (connection should be rejected) if the limit is hit.
+impl ConnectionTracker {
+    /// Atomically check and increment the connection count for `app_id`.
+    ///
+    /// Returns `true` and bumps counters when under the limit.
+    /// Returns `false` (caller should reject the connection) when at the limit.
     pub fn try_register(&self, app_id: &str, max_connections: usize) -> bool {
         let counter = self
             .counts
@@ -30,7 +35,6 @@ impl ConnectionRegistry {
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
             .clone();
 
-        // Compare-and-swap loop to atomically check + increment.
         loop {
             let current = counter.load(Ordering::Relaxed);
             if current >= max_connections {

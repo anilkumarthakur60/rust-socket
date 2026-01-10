@@ -1,0 +1,181 @@
+use crate::{
+    crypto::verify_pusher_signature,
+    error::{ApiResult, AppError},
+    metrics,
+    protocol::ChannelType,
+    pubsub::{
+        redis::RedisEnvelope,
+        webhook::{WebhookEvent, WebhookJob},
+    },
+    router::state::AppState,
+};
+use axum::{
+    extract::{Path, Query, State},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tracing::info;
+
+// ── REST request types ────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct BroadcastRequest {
+    pub name: String,
+    pub data: String,
+    pub channels: Option<Vec<String>>,
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub socket_id: Option<String>,
+    #[serde(default)]
+    pub info: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BatchBroadcastRequest {
+    pub batch: Vec<BroadcastRequest>,
+}
+
+// ── Auth query params ─────────────────────────────────────────────────────────
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct SignedQuery {
+    pub auth_key:       Option<String>,
+    pub auth_timestamp: Option<String>,
+    pub auth_version:   Option<String>,
+    pub auth_signature: Option<String>,
+    pub body_md5:       Option<String>,
+}
+
+pub(super) fn verify_signed(
+    state: &AppState,
+    app_id: &str,
+    method: &str,
+    path: &str,
+    q: &SignedQuery,
+) -> Result<(), AppError> {
+    let app = state.apps.get_by_id(app_id)
+        .ok_or_else(|| AppError::AppNotFound(app_id.into()))?;
+
+    let sig = q.auth_signature.as_deref().ok_or(AppError::InvalidSignature)?;
+
+    let mut params: Vec<(&str, &str)> = vec![];
+    if let Some(v) = q.auth_key.as_deref()       { params.push(("auth_key", v)); }
+    if let Some(v) = q.auth_timestamp.as_deref()  { params.push(("auth_timestamp", v)); }
+    if let Some(v) = q.auth_version.as_deref()    { params.push(("auth_version", v)); }
+    if let Some(v) = q.body_md5.as_deref()        { params.push(("body_md5", v)); }
+    params.sort_by_key(|(k, _)| *k);
+    let qs = params.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+
+    if !verify_pusher_signature(&app.secret, method, path, &qs, sig) {
+        return Err(AppError::InvalidSignature);
+    }
+    Ok(())
+}
+
+// ── POST /apps/{app_id}/events ────────────────────────────────────────────────
+
+pub async fn broadcast_event(
+    Path(app_id): Path<String>,
+    Query(q): Query<SignedQuery>,
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    verify_signed(&state, &app_id, "POST", &format!("/apps/{app_id}/events"), &q)?;
+    let req: BroadcastRequest = serde_json::from_slice(&body)?;
+    do_broadcast(&state, &app_id, &req).await?;
+    Ok(Json(json!({})))
+}
+
+// ── POST /apps/{app_id}/batch_events ─────────────────────────────────────────
+
+pub async fn broadcast_batch(
+    Path(app_id): Path<String>,
+    Query(q): Query<SignedQuery>,
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    verify_signed(&state, &app_id, "POST", &format!("/apps/{app_id}/batch_events"), &q)?;
+    let batch: BatchBroadcastRequest = serde_json::from_slice(&body)?;
+    for req in &batch.batch {
+        do_broadcast(&state, &app_id, req).await?;
+    }
+    Ok(Json(json!({})))
+}
+
+// ── Broadcast helpers ─────────────────────────────────────────────────────────
+
+async fn do_broadcast(state: &AppState, app_id: &str, req: &BroadcastRequest)
+    -> Result<(), AppError>
+{
+    if req.name.len() > state.config.max_event_name_length {
+        return Err(AppError::InvalidEventName(req.name.clone()));
+    }
+
+    let channels = resolve_channels(req);
+    if channels.len() > state.config.max_event_channels_at_once {
+        return Err(AppError::TooManyChannels);
+    }
+
+    for channel in &channels {
+        let payload_str = build_payload(&req.name, &req.data, channel);
+        let payload: Arc<str> = Arc::from(payload_str.as_str());
+        let ch_type = ChannelType::from_name(channel);
+
+        if let Some(redis) = &state.redis {
+            let envelope = RedisEnvelope {
+                app_id: app_id.into(),
+                channel: channel.clone(),
+                payload: payload_str.clone(),
+                exclude_socket_id: req.socket_id.clone(),
+            };
+            if let Err(e) = redis.publish(&envelope).await {
+                tracing::warn!("Redis publish error: {e}, falling back to local");
+                state.channels.publish_raw(app_id, channel, payload, req.socket_id.as_deref());
+            }
+        } else {
+            state.channels.publish_raw(app_id, channel, payload, req.socket_id.as_deref());
+        }
+
+        metrics::MESSAGES_PUBLISHED
+            .with_label_values(&[app_id, ch_type.label()])
+            .inc();
+    }
+
+    info!("broadcast '{}' to {} channel(s) in app={app_id}", req.name, channels.len());
+    fire_webhooks(state, app_id, req, &channels);
+    Ok(())
+}
+
+fn fire_webhooks(state: &AppState, app_id: &str, req: &BroadcastRequest, channels: &[String]) {
+    let app = match state.apps.get_by_id(app_id) { Some(a) => a, None => return };
+    for hook in &app.webhooks {
+        if hook.event_types.iter().any(|e| e == "client_event") {
+            for ch in channels {
+                let _ = state.webhook_tx.try_send(WebhookJob {
+                    url: hook.url.clone(),
+                    app_key: app.key.clone(),
+                    app_secret: app.secret.clone(),
+                    events: vec![WebhookEvent {
+                        name: req.name.clone(),
+                        channel: ch.clone(),
+                        event: Some(req.name.clone()),
+                        data: Some(req.data.clone()),
+                        socket_id: req.socket_id.clone(),
+                    }],
+                });
+            }
+        }
+    }
+}
+
+fn resolve_channels(req: &BroadcastRequest) -> Vec<String> {
+    if let Some(channels) = &req.channels { channels.clone() }
+    else if let Some(ch) = &req.channel   { vec![ch.clone()] }
+    else                                  { vec![] }
+}
+
+fn build_payload(event: &str, data: &str, channel: &str) -> String {
+    json!({ "event": event, "channel": channel, "data": data }).to_string()
+}

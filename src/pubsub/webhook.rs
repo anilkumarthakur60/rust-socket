@@ -1,9 +1,3 @@
-/// Async webhook delivery — bounded queue, exponential-backoff retry.
-///
-/// The queue is bounded (`webhook_queue_depth`, default 10 000).
-/// When full, new jobs are DROPPED (counted in metrics) rather than
-/// growing unboundedly and causing an OOM under a spike.
-
 use crate::{crypto::hmac_sha256, metrics};
 use anyhow::Result;
 use chrono::Utc;
@@ -13,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn};
 
-// ── Public types ─────────────────────────────────────────────────────────────
+// ── Public types ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookEvent {
@@ -37,6 +31,10 @@ pub struct WebhookJob {
 
 // ── Worker ────────────────────────────────────────────────────────────────────
 
+/// Bounded-queue async webhook delivery worker with exponential-backoff retry.
+///
+/// The queue depth is set by `webhook_queue_depth` (default 10 000). When full,
+/// new jobs are dropped and counted in metrics rather than growing unboundedly.
 pub struct WebhookWorker {
     rx: mpsc::Receiver<WebhookJob>,
     client: Client,
@@ -50,7 +48,7 @@ impl WebhookWorker {
             .tcp_nodelay(true)
             .build()
             .expect("reqwest client");
-        WebhookWorker { rx, client }
+        Self { rx, client }
     }
 
     pub async fn run(mut self) {
@@ -73,17 +71,15 @@ struct Payload<'a> {
 }
 
 async fn deliver(client: &Client, job: WebhookJob) -> Result<()> {
-    // Serialise once; share the string across retries via &str.
-    let payload = Payload {
+    let body = serde_json::to_string(&Payload {
         time_ms: Utc::now().timestamp_millis(),
         events: &job.events,
-    };
-    let body = serde_json::to_string(&payload)?;
+    })?;
     let sig = hmac_sha256(&job.app_secret, &body);
 
     for attempt in 0u32..3 {
         if attempt > 0 {
-            // Exponential backoff: 200 ms, 400 ms
+            // Exponential backoff: 200 ms, 400 ms.
             sleep(Duration::from_millis(200 * (1 << (attempt - 1)))).await;
         }
 
@@ -100,10 +96,10 @@ async fn deliver(client: &Client, job: WebhookJob) -> Result<()> {
                 metrics::WEBHOOK_DELIVERIES.with_label_values(&["success"]).inc();
                 return Ok(());
             }
-            Ok(r) => warn!("Webhook {} → HTTP {}, attempt {}", job.url, r.status(), attempt + 1),
-            Err(e) => warn!("Webhook {} error: {e}, attempt {}", job.url, attempt + 1),
+            Ok(r) => warn!("webhook {} → HTTP {}, attempt {}", job.url, r.status(), attempt + 1),
+            Err(e) => warn!("webhook {} error: {e}, attempt {}", job.url, attempt + 1),
         }
     }
 
-    anyhow::bail!("Webhook {} failed after 3 attempts", job.url)
+    anyhow::bail!("webhook {} failed after 3 attempts", job.url)
 }
