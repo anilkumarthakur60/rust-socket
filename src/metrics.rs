@@ -38,6 +38,15 @@ pub static CONNECTIONS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("metric registration")
 });
 
+pub static CONNECTIONS_REJECTED: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pusher_connections_rejected_total",
+        "WebSocket connections rejected due to per-app connection limit",
+        &["app_id"]
+    )
+    .expect("metric registration")
+});
+
 pub static MESSAGES_PUBLISHED: Lazy<IntCounterVec> = Lazy::new(|| {
     prometheus::register_int_counter_vec!(
         "pusher_messages_published_total",
@@ -118,6 +127,7 @@ pub fn init() {
     Lazy::force(&CONNECTIONS_ACTIVE);
     Lazy::force(&CHANNELS_ACTIVE);
     Lazy::force(&CONNECTIONS_TOTAL);
+    Lazy::force(&CONNECTIONS_REJECTED);
     Lazy::force(&MESSAGES_PUBLISHED);
     Lazy::force(&MESSAGES_RECEIVED);
     Lazy::force(&MESSAGES_DELIVERED);

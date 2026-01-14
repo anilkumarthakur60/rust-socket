@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use anyhow::{Context, Result};
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_host")]
@@ -63,6 +71,17 @@ pub struct Config {
     /// Bounded webhook job queue depth.  Overflow jobs are dropped + counted.
     #[serde(default = "default_webhook_queue_depth")]
     pub webhook_queue_depth: usize,
+
+    // ── Logging ───────────────────────────────────────────────────────────────
+    /// `"pretty"` (default) for human-readable dev output; `"json"` for
+    /// structured log aggregation (Loki, Datadog, CloudWatch, etc.).
+    #[serde(default)]
+    pub log_format: LogFormat,
+
+    // ── Webhook delivery ──────────────────────────────────────────────────────
+    /// Max number of webhook deliveries that run concurrently.
+    #[serde(default = "default_webhook_concurrency")]
+    pub webhook_concurrency: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +161,7 @@ fn default_redis_url() -> String               { "redis://127.0.0.1:6379".to_str
 fn default_redis_channel() -> String           { "pusher:broadcast".to_string() }
 fn default_redis_max_backoff() -> u64          { 30 }
 fn default_webhook_queue_depth() -> usize      { 10_000 }
+fn default_webhook_concurrency() -> usize      { 16 }
 fn default_true() -> bool                      { true }
 
 impl Config {
@@ -187,6 +207,8 @@ impl Config {
             max_event_payload_kb: default_max_event_payload_kb(),
             max_presence_members: default_max_presence_members(),
             webhook_queue_depth: default_webhook_queue_depth(),
+            log_format: LogFormat::default(),
+            webhook_concurrency: default_webhook_concurrency(),
         })
     }
 

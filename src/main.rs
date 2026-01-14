@@ -11,7 +11,7 @@ mod rate_limiter;
 mod router;
 mod server;
 
-use config::Config;
+use config::{Config, LogFormat};
 use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -22,12 +22,25 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with(fmt::layer().with_target(true).with_thread_ids(false))
-        .init();
-
     let config = Config::load()?;
+
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+
+    match config.log_format {
+        LogFormat::Json => {
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(fmt::layer().json().with_target(true))
+                .init();
+        }
+        LogFormat::Pretty => {
+            tracing_subscriber::registry()
+                .with(env_filter)
+                .with(fmt::layer().with_target(true).with_thread_ids(false))
+                .init();
+        }
+    }
+
     let worker_threads = config.worker_threads();
 
     tokio::runtime::Builder::new_multi_thread()

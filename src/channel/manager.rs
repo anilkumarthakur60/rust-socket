@@ -96,7 +96,10 @@ impl ChannelManager {
 
     // ── Unsubscribe ───────────────────────────────────────────────────────────
 
-    pub fn unsubscribe(&self, app_id: &str, channel: &str, socket_id: &str) {
+    /// Unsubscribe a socket from a channel. Returns `true` if the channel is
+    /// now vacant (last subscriber left), so callers can fire `channel_vacated`
+    /// webhooks without coupling the manager to the webhook system.
+    pub fn unsubscribe(&self, app_id: &str, channel: &str, socket_id: &str) -> bool {
         let key = Self::key(app_id, channel);
         let should_drop = if let Some(ch) = self.channels.get(&key) {
             // Fire member_removed BEFORE decrementing so remaining subscribers
@@ -119,6 +122,8 @@ impl ChannelManager {
             self.channels.remove(&key);
             metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).dec();
         }
+
+        should_drop
     }
 
     // ── Publish ───────────────────────────────────────────────────────────────

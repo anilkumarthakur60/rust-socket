@@ -9,6 +9,7 @@ use crate::{
     },
     router::state::AppState,
 };
+use md5;
 use axum::{
     extract::{Path, Query, State},
     Json,
@@ -60,6 +61,16 @@ pub(super) fn verify_signed(
 
     let sig = q.auth_signature.as_deref().ok_or(AppError::InvalidSignature)?;
 
+    // Reject requests whose timestamp is outside a ±600 s window to prevent
+    // replay attacks. A missing timestamp is accepted for backwards compat.
+    if let Some(ts_str) = q.auth_timestamp.as_deref() {
+        let ts: i64 = ts_str.parse().map_err(|_| AppError::InvalidSignature)?;
+        let skew = (chrono::Utc::now().timestamp() - ts).abs();
+        if skew > 600 {
+            return Err(AppError::Unauthorized);
+        }
+    }
+
     let mut params: Vec<(&str, &str)> = vec![];
     if let Some(v) = q.auth_key.as_deref()       { params.push(("auth_key", v)); }
     if let Some(v) = q.auth_timestamp.as_deref()  { params.push(("auth_timestamp", v)); }
@@ -74,6 +85,21 @@ pub(super) fn verify_signed(
     Ok(())
 }
 
+/// Verify the MD5 of the raw request body matches the `body_md5` query param.
+///
+/// The body_md5 is included in the signed string, so if the signature passes
+/// and body_md5 is present, we still independently verify the body so a
+/// transport-layer body swap (keeping the old body_md5) is caught.
+fn verify_body_md5(q: &SignedQuery, body: &[u8]) -> Result<(), AppError> {
+    if let Some(expected) = q.body_md5.as_deref() {
+        let actual = format!("{:x}", md5::compute(body));
+        if actual != expected {
+            return Err(AppError::InvalidSignature);
+        }
+    }
+    Ok(())
+}
+
 // ── POST /apps/{app_id}/events ────────────────────────────────────────────────
 
 pub async fn broadcast_event(
@@ -83,6 +109,7 @@ pub async fn broadcast_event(
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     verify_signed(&state, &app_id, "POST", &format!("/apps/{app_id}/events"), &q)?;
+    verify_body_md5(&q, &body)?;
     let req: BroadcastRequest = serde_json::from_slice(&body)?;
     do_broadcast(&state, &app_id, &req).await?;
     Ok(Json(json!({})))
@@ -97,6 +124,7 @@ pub async fn broadcast_batch(
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     verify_signed(&state, &app_id, "POST", &format!("/apps/{app_id}/batch_events"), &q)?;
+    verify_body_md5(&q, &body)?;
     let batch: BatchBroadcastRequest = serde_json::from_slice(&body)?;
     for req in &batch.batch {
         do_broadcast(&state, &app_id, req).await?;

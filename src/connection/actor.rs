@@ -41,6 +41,12 @@ pub async fn run(
 ) {
     if !connection_tracker.try_register(&app.id, app.max_connections) {
         warn!("connection limit {} reached app={}", app.max_connections, app.id);
+        metrics::CONNECTIONS_REJECTED.with_label_values(&[&app.id]).inc();
+        // Send a proper Pusher error frame before dropping the socket.
+        let (mut sink, _) = socket.split();
+        let msg = ServerEvent::error(4004, "Connection limit exceeded").to_arc_str();
+        let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
+        let _ = sink.close().await;
         return;
     }
 
@@ -92,6 +98,12 @@ pub async fn run(
             None | Some(Err(_)) => break,
             Some(Ok(Message::Close(_))) => break,
             Some(Ok(Message::Text(text))) => {
+                if text.len() > actor.config.max_event_payload_kb * 1024 {
+                    let _ = actor.personal_tx
+                        .send(ServerEvent::error(4201, "Message too large").to_arc_str())
+                        .await;
+                    continue;
+                }
                 last_activity.store(unix_secs(), Ordering::Relaxed);
                 metrics::MESSAGES_RECEIVED.with_label_values(&[&actor.app.id]).inc();
                 if actor.rate_limited().await {
@@ -268,6 +280,26 @@ impl ConnectionActor {
             None
         };
 
+        // ── Presence member cap ───────────────────────────────────────────────
+        if ch_type == ChannelType::Presence {
+            let count = self
+                .channel_manager
+                .channel_info(&self.app.id, &channel)
+                .presence
+                .map(|p| p.len())
+                .unwrap_or(0);
+            if count >= self.config.max_presence_members {
+                let _ = self
+                    .personal_tx
+                    .send(
+                        ServerEvent::subscription_error(&channel, "Presence channel is full")
+                            .to_arc_str(),
+                    )
+                    .await;
+                return;
+            }
+        }
+
         // ── Subscribe + bridge ────────────────────────────────────────────────
         let broadcast_rx = self.channel_manager.subscribe(
             &self.app.id,
@@ -313,22 +345,10 @@ impl ConnectionActor {
             .send(ServerEvent::subscription_succeeded(&channel, data).to_arc_str())
             .await;
 
-        // ── channel_occupied webhook ──────────────────────────────────────────
-        for hook in &self.app.webhooks {
-            if hook.event_types.iter().any(|e| e == "channel_occupied") {
-                let _ = self.webhook_tx.try_send(WebhookJob {
-                    url: hook.url.clone(),
-                    app_key: self.app.key.clone(),
-                    app_secret: self.app.secret.clone(),
-                    events: vec![WebhookEvent {
-                        name: "channel_occupied".into(),
-                        channel: channel.clone(),
-                        event: None,
-                        data: None,
-                        socket_id: None,
-                    }],
-                });
-            }
+        // ── channel_occupied webhook (first subscriber only) ──────────────────
+        let info = self.channel_manager.channel_info(&self.app.id, &channel);
+        if info.subscriber_count == 1 {
+            self.fire_lifecycle_webhook("channel_occupied", &channel);
         }
     }
 
@@ -361,18 +381,44 @@ impl ConnectionActor {
             if let Some(h) = self.bridge_handles.remove(channel) {
                 h.abort();
             }
-            self.channel_manager
-                .unsubscribe(&self.app.id, channel, &self.socket_id);
+            let vacant = self.channel_manager.unsubscribe(&self.app.id, channel, &self.socket_id);
+            if vacant {
+                self.fire_lifecycle_webhook("channel_vacated", channel);
+            }
         }
     }
 
     fn teardown(&mut self) {
-        for channel in self.subscribed.drain() {
+        // Collect first to release the mutable borrow on `subscribed` before
+        // calling `fire_lifecycle_webhook` which needs an immutable `self`.
+        let channels: Vec<String> = self.subscribed.drain().collect();
+        for channel in channels {
             if let Some(h) = self.bridge_handles.remove(&channel) {
                 h.abort();
             }
-            self.channel_manager
-                .unsubscribe(&self.app.id, &channel, &self.socket_id);
+            let vacant = self.channel_manager.unsubscribe(&self.app.id, &channel, &self.socket_id);
+            if vacant {
+                self.fire_lifecycle_webhook("channel_vacated", &channel);
+            }
+        }
+    }
+
+    fn fire_lifecycle_webhook(&self, event_name: &str, channel: &str) {
+        for hook in &self.app.webhooks {
+            if hook.event_types.iter().any(|e| e == event_name) {
+                let _ = self.webhook_tx.try_send(WebhookJob {
+                    url: hook.url.clone(),
+                    app_key: self.app.key.clone(),
+                    app_secret: self.app.secret.clone(),
+                    events: vec![WebhookEvent {
+                        name: event_name.into(),
+                        channel: channel.to_string(),
+                        event: None,
+                        data: None,
+                        socket_id: None,
+                    }],
+                });
+            }
         }
     }
 }

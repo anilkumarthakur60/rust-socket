@@ -3,7 +3,8 @@ use anyhow::Result;
 use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, warn};
 
@@ -31,33 +32,41 @@ pub struct WebhookJob {
 
 // ── Worker ────────────────────────────────────────────────────────────────────
 
-/// Bounded-queue async webhook delivery worker with exponential-backoff retry.
+/// Bounded-queue async webhook delivery worker with concurrent delivery.
 ///
-/// The queue depth is set by `webhook_queue_depth` (default 10 000). When full,
-/// new jobs are dropped and counted in metrics rather than growing unboundedly.
+/// Jobs are dispatched to individual Tokio tasks. A semaphore caps the number
+/// of in-flight HTTP calls to `concurrency` (default 16) so we don't exhaust
+/// the connection pool under a burst of events.
 pub struct WebhookWorker {
-    rx: mpsc::Receiver<WebhookJob>,
-    client: Client,
+    rx:          mpsc::Receiver<WebhookJob>,
+    client:      Arc<Client>,
+    concurrency: usize,
 }
 
 impl WebhookWorker {
-    pub fn new(rx: mpsc::Receiver<WebhookJob>) -> Self {
+    pub fn new(rx: mpsc::Receiver<WebhookJob>, concurrency: usize) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(20)
             .tcp_nodelay(true)
             .build()
             .expect("reqwest client");
-        Self { rx, client }
+        Self { rx, client: Arc::new(client), concurrency }
     }
 
     pub async fn run(mut self) {
-        info!("Webhook worker started");
+        info!("Webhook worker started (concurrency={})", self.concurrency);
+        let sem = Arc::new(Semaphore::new(self.concurrency));
         while let Some(job) = self.rx.recv().await {
-            if let Err(e) = deliver(&self.client, job).await {
-                error!("Webhook delivery failed: {e}");
-                metrics::WEBHOOK_DELIVERIES.with_label_values(&["failed"]).inc();
-            }
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("semaphore closed");
+            let client = Arc::clone(&self.client);
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = deliver(&client, job).await {
+                    error!("Webhook delivery failed: {e}");
+                    metrics::WEBHOOK_DELIVERIES.with_label_values(&["failed"]).inc();
+                }
+            });
         }
     }
 }

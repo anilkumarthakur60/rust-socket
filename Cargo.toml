@@ -66,6 +66,9 @@ anyhow = "1"
 # Random (socket_id generation)
 rand = "0.8"
 
+# MD5 for Pusher body_md5 request verification
+md5 = "0.7"
+
 # ── Performance-critical allocator ────────────────────────────────────────────
 # mimalloc reduces allocator lock contention by ~40% under heavy concurrency.
 # Disable secure mode (default-features = false) for max throughput.

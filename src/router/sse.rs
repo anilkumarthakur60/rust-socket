@@ -76,7 +76,7 @@ struct SseCleanup {
 
 impl Drop for SseCleanup {
     fn drop(&mut self) {
-        self.channel_manager
+        let _ = self.channel_manager
             .unsubscribe(&self.app_id, &self.channel_name, &self.socket_id);
     }
 }

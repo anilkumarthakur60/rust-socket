@@ -17,14 +17,17 @@ use crate::{
 };
 use anyhow::Result;
 use axum::{
+    http::HeaderName,
     routing::{get, post},
     Router,
 };
+use rand::Rng;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
+    request_id::{MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer},
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
@@ -39,7 +42,7 @@ pub async fn build(config: Arc<Config>) -> Result<Router> {
     let connection_tracker = Arc::new(ConnectionTracker::default());
 
     let (webhook_tx, webhook_rx) = mpsc::channel(config.webhook_queue_depth);
-    tokio::spawn(WebhookWorker::new(webhook_rx).run());
+    tokio::spawn(WebhookWorker::new(webhook_rx, config.webhook_concurrency).run());
 
     let redis = if config.redis.enabled {
         match RedisAdapter::new(&config.redis.url, config.redis.channel.clone()).await {
@@ -88,15 +91,34 @@ pub async fn build(config: Arc<Config>) -> Result<Router> {
         .route("/stats", get(stats_handler))
         .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
-        // ── Middleware ────────────────────────────────────────────────────────
+        // ── Middleware (outermost → innermost) ────────────────────────────────
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .layer(RequestBodyLimitLayer::new(config.max_event_payload_kb * 1024))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),
         ))
+        // Propagate X-Request-ID to response; generate one if the client
+        // didn't send it. Enables distributed tracing with no extra deps.
+        .layer(PropagateRequestIdLayer::new(HeaderName::from_static("x-request-id")))
+        .layer(SetRequestIdLayer::new(
+            HeaderName::from_static("x-request-id"),
+            RandomRequestId,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
     Ok(router)
+}
+
+// ── Request ID generator ──────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct RandomRequestId;
+
+impl MakeRequestId for RandomRequestId {
+    fn make_request_id<B>(&mut self, _req: &axum::http::Request<B>) -> Option<RequestId> {
+        let id = format!("{:032x}", rand::thread_rng().gen::<u128>());
+        axum::http::HeaderValue::from_str(&id).ok().map(RequestId::new)
+    }
 }
