@@ -38,3 +38,8 @@ flamegraph.svg
 # ── OS / misc ─────────────────────────────────────────────────────────────────
 Thumbs.db
 *.log
+
+# ── Docs ──────────────────────────────────────────────────────────────────────
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
