@@ -82,6 +82,28 @@ pub struct Config {
     /// Max number of webhook deliveries that run concurrently.
     #[serde(default = "default_webhook_concurrency")]
     pub webhook_concurrency: usize,
+
+    // ── Admin dashboard ───────────────────────────────────────────────────────
+    #[serde(default)]
+    pub admin: AdminConfig,
+}
+
+/// Configuration for the built-in monitoring dashboard (`/dashboard`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminConfig {
+    /// Set `false` to disable the dashboard entirely.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Bearer key required on all `/dashboard/api/*` requests via
+    /// `X-Admin-Key` header (or `?key=` for the SSE stream).
+    /// `null` = no auth (unsafe — dev only).
+    pub key: Option<String>,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self { enabled: true, key: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +231,7 @@ impl Config {
             webhook_queue_depth: default_webhook_queue_depth(),
             log_format: LogFormat::default(),
             webhook_concurrency: default_webhook_concurrency(),
+            admin: AdminConfig::default(),
         })
     }
 

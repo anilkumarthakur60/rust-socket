@@ -5,6 +5,7 @@ use crate::{
     metrics,
     pubsub::{redis::RedisAdapter, webhook::WebhookWorker},
     router::{
+        admin,
         auth::auth_handler,
         channels::{get_channel, get_channel_users, get_channels},
         events::{broadcast_batch, broadcast_event},
@@ -18,7 +19,8 @@ use crate::{
 use anyhow::Result;
 use axum::{
     http::HeaderName,
-    routing::{get, post},
+    middleware,
+    routing::{get, patch, post},
     Router,
 };
 use rand::Rng;
@@ -75,6 +77,24 @@ pub async fn build(config: Arc<Config>) -> Result<Router> {
         redis,
     });
 
+    // ── Admin dashboard (optional, key-protected) ─────────────────────────────
+    let admin_router = if config.admin.enabled {
+        info!("Admin dashboard enabled at /dashboard (key auth: {})", config.admin.key.is_some());
+        let api = Router::new()
+            .route("/overview",                       get(admin::overview))
+            .route("/apps",                           get(admin::list_apps))
+            .route("/apps/{id}/channels",             get(admin::list_channels))
+            .route("/apps/{id}",                      patch(admin::update_app))
+            .route("/stream",                         get(admin::metrics_stream))
+            .layer(middleware::from_fn_with_state(state.clone(), admin::require_admin_key));
+
+        Router::new()
+            .route("/dashboard",     get(admin::dashboard_page))
+            .nest("/dashboard/api",  api)
+    } else {
+        Router::new()
+    };
+
     let router = Router::new()
         // ── WebSocket ─────────────────────────────────────────────────────────
         .route("/app/{app_key}", get(ws_handler))
@@ -91,6 +111,8 @@ pub async fn build(config: Arc<Config>) -> Result<Router> {
         .route("/stats", get(stats_handler))
         .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
+        // ── Admin dashboard ───────────────────────────────────────────────────
+        .merge(admin_router)
         // ── Middleware (outermost → innermost) ────────────────────────────────
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .layer(RequestBodyLimitLayer::new(config.max_event_payload_kb * 1024))

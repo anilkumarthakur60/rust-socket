@@ -31,4 +31,47 @@ impl AppRegistry {
     pub fn get_by_key(&self, app_key: &str) -> Option<AppConfig> {
         self.by_key.get(app_key).map(|r| r.clone())
     }
+
+    /// All apps sorted by id — used by the admin dashboard.
+    pub fn all_apps(&self) -> Vec<AppConfig> {
+        let mut apps: Vec<AppConfig> = self.by_id.iter().map(|r| r.value().clone()).collect();
+        apps.sort_by(|a, b| a.id.cmp(&b.id));
+        apps
+    }
+
+    /// Update safe runtime-mutable fields for an existing app.
+    /// Returns `false` if the app id is not found.
+    /// Immutable fields (`id`, `key`, `secret`, `name`) are ignored.
+    pub fn update_app(&self, app_id: &str, patch: AppPatch) -> bool {
+        let Some(mut by_id_entry) = self.by_id.get_mut(app_id) else {
+            return false;
+        };
+        let app = by_id_entry.value_mut();
+        if let Some(v) = patch.enabled                { app.enabled = v; }
+        if let Some(v) = patch.max_connections         { app.max_connections = v; }
+        if let Some(v) = patch.enable_client_messages  { app.enable_client_messages = v; }
+        if let Some(ref v) = patch.webhooks            { app.webhooks = v.clone(); }
+
+        // Mirror changes into the by_key index.
+        let key = app.key.clone();
+        drop(by_id_entry);
+        if let Some(mut by_key_entry) = self.by_key.get_mut(&key) {
+            let app = by_key_entry.value_mut();
+            if let Some(v) = patch.enabled                { app.enabled = v; }
+            if let Some(v) = patch.max_connections         { app.max_connections = v; }
+            if let Some(v) = patch.enable_client_messages  { app.enable_client_messages = v; }
+            if let Some(ref v) = patch.webhooks            { app.webhooks = v.clone(); }
+        }
+        true
+    }
+}
+
+/// Partial-update payload for `AppRegistry::update_app`.
+/// All fields are optional — only `Some` values are applied.
+#[derive(Debug, Clone, Default)]
+pub struct AppPatch {
+    pub enabled:               Option<bool>,
+    pub max_connections:       Option<usize>,
+    pub enable_client_messages: Option<bool>,
+    pub webhooks:              Option<Vec<crate::config::WebhookConfig>>,
 }

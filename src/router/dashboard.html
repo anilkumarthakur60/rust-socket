@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en" x-data="dashboard()" x-init="init()">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pusher-server — Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: { DEFAULT: '#e44d26', light: '#ff6b47' },
+          },
+          animation: {
+            pulse2: 'pulse 2s cubic-bezier(0.4,0,0.6,1) infinite',
+          },
+        },
+      },
+    }
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+  <style>
+    [x-cloak] { display: none !important; }
+    .card { @apply bg-gray-800 rounded-xl border border-gray-700 p-5; }
+    .btn  { @apply px-4 py-1.5 rounded-lg text-sm font-medium transition-colors; }
+    .btn-primary { @apply btn bg-brand text-white hover:bg-brand-light; }
+    .btn-ghost   { @apply btn border border-gray-600 text-gray-300 hover:border-gray-400 hover:text-white; }
+    .badge-green  { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-green-900/50 text-green-400; }
+    .badge-red    { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-red-900/50 text-red-400; }
+    .badge-yellow { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-yellow-900/50 text-yellow-400; }
+    .dot          { @apply inline-block w-1.5 h-1.5 rounded-full; }
+    input[type=text],input[type=number],input[type=password],input[type=url] {
+      @apply bg-gray-700 border border-gray-600 rounded-lg px-3 py-1.5 text-sm text-white w-full focus:outline-none focus:border-brand;
+    }
+  </style>
+</head>
+<body class="bg-gray-900 text-gray-100 min-h-screen" x-cloak>
+
+<!-- ── Auth gate ─────────────────────────────────────────────────────────────── -->
+<div x-show="!authenticated" class="min-h-screen flex items-center justify-center">
+  <div class="card w-full max-w-sm space-y-5">
+    <div class="flex items-center gap-3">
+      <span class="text-2xl">🔌</span>
+      <div>
+        <h1 class="font-semibold text-white">pusher-server</h1>
+        <p class="text-xs text-gray-400">Dashboard</p>
+      </div>
+    </div>
+    <div>
+      <label class="block text-sm text-gray-400 mb-1">Admin key</label>
+      <input type="password" x-model="keyInput" placeholder="Leave empty if no key is set"
+        @keydown.enter="login()" />
+      <p x-show="loginError" class="text-xs text-red-400 mt-1" x-text="loginError"></p>
+    </div>
+    <button class="btn-primary w-full text-center" @click="login()">Enter dashboard</button>
+  </div>
+</div>
+
+<!-- ── Main layout ────────────────────────────────────────────────────────────── -->
+<div x-show="authenticated" class="flex flex-col min-h-screen">
+
+  <!-- Topbar -->
+  <header class="border-b border-gray-800 px-6 py-3 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <span class="text-xl">🔌</span>
+      <span class="font-semibold tracking-tight text-white">pusher-server</span>
+      <span class="text-xs text-gray-500">dashboard</span>
+    </div>
+    <div class="flex items-center gap-4">
+      <!-- Status -->
+      <div class="flex items-center gap-2 text-sm">
+        <span :class="connected ? 'bg-green-400 animate-pulse2' : 'bg-red-400'" class="dot"></span>
+        <span :class="connected ? 'text-green-400' : 'text-red-400'" x-text="connected ? 'Live' : 'Disconnected'"></span>
+      </div>
+      <span class="text-xs text-gray-600">v0.3.0</span>
+      <button class="text-gray-500 hover:text-gray-300 text-sm" @click="logout()">Sign out</button>
+    </div>
+  </header>
+
+  <!-- Main content -->
+  <main class="flex-1 px-6 py-6 max-w-[1400px] mx-auto w-full">
+
+    <!-- Tabs -->
+    <nav class="flex gap-1 mb-6 border-b border-gray-800 pb-0">
+      <template x-for="tab in ['Overview','Apps','Settings']" :key="tab">
+        <button
+          class="px-4 py-2 text-sm font-medium rounded-t-lg transition-colors -mb-px border-b-2"
+          :class="activeTab === tab
+            ? 'text-white border-brand'
+            : 'text-gray-500 border-transparent hover:text-gray-300'"
+          @click="activeTab = tab"
+          x-text="tab">
+        </button>
+      </template>
+    </nav>
+
+    <!-- ── Overview tab ───────────────────────────────────────────────────── -->
+    <div x-show="activeTab === 'Overview'" class="space-y-6">
+
+      <!-- Stat cards -->
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Total Connections</p>
+          <p class="text-3xl font-bold text-white" x-text="fmt(snapshot.total_connections ?? 0)"></p>
+          <p class="text-xs text-gray-500 mt-1">across all apps</p>
+        </div>
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Active Channels</p>
+          <p class="text-3xl font-bold text-white" x-text="fmt(snapshot.total_channels ?? 0)"></p>
+          <p class="text-xs text-gray-500 mt-1">occupied right now</p>
+        </div>
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Messages / sec</p>
+          <p class="text-3xl font-bold text-white" x-text="msgRate.toFixed(0)"></p>
+          <p class="text-xs text-gray-500 mt-1">published (1 s avg)</p>
+        </div>
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Msg Dropped</p>
+          <p class="text-3xl font-bold"
+            :class="(snapshot.counters?.messages_dropped ?? 0) > 0 ? 'text-yellow-400' : 'text-white'"
+            x-text="fmt(snapshot.counters?.messages_dropped ?? 0)"></p>
+          <p class="text-xs text-gray-500 mt-1">slow consumers total</p>
+        </div>
+      </div>
+
+      <!-- Secondary stats row -->
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Auth Failures</p>
+          <p class="text-2xl font-semibold"
+            :class="(snapshot.counters?.auth_failures ?? 0) > 0 ? 'text-red-400' : 'text-white'"
+            x-text="fmt(snapshot.counters?.auth_failures ?? 0)"></p>
+        </div>
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Rate Limit Hits</p>
+          <p class="text-2xl font-semibold"
+            :class="(snapshot.counters?.rate_limit_hits ?? 0) > 0 ? 'text-yellow-400' : 'text-white'"
+            x-text="fmt(snapshot.counters?.rate_limit_hits ?? 0)"></p>
+        </div>
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Webhooks OK</p>
+          <p class="text-2xl font-semibold text-green-400" x-text="fmt(snapshot.counters?.webhook_success ?? 0)"></p>
+        </div>
+        <div class="card">
+          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Webhooks Failed</p>
+          <p class="text-2xl font-semibold"
+            :class="(snapshot.counters?.webhook_failed ?? 0) > 0 ? 'text-red-400' : 'text-white'"
+            x-text="fmt(snapshot.counters?.webhook_failed ?? 0)"></p>
+        </div>
+      </div>
+
+      <!-- Charts -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="card">
+          <p class="text-sm font-medium text-gray-300 mb-4">Connections (live)</p>
+          <canvas id="connChart" height="100"></canvas>
+        </div>
+        <div class="card">
+          <p class="text-sm font-medium text-gray-300 mb-4">Messages / sec (published)</p>
+          <canvas id="msgChart" height="100"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Apps tab ───────────────────────────────────────────────────────── -->
+    <div x-show="activeTab === 'Apps'" class="space-y-4">
+      <template x-for="app in snapshot.apps ?? []" :key="app.id">
+        <div class="card space-y-4">
+          <!-- App header row -->
+          <div class="flex items-center justify-between gap-4 flex-wrap">
+            <div class="flex items-center gap-3">
+              <span :class="app.enabled ? 'badge-green' : 'badge-red'">
+                <span class="dot" :class="app.enabled ? 'bg-green-400' : 'bg-red-400'"></span>
+                <span x-text="app.enabled ? 'enabled' : 'disabled'"></span>
+              </span>
+              <div>
+                <span class="font-semibold text-white" x-text="app.id"></span>
+                <span class="text-gray-500 text-sm ml-2" x-text="app.name ?? ''"></span>
+              </div>
+            </div>
+            <div class="flex items-center gap-6 text-sm text-gray-400">
+              <div><span class="font-semibold text-white" x-text="fmt(app.connections)"></span> conn</div>
+              <div><span class="font-semibold text-white" x-text="fmt(app.channels)"></span> channels</div>
+              <button class="btn-ghost text-xs"
+                @click="selectedApp === app.id ? selectedApp = null : loadChannels(app.id)">
+                <span x-text="selectedApp === app.id ? '▲ Hide channels' : '▼ Channels'"></span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Channels list -->
+          <div x-show="selectedApp === app.id" class="border-t border-gray-700 pt-4">
+            <div x-show="channelsLoading" class="text-sm text-gray-500">Loading…</div>
+            <div x-show="!channelsLoading">
+              <div x-show="(channels[app.id] ?? []).length === 0"
+                class="text-sm text-gray-500">No active channels.</div>
+              <table x-show="(channels[app.id] ?? []).length > 0" class="w-full text-sm">
+                <thead>
+                  <tr class="text-xs text-gray-500 uppercase text-left border-b border-gray-700">
+                    <th class="pb-2 pr-4">Channel</th>
+                    <th class="pb-2 pr-4">Type</th>
+                    <th class="pb-2 pr-4">Subscribers</th>
+                    <th class="pb-2">Members</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template x-for="ch in channels[app.id] ?? []" :key="ch.name">
+                    <tr class="border-b border-gray-800 last:border-0">
+                      <td class="py-1.5 pr-4 font-mono text-xs text-gray-200" x-text="ch.name"></td>
+                      <td class="py-1.5 pr-4">
+                        <span :class="{
+                          'badge-green':  ch.channel_type === 'public',
+                          'badge-yellow': ch.channel_type === 'private',
+                          'badge-red':    ch.channel_type === 'presence'
+                        }" x-text="ch.channel_type"></span>
+                      </td>
+                      <td class="py-1.5 pr-4 text-gray-300" x-text="ch.subscribers"></td>
+                      <td class="py-1.5 text-gray-300" x-text="ch.user_count ?? '—'"></td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div x-show="(snapshot.apps ?? []).length === 0" class="text-gray-500 text-sm">
+        No apps configured.
+      </div>
+    </div>
+
+    <!-- ── Settings tab ───────────────────────────────────────────────────── -->
+    <div x-show="activeTab === 'Settings'" class="space-y-6">
+      <template x-for="app in appSettings" :key="app.id">
+        <div class="card space-y-5">
+          <!-- Header -->
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="font-semibold text-white" x-text="app.id"></h3>
+              <p class="text-xs text-gray-500 mt-0.5" x-text="app.name"></p>
+            </div>
+            <div class="flex items-center gap-3">
+              <span x-show="app.saved" class="text-xs text-green-400">✓ Saved</span>
+              <button class="btn-primary text-xs" @click="saveApp(app)">Save changes</button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <!-- Left column -->
+            <div class="space-y-4">
+              <div class="flex items-center justify-between">
+                <div>
+                  <p class="text-sm font-medium text-gray-200">App enabled</p>
+                  <p class="text-xs text-gray-500">Disabling rejects new connections immediately</p>
+                </div>
+                <button
+                  class="relative w-11 h-6 rounded-full transition-colors"
+                  :class="app.enabled ? 'bg-brand' : 'bg-gray-600'"
+                  @click="app.enabled = !app.enabled">
+                  <span class="absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform"
+                    :class="app.enabled ? 'translate-x-5' : 'translate-x-0'"></span>
+                </button>
+              </div>
+
+              <div class="flex items-center justify-between">
+                <div>
+                  <p class="text-sm font-medium text-gray-200">Client events</p>
+                  <p class="text-xs text-gray-500">Allow <code class="text-brand">client-*</code> messages</p>
+                </div>
+                <button
+                  class="relative w-11 h-6 rounded-full transition-colors"
+                  :class="app.enable_client_messages ? 'bg-brand' : 'bg-gray-600'"
+                  @click="app.enable_client_messages = !app.enable_client_messages">
+                  <span class="absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform"
+                    :class="app.enable_client_messages ? 'translate-x-5' : 'translate-x-0'"></span>
+                </button>
+              </div>
+
+              <div>
+                <label class="text-sm font-medium text-gray-200 block mb-1">Max connections</label>
+                <input type="number" x-model.number="app.max_connections" min="1" />
+              </div>
+
+              <div class="rounded-lg bg-gray-700/40 p-3 space-y-1 text-xs">
+                <p class="text-gray-400">App key <span class="font-mono text-gray-200 ml-2" x-text="app.key"></span></p>
+              </div>
+            </div>
+
+            <!-- Right column: Webhooks -->
+            <div class="space-y-3">
+              <div class="flex items-center justify-between">
+                <p class="text-sm font-medium text-gray-200">Webhooks</p>
+                <button class="btn-ghost text-xs" @click="addWebhook(app)">+ Add</button>
+              </div>
+
+              <template x-for="(hook, idx) in app.webhooks" :key="idx">
+                <div class="bg-gray-700/50 rounded-lg p-3 space-y-2">
+                  <div class="flex items-start gap-2">
+                    <input type="url" x-model="hook.url" placeholder="https://yourapp.com/webhooks" class="flex-1" />
+                    <button class="text-red-400 hover:text-red-300 text-lg leading-none mt-0.5"
+                      @click="app.webhooks.splice(idx, 1)">×</button>
+                  </div>
+                  <div class="flex flex-wrap gap-2">
+                    <template x-for="evt in ['channel_occupied','channel_vacated','member_added','member_removed','client_event']" :key="evt">
+                      <label class="flex items-center gap-1.5 cursor-pointer select-none">
+                        <input type="checkbox"
+                          :checked="hook.event_types.includes(evt)"
+                          @change="toggleEvt(hook, evt)"
+                          class="accent-brand" />
+                        <span class="text-xs text-gray-300" x-text="evt"></span>
+                      </label>
+                    </template>
+                  </div>
+                </div>
+              </template>
+
+              <div x-show="app.webhooks.length === 0" class="text-xs text-gray-500">
+                No webhooks configured.
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+  </main>
+</div>
+
+<script>
+function dashboard() {
+  return {
+    // ── State ────────────────────────────────────────────────────────────────
+    authenticated: false,
+    keyInput:      '',
+    loginError:    '',
+    adminKey:      '',
+    connected:     false,
+    activeTab:     'Overview',
+    snapshot:      {},
+    appSettings:   [],
+    selectedApp:   null,
+    channels:      {},
+    channelsLoading: false,
+
+    // Chart state
+    connHistory: Array(60).fill(0),
+    msgHistory:  Array(60).fill(0),
+    prevPublished: null,
+    connChart: null,
+    msgChart:  null,
+    msgRate:   0,
+    es:        null,
+
+    // ── Init ─────────────────────────────────────────────────────────────────
+    init() {
+      const stored = sessionStorage.getItem('pusher_admin_key')
+      if (stored !== null) {
+        this.adminKey = stored
+        this.authenticated = true
+        this.$nextTick(() => this.start())
+      }
+    },
+
+    login() {
+      this.loginError = ''
+      this.adminKey = this.keyInput
+      // Quick probe to validate the key
+      fetch('/dashboard/api/overview' + this.qs(), { headers: this.headers() })
+        .then(r => {
+          if (r.status === 401) {
+            this.loginError = 'Invalid admin key'
+          } else {
+            sessionStorage.setItem('pusher_admin_key', this.adminKey)
+            this.authenticated = true
+            this.$nextTick(() => this.start())
+          }
+        })
+        .catch(() => { this.loginError = 'Could not reach server' })
+    },
+
+    logout() {
+      sessionStorage.removeItem('pusher_admin_key')
+      this.es?.close()
+      this.authenticated = false
+      this.keyInput = ''
+    },
+
+    // ── Live stream ───────────────────────────────────────────────────────────
+    start() {
+      this.initCharts()
+      this.loadSettings()
+      this.connect()
+    },
+
+    connect() {
+      const url = '/dashboard/api/stream' + this.qs()
+      this.es = new EventSource(url)
+      this.es.addEventListener('metrics', (e) => {
+        const data = JSON.parse(e.data)
+        this.onSnapshot(data)
+      })
+      this.es.onopen = () => { this.connected = true }
+      this.es.onerror = () => {
+        this.connected = false
+        // Reconnect after 3s (browser handles it automatically for EventSource)
+      }
+    },
+
+    onSnapshot(data) {
+      this.snapshot = data
+
+      // Compute msg/sec
+      const pub = data.counters?.messages_published ?? 0
+      if (this.prevPublished !== null) {
+        this.msgRate = Math.max(0, pub - this.prevPublished)
+      }
+      this.prevPublished = pub
+
+      // Push to history
+      this.connHistory.push(data.total_connections ?? 0)
+      this.connHistory.shift()
+      this.msgHistory.push(this.msgRate)
+      this.msgHistory.shift()
+
+      this.updateCharts()
+    },
+
+    // ── Settings ──────────────────────────────────────────────────────────────
+    async loadSettings() {
+      const r = await fetch('/dashboard/api/apps' + this.qs(), { headers: this.headers() })
+      if (!r.ok) return
+      const { apps } = await r.json()
+      this.appSettings = apps.map(a => ({ ...a, saved: false }))
+    },
+
+    async saveApp(app) {
+      const r = await fetch(`/dashboard/api/apps/${app.id}` + this.qs(), {
+        method: 'PATCH',
+        headers: { ...this.headers(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled:               app.enabled,
+          max_connections:       app.max_connections,
+          enable_client_messages: app.enable_client_messages,
+          webhooks:              app.webhooks,
+        }),
+      })
+      if (r.ok) {
+        app.saved = true
+        setTimeout(() => { app.saved = false }, 2000)
+      }
+    },
+
+    addWebhook(app) {
+      app.webhooks.push({ url: '', event_types: ['channel_occupied', 'channel_vacated'] })
+    },
+
+    toggleEvt(hook, evt) {
+      const i = hook.event_types.indexOf(evt)
+      if (i >= 0) hook.event_types.splice(i, 1)
+      else hook.event_types.push(evt)
+    },
+
+    // ── Channels ──────────────────────────────────────────────────────────────
+    async loadChannels(appId) {
+      this.selectedApp = appId
+      this.channelsLoading = true
+      const r = await fetch(`/dashboard/api/apps/${appId}/channels` + this.qs(), { headers: this.headers() })
+      this.channelsLoading = false
+      if (r.ok) {
+        const { channels } = await r.json()
+        this.channels[appId] = channels
+      }
+    },
+
+    // ── Charts ────────────────────────────────────────────────────────────────
+    initCharts() {
+      const labels = Array(60).fill('')
+      const opts = (color) => ({
+        responsive: true,
+        animation: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { grid: { color: '#374151' }, ticks: { color: '#6b7280', maxTicksLimit: 6 } },
+          y: { grid: { color: '#374151' }, ticks: { color: '#6b7280' }, beginAtZero: true },
+        },
+      })
+
+      const connCtx = document.getElementById('connChart')
+      if (connCtx) {
+        this.connChart = new Chart(connCtx, {
+          type: 'line',
+          data: {
+            labels,
+            datasets: [{ data: [...this.connHistory], borderColor: '#60a5fa',
+              backgroundColor: 'rgba(96,165,250,0.1)', fill: true, tension: 0.3, pointRadius: 0 }]
+          },
+          options: opts('#60a5fa'),
+        })
+      }
+
+      const msgCtx = document.getElementById('msgChart')
+      if (msgCtx) {
+        this.msgChart = new Chart(msgCtx, {
+          type: 'line',
+          data: {
+            labels,
+            datasets: [{ data: [...this.msgHistory], borderColor: '#e44d26',
+              backgroundColor: 'rgba(228,77,38,0.1)', fill: true, tension: 0.3, pointRadius: 0 }]
+          },
+          options: opts('#e44d26'),
+        })
+      }
+    },
+
+    updateCharts() {
+      if (this.connChart) {
+        this.connChart.data.datasets[0].data = [...this.connHistory]
+        this.connChart.update('none')
+      }
+      if (this.msgChart) {
+        this.msgChart.data.datasets[0].data = [...this.msgHistory]
+        this.msgChart.update('none')
+      }
+    },
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+    headers() {
+      return this.adminKey ? { 'X-Admin-Key': this.adminKey } : {}
+    },
+    qs() {
+      return this.adminKey ? `?key=${encodeURIComponent(this.adminKey)}` : ''
+    },
+    fmt(n) {
+      if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M'
+      if (n >= 1_000)     return (n / 1_000).toFixed(1) + 'K'
+      return String(Math.round(n))
+    },
+  }
+}
+</script>
+</body>
+</html>

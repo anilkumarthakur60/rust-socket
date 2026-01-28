@@ -1,2 +1,2 @@
 mod registry;
-pub use registry::AppRegistry;
+pub use registry::{AppPatch, AppRegistry};
