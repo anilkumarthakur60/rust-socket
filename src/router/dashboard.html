@@ -1,545 +1,1037 @@
 <!DOCTYPE html>
-<html lang="en" x-data="dashboard()" x-init="init()">
+<html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>pusher-server — Dashboard</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            brand: { DEFAULT: '#e44d26', light: '#ff6b47' },
-          },
-          animation: {
-            pulse2: 'pulse 2s cubic-bezier(0.4,0,0.6,1) infinite',
-          },
-        },
-      },
-    }
-  </script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
-  <style>
-    [x-cloak] { display: none !important; }
-    .card { @apply bg-gray-800 rounded-xl border border-gray-700 p-5; }
-    .btn  { @apply px-4 py-1.5 rounded-lg text-sm font-medium transition-colors; }
-    .btn-primary { @apply btn bg-brand text-white hover:bg-brand-light; }
-    .btn-ghost   { @apply btn border border-gray-600 text-gray-300 hover:border-gray-400 hover:text-white; }
-    .badge-green  { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-green-900/50 text-green-400; }
-    .badge-red    { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-red-900/50 text-red-400; }
-    .badge-yellow { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-yellow-900/50 text-yellow-400; }
-    .dot          { @apply inline-block w-1.5 h-1.5 rounded-full; }
-    input[type=text],input[type=number],input[type=password],input[type=url] {
-      @apply bg-gray-700 border border-gray-600 rounded-lg px-3 py-1.5 text-sm text-white w-full focus:outline-none focus:border-brand;
-    }
-  </style>
-</head>
-<body class="bg-gray-900 text-gray-100 min-h-screen" x-cloak>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pusher Server · Dashboard</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg:       #07080f;
+    --surface:  #0d0e1a;
+    --card:     rgba(255,255,255,0.03);
+    --border:   rgba(255,255,255,0.06);
+    --orange:   #f97316;
+    --indigo:   #6366f1;
+    --green:    #22c55e;
+    --red:      #ef4444;
+    --yellow:   #eab308;
+    --cyan:     #06b6d4;
+    --text:     #e2e8f0;
+    --muted:    #64748b;
+    --sidebar:  220px;
+  }
 
-<!-- ── Auth gate ─────────────────────────────────────────────────────────────── -->
-<div x-show="!authenticated" class="min-h-screen flex items-center justify-center">
-  <div class="card w-full max-w-sm space-y-5">
-    <div class="flex items-center gap-3">
-      <span class="text-2xl">🔌</span>
-      <div>
-        <h1 class="font-semibold text-white">pusher-server</h1>
-        <p class="text-xs text-gray-400">Dashboard</p>
-      </div>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.08); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.14); }
+
+  .auth-backdrop {
+    position: fixed; inset: 0;
+    background: var(--bg);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 999;
+  }
+  .auth-card {
+    width: 360px;
+    background: rgba(255,255,255,0.03);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 40px 36px;
+    backdrop-filter: blur(20px);
+    box-shadow: 0 0 80px rgba(249,115,22,0.08);
+  }
+
+  .layout { display: flex; height: 100vh; overflow: hidden; }
+
+  .sidebar {
+    width: var(--sidebar);
+    min-width: var(--sidebar);
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    overflow: hidden;
+  }
+  .sidebar-logo {
+    padding: 24px 20px 20px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .sidebar-nav {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 10px;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--muted);
+    transition: all 0.15s ease;
+    border: 1px solid transparent;
+  }
+  .nav-item:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .nav-item.active {
+    background: rgba(249,115,22,0.1);
+    border-color: rgba(249,115,22,0.2);
+    color: var(--orange);
+  }
+  .nav-item .icon { width: 16px; height: 16px; opacity: 0.8; flex-shrink: 0; }
+  .sidebar-footer {
+    padding: 16px;
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .main {
+    flex: 1;
+    overflow-y: auto;
+    display: flex; flex-direction: column;
+  }
+  .topbar {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(7,8,15,0.85);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    padding: 0 28px;
+    height: 56px;
+    display: flex; align-items: center; justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .page-content { padding: 28px; flex: 1; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    backdrop-filter: blur(10px);
+    transition: border-color 0.2s, box-shadow 0.2s;
+    overflow: hidden;
+  }
+  .card:hover { border-color: rgba(255,255,255,0.1); }
+
+  .stat-card {
+    padding: 20px 22px 16px;
+    position: relative;
+    overflow: hidden;
+  }
+  .stat-card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, var(--accent-color, rgba(255,255,255,0.1)), transparent);
+  }
+  .stat-card .glow {
+    position: absolute;
+    top: -30px; right: -20px;
+    width: 80px; height: 80px;
+    border-radius: 50%;
+    filter: blur(30px);
+    opacity: 0.15;
+    background: var(--accent-color, white);
+    pointer-events: none;
+  }
+
+  .live-dot {
+    position: relative;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .live-dot::before {
+    content: '';
+    position: absolute;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    animation: ping 1.5s cubic-bezier(0,0,.2,1) infinite;
+    opacity: 0.6;
+  }
+  .live-dot .dot-inner {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    position: relative; z-index: 1;
+  }
+  @keyframes ping {
+    75%, 100% { transform: scale(2.2); opacity: 0; }
+  }
+
+  .badge {
+    display: inline-flex; align-items: center;
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 11px; font-weight: 600;
+    letter-spacing: 0.3px;
+  }
+  .badge-green  { background: rgba(34,197,94,0.12);  color: #4ade80; border: 1px solid rgba(34,197,94,0.2); }
+  .badge-red    { background: rgba(239,68,68,0.12);   color: #f87171; border: 1px solid rgba(239,68,68,0.2); }
+  .badge-orange { background: rgba(249,115,22,0.12); color: #fb923c; border: 1px solid rgba(249,115,22,0.2); }
+  .badge-indigo { background: rgba(99,102,241,0.12); color: #a5b4fc; border: 1px solid rgba(99,102,241,0.2); }
+  .badge-muted  { background: rgba(255,255,255,0.05); color: var(--muted); border: 1px solid var(--border); }
+
+  .input {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    color: var(--text);
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+    width: 100%;
+  }
+  .input:focus {
+    border-color: rgba(249,115,22,0.5);
+    box-shadow: 0 0 0 3px rgba(249,115,22,0.1);
+  }
+
+  .toggle {
+    appearance: none;
+    width: 36px; height: 20px;
+    background: rgba(255,255,255,0.1);
+    border-radius: 99px;
+    cursor: pointer;
+    position: relative;
+    transition: background 0.2s;
+    flex-shrink: 0;
+  }
+  .toggle::after {
+    content: '';
+    position: absolute;
+    top: 3px; left: 3px;
+    width: 14px; height: 14px;
+    border-radius: 50%;
+    background: white;
+    transition: transform 0.2s, background 0.2s;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+  }
+  .toggle:checked { background: var(--orange); }
+  .toggle:checked::after { transform: translateX(16px); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 8px 16px;
+    border-radius: 8px;
+    font-size: 13.5px; font-weight: 500;
+    cursor: pointer; border: none;
+    transition: all 0.15s;
+  }
+  .btn-primary {
+    background: var(--orange);
+    color: white;
+    box-shadow: 0 0 20px rgba(249,115,22,0.3);
+  }
+  .btn-primary:hover { background: #ea6d10; box-shadow: 0 0 30px rgba(249,115,22,0.45); }
+  .btn-ghost {
+    background: rgba(255,255,255,0.05);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  .btn-ghost:hover { background: rgba(255,255,255,0.08); }
+  .btn-danger { background: rgba(239,68,68,0.15); color: #f87171; border: 1px solid rgba(239,68,68,0.2); }
+  .btn-danger:hover { background: rgba(239,68,68,0.25); }
+
+  .progress {
+    height: 4px;
+    background: rgba(255,255,255,0.06);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    border-radius: 99px;
+    transition: width 0.6s ease;
+  }
+
+  .app-avatar {
+    width: 34px; height: 34px;
+    border-radius: 9px;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 13px;
+    flex-shrink: 0;
+  }
+
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--muted);
+    margin-bottom: 12px;
+  }
+
+  .gradient-text {
+    background: linear-gradient(135deg, #f97316 0%, #fb923c 50%, #fbbf24 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  .divider { height: 1px; background: var(--border); }
+
+  .chip {
+    font-size: 11.5px;
+    padding: 2px 7px;
+    background: rgba(255,255,255,0.07);
+    border-radius: 6px;
+    color: var(--muted);
+  }
+
+  .nav-section {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: rgba(100,116,139,0.6);
+    padding: 10px 12px 4px;
+  }
+
+  .webhook-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 14px;
+    background: rgba(255,255,255,0.02);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+
+  [x-cloak] { display: none !important; }
+
+  .fade-enter { animation: fadeIn 0.2s ease; }
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  .chart-wrap { position: relative; }
+</style>
+</head>
+<body x-data="dashboard()" x-init="init()" x-cloak>
+
+<!-- Auth Gate -->
+<div class="auth-backdrop" x-show="needsAuth" x-transition.opacity>
+  <div class="auth-card">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:28px;">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+        <rect width="28" height="28" rx="8" fill="#f97316" fill-opacity="0.15"/>
+        <circle cx="14" cy="14" r="5" fill="#f97316"/>
+        <circle cx="14" cy="14" r="9" stroke="#f97316" stroke-opacity="0.4" stroke-width="1.5" fill="none"/>
+      </svg>
+      <span style="font-size:18px;font-weight:700;" class="gradient-text">Pusher Server</span>
     </div>
-    <div>
-      <label class="block text-sm text-gray-400 mb-1">Admin key</label>
-      <input type="password" x-model="keyInput" placeholder="Leave empty if no key is set"
-        @keydown.enter="login()" />
-      <p x-show="loginError" class="text-xs text-red-400 mt-1" x-text="loginError"></p>
-    </div>
-    <button class="btn-primary w-full text-center" @click="login()">Enter dashboard</button>
+    <p style="font-size:13px;color:var(--muted);margin-bottom:20px;line-height:1.6;">
+      Enter your admin key to access the monitoring dashboard.
+    </p>
+    <input
+      class="input" type="password" placeholder="Admin key"
+      x-model="authKey"
+      x-on:keydown.enter="submitAuth()"
+      style="margin-bottom:8px;"
+    >
+    <p x-show="authError" style="font-size:12px;color:var(--red);margin-bottom:10px;" x-text="authError"></p>
+    <button class="btn btn-primary" style="width:100%;margin-top:4px;" x-on:click="submitAuth()">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
+      Sign in
+    </button>
+    <p style="font-size:11.5px;color:var(--muted);text-align:center;margin-top:18px;">No key configured = leave blank</p>
   </div>
 </div>
 
-<!-- ── Main layout ────────────────────────────────────────────────────────────── -->
-<div x-show="authenticated" class="flex flex-col min-h-screen">
+<!-- Main Layout -->
+<div class="layout" x-show="!needsAuth">
 
-  <!-- Topbar -->
-  <header class="border-b border-gray-800 px-6 py-3 flex items-center justify-between">
-    <div class="flex items-center gap-3">
-      <span class="text-xl">🔌</span>
-      <span class="font-semibold tracking-tight text-white">pusher-server</span>
-      <span class="text-xs text-gray-500">dashboard</span>
-    </div>
-    <div class="flex items-center gap-4">
-      <!-- Status -->
-      <div class="flex items-center gap-2 text-sm">
-        <span :class="connected ? 'bg-green-400 animate-pulse2' : 'bg-red-400'" class="dot"></span>
-        <span :class="connected ? 'text-green-400' : 'text-red-400'" x-text="connected ? 'Live' : 'Disconnected'"></span>
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="sidebar-logo">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div style="width:32px;height:32px;border-radius:9px;background:rgba(249,115,22,0.15);border:1px solid rgba(249,115,22,0.25);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+          <svg width="16" height="16" viewBox="0 0 28 28" fill="none">
+            <circle cx="14" cy="14" r="5" fill="#f97316"/>
+            <circle cx="14" cy="14" r="9" stroke="#f97316" stroke-opacity="0.5" stroke-width="1.5" fill="none"/>
+          </svg>
+        </div>
+        <div>
+          <div style="font-size:14px;font-weight:700;line-height:1.2;" class="gradient-text">Pusher</div>
+          <div style="font-size:10.5px;color:var(--muted);letter-spacing:0.3px;">Server Dashboard</div>
+        </div>
       </div>
-      <span class="text-xs text-gray-600">v0.3.0</span>
-      <button class="text-gray-500 hover:text-gray-300 text-sm" @click="logout()">Sign out</button>
     </div>
-  </header>
 
-  <!-- Main content -->
-  <main class="flex-1 px-6 py-6 max-w-[1400px] mx-auto w-full">
+    <nav class="sidebar-nav">
+      <div class="nav-section">Monitor</div>
+      <div class="nav-item" :class="page==='overview' && 'active'" x-on:click="page='overview'">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+        Overview
+      </div>
+      <div class="nav-item" :class="page==='apps' && 'active'" x-on:click="page='apps'">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+        Applications
+        <span class="chip" style="margin-left:auto;" x-text="apps.length"></span>
+      </div>
 
-    <!-- Tabs -->
-    <nav class="flex gap-1 mb-6 border-b border-gray-800 pb-0">
-      <template x-for="tab in ['Overview','Apps','Settings']" :key="tab">
-        <button
-          class="px-4 py-2 text-sm font-medium rounded-t-lg transition-colors -mb-px border-b-2"
-          :class="activeTab === tab
-            ? 'text-white border-brand'
-            : 'text-gray-500 border-transparent hover:text-gray-300'"
-          @click="activeTab = tab"
-          x-text="tab">
-        </button>
-      </template>
+      <div class="nav-section" style="margin-top:8px;">Manage</div>
+      <div class="nav-item" :class="page==='settings' && 'active'" x-on:click="page='settings'">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M4.93 4.93a10 10 0 0 0 0 14.14"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/></svg>
+        Settings
+      </div>
     </nav>
 
-    <!-- ── Overview tab ───────────────────────────────────────────────────── -->
-    <div x-show="activeTab === 'Overview'" class="space-y-6">
-
-      <!-- Stat cards -->
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Total Connections</p>
-          <p class="text-3xl font-bold text-white" x-text="fmt(snapshot.total_connections ?? 0)"></p>
-          <p class="text-xs text-gray-500 mt-1">across all apps</p>
+    <div class="sidebar-footer">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <div class="live-dot"><div class="dot-inner"></div></div>
+        <div>
+          <div style="font-size:11.5px;font-weight:600;color:var(--text);">Live</div>
+          <div style="font-size:10.5px;color:var(--muted);">1s interval</div>
         </div>
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Active Channels</p>
-          <p class="text-3xl font-bold text-white" x-text="fmt(snapshot.total_channels ?? 0)"></p>
-          <p class="text-xs text-gray-500 mt-1">occupied right now</p>
-        </div>
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Messages / sec</p>
-          <p class="text-3xl font-bold text-white" x-text="msgRate.toFixed(0)"></p>
-          <p class="text-xs text-gray-500 mt-1">published (1 s avg)</p>
-        </div>
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Msg Dropped</p>
-          <p class="text-3xl font-bold"
-            :class="(snapshot.counters?.messages_dropped ?? 0) > 0 ? 'text-yellow-400' : 'text-white'"
-            x-text="fmt(snapshot.counters?.messages_dropped ?? 0)"></p>
-          <p class="text-xs text-gray-500 mt-1">slow consumers total</p>
-        </div>
+        <button class="btn btn-ghost" style="margin-left:auto;padding:5px 8px;font-size:11px;" x-on:click="signOut()">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
       </div>
+    </div>
+  </aside>
 
-      <!-- Secondary stats row -->
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Auth Failures</p>
-          <p class="text-2xl font-semibold"
-            :class="(snapshot.counters?.auth_failures ?? 0) > 0 ? 'text-red-400' : 'text-white'"
-            x-text="fmt(snapshot.counters?.auth_failures ?? 0)"></p>
-        </div>
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Rate Limit Hits</p>
-          <p class="text-2xl font-semibold"
-            :class="(snapshot.counters?.rate_limit_hits ?? 0) > 0 ? 'text-yellow-400' : 'text-white'"
-            x-text="fmt(snapshot.counters?.rate_limit_hits ?? 0)"></p>
-        </div>
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Webhooks OK</p>
-          <p class="text-2xl font-semibold text-green-400" x-text="fmt(snapshot.counters?.webhook_success ?? 0)"></p>
-        </div>
-        <div class="card">
-          <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Webhooks Failed</p>
-          <p class="text-2xl font-semibold"
-            :class="(snapshot.counters?.webhook_failed ?? 0) > 0 ? 'text-red-400' : 'text-white'"
-            x-text="fmt(snapshot.counters?.webhook_failed ?? 0)"></p>
-        </div>
+  <!-- Main -->
+  <div class="main">
+    <div class="topbar">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <span style="font-size:15px;font-weight:600;" x-text="pageTitle"></span>
+        <span class="badge badge-muted" style="font-size:10.5px;" x-text="currentTime"></span>
       </div>
-
-      <!-- Charts -->
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div class="card">
-          <p class="text-sm font-medium text-gray-300 mb-4">Connections (live)</p>
-          <canvas id="connChart" height="100"></canvas>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div x-show="!connected" class="badge badge-red">
+          <span style="width:6px;height:6px;border-radius:50%;background:#ef4444;display:inline-block;margin-right:5px;"></span>
+          Disconnected
         </div>
-        <div class="card">
-          <p class="text-sm font-medium text-gray-300 mb-4">Messages / sec (published)</p>
-          <canvas id="msgChart" height="100"></canvas>
+        <div x-show="connected" class="badge badge-green">
+          <span style="width:6px;height:6px;border-radius:50%;background:#22c55e;display:inline-block;margin-right:5px;"></span>
+          Live
         </div>
       </div>
     </div>
 
-    <!-- ── Apps tab ───────────────────────────────────────────────────────── -->
-    <div x-show="activeTab === 'Apps'" class="space-y-4">
-      <template x-for="app in snapshot.apps ?? []" :key="app.id">
-        <div class="card space-y-4">
-          <!-- App header row -->
-          <div class="flex items-center justify-between gap-4 flex-wrap">
-            <div class="flex items-center gap-3">
-              <span :class="app.enabled ? 'badge-green' : 'badge-red'">
-                <span class="dot" :class="app.enabled ? 'bg-green-400' : 'bg-red-400'"></span>
-                <span x-text="app.enabled ? 'enabled' : 'disabled'"></span>
-              </span>
-              <div>
-                <span class="font-semibold text-white" x-text="app.id"></span>
-                <span class="text-gray-500 text-sm ml-2" x-text="app.name ?? ''"></span>
+    <div class="page-content">
+
+      <!-- Overview -->
+      <div x-show="page==='overview'" class="fade-enter">
+
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:14px;">
+
+          <div class="card stat-card" style="--accent-color:#6366f1;">
+            <div class="glow"></div>
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;">
+              <div style="font-size:12px;color:var(--muted);font-weight:500;">Connections</div>
+              <div style="width:30px;height:30px;border-radius:8px;background:rgba(99,102,241,0.12);border:1px solid rgba(99,102,241,0.2);display:flex;align-items:center;justify-content:center;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
               </div>
             </div>
-            <div class="flex items-center gap-6 text-sm text-gray-400">
-              <div><span class="font-semibold text-white" x-text="fmt(app.connections)"></span> conn</div>
-              <div><span class="font-semibold text-white" x-text="fmt(app.channels)"></span> channels</div>
-              <button class="btn-ghost text-xs"
-                @click="selectedApp === app.id ? selectedApp = null : loadChannels(app.id)">
-                <span x-text="selectedApp === app.id ? '▲ Hide channels' : '▼ Channels'"></span>
-              </button>
+            <div style="font-size:28px;font-weight:700;letter-spacing:-0.5px;color:white;margin-bottom:4px;" x-text="fmt(snap.total_connections)"></div>
+            <canvas x-ref="sparkConn" height="32" style="width:100%;opacity:0.7;"></canvas>
+          </div>
+
+          <div class="card stat-card" style="--accent-color:#06b6d4;">
+            <div class="glow"></div>
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;">
+              <div style="font-size:12px;color:var(--muted);font-weight:500;">Channels</div>
+              <div style="width:30px;height:30px;border-radius:8px;background:rgba(6,182,212,0.12);border:1px solid rgba(6,182,212,0.2);display:flex;align-items:center;justify-content:center;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#06b6d4" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              </div>
+            </div>
+            <div style="font-size:28px;font-weight:700;letter-spacing:-0.5px;color:white;margin-bottom:4px;" x-text="fmt(snap.total_channels)"></div>
+            <canvas x-ref="sparkChan" height="32" style="width:100%;opacity:0.7;"></canvas>
+          </div>
+
+          <div class="card stat-card" style="--accent-color:#f97316;">
+            <div class="glow"></div>
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;">
+              <div style="font-size:12px;color:var(--muted);font-weight:500;">Published</div>
+              <div style="width:30px;height:30px;border-radius:8px;background:rgba(249,115,22,0.12);border:1px solid rgba(249,115,22,0.2);display:flex;align-items:center;justify-content:center;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f97316" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              </div>
+            </div>
+            <div style="font-size:28px;font-weight:700;letter-spacing:-0.5px;color:white;margin-bottom:4px;" x-text="fmt(snap.counters?.messages_published ?? 0)"></div>
+            <canvas x-ref="sparkPub" height="32" style="width:100%;opacity:0.7;"></canvas>
+          </div>
+
+          <div class="card stat-card" style="--accent-color:#22c55e;">
+            <div class="glow"></div>
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:12px;">
+              <div style="font-size:12px;color:var(--muted);font-weight:500;">Delivered</div>
+              <div style="width:30px;height:30px;border-radius:8px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.2);display:flex;align-items:center;justify-content:center;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+              </div>
+            </div>
+            <div style="font-size:28px;font-weight:700;letter-spacing:-0.5px;color:white;margin-bottom:4px;" x-text="fmt(snap.counters?.messages_delivered ?? 0)"></div>
+            <canvas x-ref="sparkDel" height="32" style="width:100%;opacity:0.7;"></canvas>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px;">
+          <div class="card" style="padding:20px 22px;">
+            <div class="section-title">Error &amp; Rate Metrics</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+              <div style="padding:14px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:10px;">
+                <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Auth Failures</div>
+                <div style="font-size:20px;font-weight:700;color:#f87171;" x-text="fmt(snap.counters?.auth_failures ?? 0)"></div>
+              </div>
+              <div style="padding:14px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:10px;">
+                <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Rate Limit Hits</div>
+                <div style="font-size:20px;font-weight:700;color:#fbbf24;" x-text="fmt(snap.counters?.rate_limit_hits ?? 0)"></div>
+              </div>
+              <div style="padding:14px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:10px;">
+                <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Rejected</div>
+                <div style="font-size:20px;font-weight:700;color:#f87171;" x-text="fmt(snap.counters?.connections_rejected ?? 0)"></div>
+              </div>
+              <div style="padding:14px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:10px;">
+                <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Dropped</div>
+                <div style="font-size:20px;font-weight:700;color:#fbbf24;" x-text="fmt(snap.counters?.messages_dropped ?? 0)"></div>
+              </div>
             </div>
           </div>
 
-          <!-- Channels list -->
-          <div x-show="selectedApp === app.id" class="border-t border-gray-700 pt-4">
-            <div x-show="channelsLoading" class="text-sm text-gray-500">Loading…</div>
-            <div x-show="!channelsLoading">
-              <div x-show="(channels[app.id] ?? []).length === 0"
-                class="text-sm text-gray-500">No active channels.</div>
-              <table x-show="(channels[app.id] ?? []).length > 0" class="w-full text-sm">
-                <thead>
-                  <tr class="text-xs text-gray-500 uppercase text-left border-b border-gray-700">
-                    <th class="pb-2 pr-4">Channel</th>
-                    <th class="pb-2 pr-4">Type</th>
-                    <th class="pb-2 pr-4">Subscribers</th>
-                    <th class="pb-2">Members</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <template x-for="ch in channels[app.id] ?? []" :key="ch.name">
-                    <tr class="border-b border-gray-800 last:border-0">
-                      <td class="py-1.5 pr-4 font-mono text-xs text-gray-200" x-text="ch.name"></td>
-                      <td class="py-1.5 pr-4">
-                        <span :class="{
-                          'badge-green':  ch.channel_type === 'public',
-                          'badge-yellow': ch.channel_type === 'private',
-                          'badge-red':    ch.channel_type === 'presence'
-                        }" x-text="ch.channel_type"></span>
-                      </td>
-                      <td class="py-1.5 pr-4 text-gray-300" x-text="ch.subscribers"></td>
-                      <td class="py-1.5 text-gray-300" x-text="ch.user_count ?? '—'"></td>
-                    </tr>
-                  </template>
-                </tbody>
-              </table>
+          <div class="card" style="padding:20px 22px;">
+            <div class="section-title">Webhook Deliveries</div>
+            <div style="display:flex;align-items:center;gap:16px;margin-bottom:18px;">
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Success</div>
+                <div style="font-size:26px;font-weight:700;color:#4ade80;" x-text="fmt(snap.counters?.webhook_success ?? 0)"></div>
+              </div>
+              <div style="width:1px;height:40px;background:var(--border);"></div>
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Failed</div>
+                <div style="font-size:26px;font-weight:700;color:#f87171;" x-text="fmt(snap.counters?.webhook_failed ?? 0)"></div>
+              </div>
+              <div style="margin-left:auto;text-align:right;">
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Success rate</div>
+                <div style="font-size:18px;font-weight:700;color:white;" x-text="webhookRate()"></div>
+              </div>
+            </div>
+            <div class="progress">
+              <div class="progress-fill" style="background:linear-gradient(90deg,#22c55e,#4ade80);" :style="`width:${webhookPct()}%`"></div>
             </div>
           </div>
         </div>
-      </template>
 
-      <div x-show="(snapshot.apps ?? []).length === 0" class="text-gray-500 text-sm">
-        No apps configured.
-      </div>
-    </div>
-
-    <!-- ── Settings tab ───────────────────────────────────────────────────── -->
-    <div x-show="activeTab === 'Settings'" class="space-y-6">
-      <template x-for="app in appSettings" :key="app.id">
-        <div class="card space-y-5">
-          <!-- Header -->
-          <div class="flex items-center justify-between">
-            <div>
-              <h3 class="font-semibold text-white" x-text="app.id"></h3>
-              <p class="text-xs text-gray-500 mt-0.5" x-text="app.name"></p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+          <div class="card" style="padding:20px 22px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
+              <div class="section-title" style="margin-bottom:0;">Connections (60s)</div>
+              <span class="badge badge-indigo">Live</span>
             </div>
-            <div class="flex items-center gap-3">
-              <span x-show="app.saved" class="text-xs text-green-400">✓ Saved</span>
-              <button class="btn-primary text-xs" @click="saveApp(app)">Save changes</button>
+            <div class="chart-wrap" style="height:160px;">
+              <canvas x-ref="connChart"></canvas>
             </div>
           </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
-            <!-- Left column -->
-            <div class="space-y-4">
-              <div class="flex items-center justify-between">
-                <div>
-                  <p class="text-sm font-medium text-gray-200">App enabled</p>
-                  <p class="text-xs text-gray-500">Disabling rejects new connections immediately</p>
-                </div>
-                <button
-                  class="relative w-11 h-6 rounded-full transition-colors"
-                  :class="app.enabled ? 'bg-brand' : 'bg-gray-600'"
-                  @click="app.enabled = !app.enabled">
-                  <span class="absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform"
-                    :class="app.enabled ? 'translate-x-5' : 'translate-x-0'"></span>
-                </button>
-              </div>
-
-              <div class="flex items-center justify-between">
-                <div>
-                  <p class="text-sm font-medium text-gray-200">Client events</p>
-                  <p class="text-xs text-gray-500">Allow <code class="text-brand">client-*</code> messages</p>
-                </div>
-                <button
-                  class="relative w-11 h-6 rounded-full transition-colors"
-                  :class="app.enable_client_messages ? 'bg-brand' : 'bg-gray-600'"
-                  @click="app.enable_client_messages = !app.enable_client_messages">
-                  <span class="absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform"
-                    :class="app.enable_client_messages ? 'translate-x-5' : 'translate-x-0'"></span>
-                </button>
-              </div>
-
-              <div>
-                <label class="text-sm font-medium text-gray-200 block mb-1">Max connections</label>
-                <input type="number" x-model.number="app.max_connections" min="1" />
-              </div>
-
-              <div class="rounded-lg bg-gray-700/40 p-3 space-y-1 text-xs">
-                <p class="text-gray-400">App key <span class="font-mono text-gray-200 ml-2" x-text="app.key"></span></p>
-              </div>
+          <div class="card" style="padding:20px 22px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
+              <div class="section-title" style="margin-bottom:0;">Messages/s (60s)</div>
+              <span class="badge badge-orange">Live</span>
             </div>
+            <div class="chart-wrap" style="height:160px;">
+              <canvas x-ref="msgChart"></canvas>
+            </div>
+          </div>
+        </div>
+      </div>
 
-            <!-- Right column: Webhooks -->
-            <div class="space-y-3">
-              <div class="flex items-center justify-between">
-                <p class="text-sm font-medium text-gray-200">Webhooks</p>
-                <button class="btn-ghost text-xs" @click="addWebhook(app)">+ Add</button>
-              </div>
+      <!-- Apps -->
+      <div x-show="page==='apps'" class="fade-enter">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;">
+          <p style="font-size:13px;color:var(--muted);">
+            <span x-text="apps.length"></span> application<span x-show="apps.length!==1">s</span> configured
+          </p>
+        </div>
 
-              <template x-for="(hook, idx) in app.webhooks" :key="idx">
-                <div class="bg-gray-700/50 rounded-lg p-3 space-y-2">
-                  <div class="flex items-start gap-2">
-                    <input type="url" x-model="hook.url" placeholder="https://yourapp.com/webhooks" class="flex-1" />
-                    <button class="text-red-400 hover:text-red-300 text-lg leading-none mt-0.5"
-                      @click="app.webhooks.splice(idx, 1)">×</button>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <template x-for="app in apps" :key="app.id">
+            <div class="card" style="overflow:visible;">
+              <div style="padding:16px 20px;display:flex;align-items:center;gap:14px;cursor:pointer;" x-on:click="toggleApp(app.id)">
+                <div class="app-avatar" :style="`background:${appColor(app.id)}22;border:1px solid ${appColor(app.id)}44;color:${appColor(app.id)};`" x-text="appInitials(app.name)"></div>
+                <div style="flex:1;min-width:0;">
+                  <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;">
+                    <span style="font-size:14px;font-weight:600;" x-text="app.name"></span>
+                    <span class="badge" :class="app.enabled ? 'badge-green' : 'badge-red'" x-text="app.enabled ? 'Enabled' : 'Disabled'"></span>
                   </div>
-                  <div class="flex flex-wrap gap-2">
-                    <template x-for="evt in ['channel_occupied','channel_vacated','member_added','member_removed','client_event']" :key="evt">
-                      <label class="flex items-center gap-1.5 cursor-pointer select-none">
-                        <input type="checkbox"
-                          :checked="hook.event_types.includes(evt)"
-                          @change="toggleEvt(hook, evt)"
-                          class="accent-brand" />
-                        <span class="text-xs text-gray-300" x-text="evt"></span>
-                      </label>
+                  <div style="font-size:12px;color:var(--muted);font-family:monospace;" x-text="'ID: ' + app.id"></div>
+                </div>
+                <div style="display:flex;align-items:center;gap:20px;flex-shrink:0;">
+                  <div style="text-align:center;">
+                    <div style="font-size:18px;font-weight:700;color:white;" x-text="fmt(app.connections)"></div>
+                    <div style="font-size:10.5px;color:var(--muted);">connections</div>
+                  </div>
+                  <div style="text-align:center;">
+                    <div style="font-size:18px;font-weight:700;color:white;" x-text="fmt(app.channels)"></div>
+                    <div style="font-size:10.5px;color:var(--muted);">channels</div>
+                  </div>
+                  <div style="width:80px;">
+                    <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+                      <span style="font-size:10px;color:var(--muted);">Capacity</span>
+                      <span style="font-size:10px;color:var(--muted);" x-text="connPct(app) + '%'"></span>
+                    </div>
+                    <div class="progress">
+                      <div class="progress-fill" :style="`width:${connPct(app)}%;background:${connColor(app)};`"></div>
+                    </div>
+                  </div>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);transition:transform 0.2s;" :style="expandedApp===app.id ? 'transform:rotate(180deg)' : ''"><polyline points="6 9 12 15 18 9"/></svg>
+                </div>
+              </div>
+
+              <div x-show="expandedApp===app.id" style="border-top:1px solid var(--border);padding:16px 20px;">
+                <div x-show="loadingChannels[app.id]" style="color:var(--muted);font-size:13px;padding:8px 0;">Loading channels…</div>
+                <div x-show="!loadingChannels[app.id] && (!channels[app.id] || channels[app.id].length === 0)" style="color:var(--muted);font-size:13px;padding:8px 0;">No active channels.</div>
+                <div x-show="!loadingChannels[app.id] && channels[app.id]?.length > 0">
+                  <div class="section-title">Active Channels (<span x-text="channels[app.id]?.length ?? 0"></span>)</div>
+                  <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;">
+                    <template x-for="ch in channels[app.id]" :key="ch.name">
+                      <div style="padding:10px 12px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:8px;display:flex;align-items:center;gap:10px;">
+                        <span class="badge" :class="chBadge(ch.channel_type)" x-text="ch.channel_type" style="font-size:9.5px;"></span>
+                        <span style="font-size:12.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;" x-text="ch.name"></span>
+                        <span style="font-size:11.5px;color:var(--muted);flex-shrink:0;" x-text="ch.subscribers + ' sub'"></span>
+                      </div>
                     </template>
                   </div>
                 </div>
-              </template>
-
-              <div x-show="app.webhooks.length === 0" class="text-xs text-gray-500">
-                No webhooks configured.
               </div>
             </div>
+          </template>
+
+          <div x-show="apps.length===0" class="card" style="padding:40px;text-align:center;color:var(--muted);">
+            No applications configured.
           </div>
         </div>
-      </template>
-    </div>
+      </div>
 
-  </main>
+      <!-- Settings -->
+      <div x-show="page==='settings'" class="fade-enter">
+        <div style="max-width:680px;">
+          <template x-for="app in apps" :key="app.id">
+            <div class="card" style="margin-bottom:14px;padding:22px 24px;">
+              <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;">
+                <div class="app-avatar" :style="`background:${appColor(app.id)}22;border:1px solid ${appColor(app.id)}44;color:${appColor(app.id)};`" x-text="appInitials(app.name)"></div>
+                <div>
+                  <div style="font-size:14px;font-weight:600;" x-text="app.name"></div>
+                  <div style="font-size:12px;color:var(--muted);font-family:monospace;" x-text="app.id"></div>
+                </div>
+                <div style="margin-left:auto;display:flex;gap:8px;align-items:center;">
+                  <span style="font-size:11px;color:var(--muted);">Key:</span>
+                  <span style="font-size:11px;font-family:monospace;color:var(--text);" x-text="app.key"></span>
+                </div>
+              </div>
+
+              <div class="divider" style="margin-bottom:16px;"></div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
+                <div>
+                  <div style="font-size:13.5px;font-weight:500;">App Enabled</div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:2px;">Accept new connections and events</div>
+                </div>
+                <input type="checkbox" class="toggle" :checked="app.enabled"
+                  x-on:change="patch(app.id, {enabled: $event.target.checked})">
+              </div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
+                <div>
+                  <div style="font-size:13.5px;font-weight:500;">Client Messages</div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:2px;">Allow client-to-client events on private/presence channels</div>
+                </div>
+                <input type="checkbox" class="toggle" :checked="app.enable_client_messages"
+                  x-on:change="patch(app.id, {enable_client_messages: $event.target.checked})">
+              </div>
+
+              <div style="margin-bottom:18px;">
+                <div style="font-size:13.5px;font-weight:500;margin-bottom:6px;">Max Connections</div>
+                <div style="display:flex;gap:8px;">
+                  <input type="number" class="input" min="1" style="max-width:160px;"
+                    :value="app.max_connections"
+                    x-on:keydown.enter="patchMaxConn(app.id, $event.target.value)">
+                  <button class="btn btn-ghost" style="flex-shrink:0;"
+                    x-on:click="patchMaxConn(app.id, $el.previousElementSibling.value)">Apply</button>
+                </div>
+                <div style="font-size:11.5px;color:var(--muted);margin-top:5px;">
+                  Current: <span x-text="fmt(app.connections)"></span> connected / <span x-text="fmt(app.max_connections)"></span> max
+                </div>
+              </div>
+
+              <div>
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+                  <div style="font-size:13.5px;font-weight:500;">Webhooks</div>
+                  <button class="btn btn-ghost" style="padding:5px 10px;font-size:12px;" x-on:click="addWebhook(app)">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    Add
+                  </button>
+                </div>
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  <div x-show="app.webhooks.length === 0" style="font-size:12.5px;color:var(--muted);padding:12px;text-align:center;background:rgba(255,255,255,0.02);border:1px dashed var(--border);border-radius:8px;">
+                    No webhooks configured
+                  </div>
+                  <template x-for="(wh, idx) in app.webhooks" :key="idx">
+                    <div class="webhook-row">
+                      <div style="flex:1;min-width:0;">
+                        <div style="font-size:12.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" x-text="wh.url"></div>
+                        <div style="display:flex;gap:4px;margin-top:4px;flex-wrap:wrap;">
+                          <template x-for="ev in wh.event_types" :key="ev">
+                            <span class="badge badge-indigo" style="font-size:9.5px;" x-text="ev"></span>
+                          </template>
+                        </div>
+                      </div>
+                      <button class="btn btn-danger" style="padding:5px 8px;flex-shrink:0;"
+                        x-on:click="removeWebhook(app, idx)">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+                      </button>
+                    </div>
+                  </template>
+                </div>
+              </div>
+
+              <div x-show="saveMsg[app.id]" style="margin-top:14px;display:flex;align-items:center;gap:6px;color:#4ade80;font-size:12.5px;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+                <span x-text="saveMsg[app.id]"></span>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<!-- Webhook Modal -->
+<div x-show="webhookModal.open" x-cloak
+  style="position:fixed;inset:0;background:rgba(0,0,0,0.6);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;z-index:500;"
+  x-on:click.self="webhookModal.open=false">
+  <div class="card" style="width:440px;padding:28px;box-shadow:0 0 60px rgba(0,0,0,0.5);">
+    <div style="font-size:15px;font-weight:600;margin-bottom:18px;">Add Webhook</div>
+    <div style="margin-bottom:12px;">
+      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">URL</label>
+      <input type="url" class="input" placeholder="https://example.com/webhook" x-model="webhookModal.url">
+    </div>
+    <div style="margin-bottom:18px;">
+      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Event types <span style="opacity:0.5;">(comma-separated)</span></label>
+      <input type="text" class="input" placeholder="channel_occupied, channel_vacated, member_added" x-model="webhookModal.events">
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn btn-ghost" x-on:click="webhookModal.open=false">Cancel</button>
+      <button class="btn btn-primary" x-on:click="saveWebhook()">Save webhook</button>
+    </div>
+  </div>
 </div>
 
 <script>
 function dashboard() {
+  const HIST = 60;
+
   return {
-    // ── State ────────────────────────────────────────────────────────────────
-    authenticated: false,
-    keyInput:      '',
-    loginError:    '',
-    adminKey:      '',
+    needsAuth: true,
+    authKey:   '',
+    authError: '',
+    page:          'overview',
     connected:     false,
-    activeTab:     'Overview',
-    snapshot:      {},
-    appSettings:   [],
-    selectedApp:   null,
+    snap:          { total_connections: 0, total_channels: 0, apps: [], counters: {} },
+    apps:          [],
     channels:      {},
-    channelsLoading: false,
+    loadingChannels: {},
+    expandedApp:   null,
+    saveMsg:       {},
+    currentTime:   '',
+    connChart:     null,
+    msgChart:      null,
+    history: {
+      conn: Array(HIST).fill(0),
+      chan:  Array(HIST).fill(0),
+      pub:  Array(HIST).fill(0),
+      del:  Array(HIST).fill(0),
+      msgs: Array(HIST).fill(0),
+    },
+    webhookModal: { open: false, appId: null, url: '', events: '' },
 
-    // Chart state
-    connHistory: Array(60).fill(0),
-    msgHistory:  Array(60).fill(0),
-    prevPublished: null,
-    connChart: null,
-    msgChart:  null,
-    msgRate:   0,
-    es:        null,
-
-    // ── Init ─────────────────────────────────────────────────────────────────
     init() {
-      const stored = sessionStorage.getItem('pusher_admin_key')
-      if (stored !== null) {
-        this.adminKey = stored
-        this.authenticated = true
-        this.$nextTick(() => this.start())
+      const stored = sessionStorage.getItem('admin_key');
+      if (stored !== null) { this.authKey = stored; this.boot(); }
+      setInterval(() => {
+        const d = new Date();
+        this.currentTime = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      }, 1000);
+    },
+
+    submitAuth() {
+      this.authError = '';
+      this.authKey = (this.authKey || '').trim();
+      sessionStorage.setItem('admin_key', this.authKey);
+      this.boot();
+    },
+
+    boot() {
+      this.needsAuth = false;
+      this.$nextTick(() => {
+        this.initCharts();
+        this.connectSSE();
+        this.fetchApps();
+      });
+    },
+
+    signOut() {
+      sessionStorage.removeItem('admin_key');
+      this.needsAuth = true;
+      this.authKey = '';
+      this.connected = false;
+    },
+
+    apiHeaders() {
+      const h = { 'Content-Type': 'application/json' };
+      if (this.authKey) h['X-Admin-Key'] = this.authKey;
+      return h;
+    },
+
+    connectSSE() {
+      const url = '/dashboard/api/stream' + (this.authKey ? `?key=${encodeURIComponent(this.authKey)}` : '');
+      const es = new EventSource(url);
+      es.addEventListener('metrics', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          const oldPub = this.snap.counters?.messages_published ?? 0;
+          this.snap = data;
+          this.connected = true;
+          const push = (arr, v) => { arr.push(v); if (arr.length > HIST) arr.shift(); };
+          push(this.history.conn, data.total_connections);
+          push(this.history.chan, data.total_channels);
+          push(this.history.pub, data.counters?.messages_published ?? 0);
+          push(this.history.del, data.counters?.messages_delivered ?? 0);
+          push(this.history.msgs, Math.max(0, (data.counters?.messages_published ?? 0) - oldPub));
+          this.apps = this.apps.map(a => {
+            const live = data.apps.find(x => x.id === a.id);
+            return live ? { ...a, connections: live.connections, channels: live.channels, enabled: live.enabled } : a;
+          });
+          this.updateCharts();
+          this.updateSparks();
+        } catch (_) {}
+      });
+      es.onerror = () => {
+        this.connected = false;
+        setTimeout(() => this.connectSSE(), 4000);
+        es.close();
+      };
+    },
+
+    async fetchApps() {
+      try {
+        const r = await fetch('/dashboard/api/apps', { headers: this.apiHeaders() });
+        if (r.status === 401) { this.needsAuth = true; return; }
+        const d = await r.json();
+        this.apps = d.apps || [];
+      } catch (_) {}
+    },
+
+    async toggleApp(id) {
+      if (this.expandedApp === id) { this.expandedApp = null; return; }
+      this.expandedApp = id;
+      if (!this.channels[id]) await this.fetchChannels(id);
+    },
+
+    async fetchChannels(appId) {
+      this.loadingChannels[appId] = true;
+      try {
+        const r = await fetch(`/dashboard/api/apps/${appId}/channels`, { headers: this.apiHeaders() });
+        const d = await r.json();
+        this.channels[appId] = d.channels || [];
+      } catch (_) {
+        this.channels[appId] = [];
+      } finally {
+        this.loadingChannels[appId] = false;
       }
     },
 
-    login() {
-      this.loginError = ''
-      this.adminKey = this.keyInput
-      // Quick probe to validate the key
-      fetch('/dashboard/api/overview' + this.qs(), { headers: this.headers() })
-        .then(r => {
-          if (r.status === 401) {
-            this.loginError = 'Invalid admin key'
-          } else {
-            sessionStorage.setItem('pusher_admin_key', this.adminKey)
-            this.authenticated = true
-            this.$nextTick(() => this.start())
-          }
-        })
-        .catch(() => { this.loginError = 'Could not reach server' })
+    async patch(appId, body) {
+      try {
+        const r = await fetch(`/dashboard/api/apps/${appId}`, {
+          method: 'PATCH',
+          headers: this.apiHeaders(),
+          body: JSON.stringify(body),
+        });
+        if (r.ok) {
+          const d = await r.json();
+          this.apps = this.apps.map(a => a.id === appId ? { ...a, ...d } : a);
+          this.flash(appId, 'Saved');
+        }
+      } catch (_) { this.flash(appId, 'Error saving'); }
     },
 
-    logout() {
-      sessionStorage.removeItem('pusher_admin_key')
-      this.es?.close()
-      this.authenticated = false
-      this.keyInput = ''
+    patchMaxConn(appId, val) {
+      const n = parseInt(val, 10);
+      if (!n || n < 1) return;
+      this.patch(appId, { max_connections: n });
     },
 
-    // ── Live stream ───────────────────────────────────────────────────────────
-    start() {
-      this.initCharts()
-      this.loadSettings()
-      this.connect()
-    },
-
-    connect() {
-      const url = '/dashboard/api/stream' + this.qs()
-      this.es = new EventSource(url)
-      this.es.addEventListener('metrics', (e) => {
-        const data = JSON.parse(e.data)
-        this.onSnapshot(data)
-      })
-      this.es.onopen = () => { this.connected = true }
-      this.es.onerror = () => {
-        this.connected = false
-        // Reconnect after 3s (browser handles it automatically for EventSource)
-      }
-    },
-
-    onSnapshot(data) {
-      this.snapshot = data
-
-      // Compute msg/sec
-      const pub = data.counters?.messages_published ?? 0
-      if (this.prevPublished !== null) {
-        this.msgRate = Math.max(0, pub - this.prevPublished)
-      }
-      this.prevPublished = pub
-
-      // Push to history
-      this.connHistory.push(data.total_connections ?? 0)
-      this.connHistory.shift()
-      this.msgHistory.push(this.msgRate)
-      this.msgHistory.shift()
-
-      this.updateCharts()
-    },
-
-    // ── Settings ──────────────────────────────────────────────────────────────
-    async loadSettings() {
-      const r = await fetch('/dashboard/api/apps' + this.qs(), { headers: this.headers() })
-      if (!r.ok) return
-      const { apps } = await r.json()
-      this.appSettings = apps.map(a => ({ ...a, saved: false }))
-    },
-
-    async saveApp(app) {
-      const r = await fetch(`/dashboard/api/apps/${app.id}` + this.qs(), {
-        method: 'PATCH',
-        headers: { ...this.headers(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          enabled:               app.enabled,
-          max_connections:       app.max_connections,
-          enable_client_messages: app.enable_client_messages,
-          webhooks:              app.webhooks,
-        }),
-      })
-      if (r.ok) {
-        app.saved = true
-        setTimeout(() => { app.saved = false }, 2000)
-      }
+    flash(appId, msg) {
+      this.saveMsg[appId] = msg;
+      setTimeout(() => { this.saveMsg[appId] = null; }, 2500);
     },
 
     addWebhook(app) {
-      app.webhooks.push({ url: '', event_types: ['channel_occupied', 'channel_vacated'] })
+      this.webhookModal = { open: true, appId: app.id, url: '', events: '' };
     },
 
-    toggleEvt(hook, evt) {
-      const i = hook.event_types.indexOf(evt)
-      if (i >= 0) hook.event_types.splice(i, 1)
-      else hook.event_types.push(evt)
+    saveWebhook() {
+      const app = this.apps.find(a => a.id === this.webhookModal.appId);
+      if (!app || !this.webhookModal.url) return;
+      const evs = this.webhookModal.events.split(',').map(s => s.trim()).filter(Boolean);
+      const updated = [...app.webhooks, { url: this.webhookModal.url, event_types: evs }];
+      this.patch(app.id, { webhooks: updated });
+      this.webhookModal.open = false;
     },
 
-    // ── Channels ──────────────────────────────────────────────────────────────
-    async loadChannels(appId) {
-      this.selectedApp = appId
-      this.channelsLoading = true
-      const r = await fetch(`/dashboard/api/apps/${appId}/channels` + this.qs(), { headers: this.headers() })
-      this.channelsLoading = false
-      if (r.ok) {
-        const { channels } = await r.json()
-        this.channels[appId] = channels
-      }
+    removeWebhook(app, idx) {
+      const updated = app.webhooks.filter((_, i) => i !== idx);
+      this.patch(app.id, { webhooks: updated });
     },
 
-    // ── Charts ────────────────────────────────────────────────────────────────
     initCharts() {
-      const labels = Array(60).fill('')
-      const opts = (color) => ({
-        responsive: true,
-        animation: false,
-        plugins: { legend: { display: false } },
-        scales: {
-          x: { grid: { color: '#374151' }, ticks: { color: '#6b7280', maxTicksLimit: 6 } },
-          y: { grid: { color: '#374151' }, ticks: { color: '#6b7280' }, beginAtZero: true },
-        },
-      })
-
-      const connCtx = document.getElementById('connChart')
-      if (connCtx) {
-        this.connChart = new Chart(connCtx, {
+      Chart.defaults.color = '#64748b';
+      Chart.defaults.font.family = "'Inter', system-ui, sans-serif";
+      Chart.defaults.font.size = 11;
+      const labels = Array.from({ length: HIST }, (_, i) => i === HIST - 1 ? 'now' : '');
+      const make = (canvas, color, label) => {
+        if (!canvas) return null;
+        return new Chart(canvas, {
           type: 'line',
           data: {
             labels,
-            datasets: [{ data: [...this.connHistory], borderColor: '#60a5fa',
-              backgroundColor: 'rgba(96,165,250,0.1)', fill: true, tension: 0.3, pointRadius: 0 }]
+            datasets: [{
+              label,
+              data: Array(HIST).fill(0),
+              borderColor: color,
+              borderWidth: 2,
+              pointRadius: 0,
+              fill: true,
+              backgroundColor: (ctx) => {
+                const g = ctx.chart.ctx.createLinearGradient(0, 0, 0, ctx.chart.height);
+                g.addColorStop(0, color + '28');
+                g.addColorStop(1, color + '00');
+                return g;
+              },
+              tension: 0.4,
+            }]
           },
-          options: opts('#60a5fa'),
-        })
-      }
-
-      const msgCtx = document.getElementById('msgChart')
-      if (msgCtx) {
-        this.msgChart = new Chart(msgCtx, {
-          type: 'line',
-          data: {
-            labels,
-            datasets: [{ data: [...this.msgHistory], borderColor: '#e44d26',
-              backgroundColor: 'rgba(228,77,38,0.1)', fill: true, tension: 0.3, pointRadius: 0 }]
-          },
-          options: opts('#e44d26'),
-        })
-      }
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: { duration: 200 },
+            plugins: { legend: { display: false }, tooltip: { mode: 'index', intersect: false } },
+            scales: {
+              x: { display: false },
+              y: { display: true, grid: { color: 'rgba(255,255,255,0.04)' }, ticks: { maxTicksLimit: 4 }, beginAtZero: true }
+            }
+          }
+        });
+      };
+      this.connChart = make(this.$refs.connChart, '#6366f1', 'Connections');
+      this.msgChart  = make(this.$refs.msgChart,  '#f97316', 'Msg/s');
     },
 
     updateCharts() {
-      if (this.connChart) {
-        this.connChart.data.datasets[0].data = [...this.connHistory]
-        this.connChart.update('none')
-      }
-      if (this.msgChart) {
-        this.msgChart.data.datasets[0].data = [...this.msgHistory]
-        this.msgChart.update('none')
+      if (this.connChart) { this.connChart.data.datasets[0].data = [...this.history.conn]; this.connChart.update('none'); }
+      if (this.msgChart)  { this.msgChart.data.datasets[0].data  = [...this.history.msgs]; this.msgChart.update('none'); }
+    },
+
+    updateSparks() {
+      const pairs = [
+        [this.$refs.sparkConn, this.history.conn, '#6366f1'],
+        [this.$refs.sparkChan, this.history.chan,  '#06b6d4'],
+        [this.$refs.sparkPub,  this.history.pub,   '#f97316'],
+        [this.$refs.sparkDel,  this.history.del,   '#22c55e'],
+      ];
+      for (const [canvas, data, color] of pairs) {
+        if (!canvas) continue;
+        if (!canvas._spark) {
+          canvas._spark = new Chart(canvas, {
+            type: 'line',
+            data: {
+              labels: Array(20).fill(''),
+              datasets: [{ data: Array(20).fill(0), borderColor: color, borderWidth: 1.5, pointRadius: 0, fill: false, tension: 0.4 }]
+            },
+            options: {
+              responsive: false,
+              animation: false,
+              plugins: { legend: { display: false }, tooltip: { enabled: false } },
+              scales: { x: { display: false }, y: { display: false, beginAtZero: true } },
+              events: []
+            }
+          });
+        }
+        canvas._spark.data.datasets[0].data = data.slice(-20);
+        canvas._spark.update('none');
       }
     },
 
-    // ── Helpers ───────────────────────────────────────────────────────────────
-    headers() {
-      return this.adminKey ? { 'X-Admin-Key': this.adminKey } : {}
+    get pageTitle() {
+      return { overview: 'Overview', apps: 'Applications', settings: 'Settings' }[this.page] || '';
     },
-    qs() {
-      return this.adminKey ? `?key=${encodeURIComponent(this.adminKey)}` : ''
-    },
+
     fmt(n) {
-      if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M'
-      if (n >= 1_000)     return (n / 1_000).toFixed(1) + 'K'
-      return String(Math.round(n))
+      n = Number(n) || 0;
+      if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
+      if (n >= 1_000)     return (n / 1_000).toFixed(1) + 'k';
+      return n.toFixed(0);
     },
-  }
+
+    webhookRate() {
+      const s = this.snap.counters?.webhook_success ?? 0;
+      const f = this.snap.counters?.webhook_failed  ?? 0;
+      const t = s + f;
+      if (!t) return '—';
+      return Math.round((s / t) * 100) + '%';
+    },
+
+    webhookPct() {
+      const s = this.snap.counters?.webhook_success ?? 0;
+      const f = this.snap.counters?.webhook_failed  ?? 0;
+      const t = s + f;
+      if (!t) return 0;
+      return Math.min(100, Math.round((s / t) * 100));
+    },
+
+    connPct(app) {
+      if (!app.max_connections) return 0;
+      return Math.min(100, Math.round((app.connections / app.max_connections) * 100));
+    },
+
+    connColor(app) {
+      const p = this.connPct(app);
+      if (p >= 90) return '#ef4444';
+      if (p >= 70) return '#eab308';
+      return '#6366f1';
+    },
+
+    appInitials(name) {
+      return (name || '?').split(/\s+/).map(w => w[0]).join('').toUpperCase().slice(0, 2);
+    },
+
+    appColor(id) {
+      const colors = ['#6366f1','#f97316','#22c55e','#06b6d4','#a855f7','#ec4899','#eab308','#14b8a6'];
+      let h = 0;
+      for (const c of (id || '')) h = ((h << 5) - h) + c.charCodeAt(0);
+      return colors[Math.abs(h) % colors.length];
+    },
+
+    chBadge(type) {
+      return { public: 'badge-muted', private: 'badge-orange', presence: 'badge-indigo' }[type] || 'badge-muted';
+    },
+  };
 }
 </script>
 </body>
