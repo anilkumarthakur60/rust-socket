@@ -5,6 +5,8 @@ target/
 
 # ── Secrets / local config ────────────────────────────────────────────────────
 .env
+.env.local
+.env.*.local
 # Keep .env.example tracked (no real secrets)
 !.env.example
 
@@ -26,15 +28,78 @@ flamegraph.svg
 .DS_Store
 .AppleDouble
 .LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+
+# ── Windows ───────────────────────────────────────────────────────────────────
+Thumbs.db
+Thumbs.db:encdata
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.cab
+*.msi
+*.msix
+*.msm
+*.msp
+*.lnk
+
+# ── Linux ─────────────────────────────────────────────────────────────────────
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
 
 # ── Editors ───────────────────────────────────────────────────────────────────
+# JetBrains (IntelliJ, CLion, RustRover, etc.)
 .idea/
+*.iml
+*.iws
+*.ipr
+out/
+
+# VS Code
 .vscode/
+!.vscode/extensions.json
+!.vscode/settings.json.example
+
+# Vim / Neovim
 *.swp
 *.swo
-*~
+.vim/
+.nvim/
+
+# Emacs
+\#*\#
+/.emacs.desktop
+/.emacs.desktop.lock
+*.elc
+auto-save-list
+tramp
+.\#*
+
+# Helix
 .helix/
 
-# ── OS / misc ─────────────────────────────────────────────────────────────────
-Thumbs.db
+# Sublime Text
+*.tmlanguage.cache
+*.tmPreferences.cache
+*.stTheme.cache
+*.sublime-workspace
+*.sublime-project
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
 *.log
+*.log.*
+logs/
+
+# ── Docker ────────────────────────────────────────────────────────────────────
+.docker/
+
+# ── Docs (VitePress) ──────────────────────────────────────────────────────────
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

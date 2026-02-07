@@ -1,0 +1,289 @@
+# REST API
+
+All REST endpoints use Pusher's HTTP API signature scheme. Every request must include authentication query parameters signed with the app secret.
+
+## Authentication
+
+Every REST request must carry these query parameters:
+
+| Parameter | Description |
+|---|---|
+| `auth_key` | The app `key` |
+| `auth_timestamp` | Unix timestamp (seconds). Must be within ±600 s of server time |
+| `auth_version` | Always `"1.0"` |
+| `body_md5` | MD5 hex digest of the raw request body (POST only) |
+| `auth_signature` | HMAC-SHA256 of `METHOD\nPATH\nQUERY_STRING` |
+
+The query string is built by sorting all auth params alphabetically and joining with `&`.
+
+### Signing example (bash)
+
+```bash
+APP_ID="app-1"
+APP_KEY="app-key-1"
+APP_SECRET="app-secret-1"
+METHOD="POST"
+PATH="/apps/${APP_ID}/events"
+BODY='{"name":"test","channel":"my-channel","data":"{}"}'
+
+BODY_MD5=$(echo -n "$BODY" | md5sum | awk '{print $1}')
+TS=$(date +%s)
+
+# Sort params alphabetically, join with &
+QS="auth_key=${APP_KEY}&auth_timestamp=${TS}&auth_version=1.0&body_md5=${BODY_MD5}"
+TO_SIGN="${METHOD}\n${PATH}\n${QS}"
+SIG=$(echo -en "$TO_SIGN" | openssl dgst -sha256 -hmac "$APP_SECRET" | awk '{print $2}')
+
+curl -X POST "http://localhost:6001${PATH}?${QS}&auth_signature=${SIG}" \
+  -H "Content-Type: application/json" \
+  -d "$BODY"
+```
+
+---
+
+## POST /apps/{app_id}/events
+
+Broadcast a single event to one or more channels.
+
+### Request body
+
+```json
+{
+  "name": "my-event",
+  "channel": "my-channel",
+  "data": "{\"message\":\"hello\"}",
+  "socket_id": "123456.654321",
+  "info": "subscription_count,user_count"
+}
+```
+
+| Field | Type | Required | Description |
+|---|---|:---:|---|
+| `name` | string | ✅ | Event name. Must not start with `pusher:` |
+| `data` | string | ✅ | Event payload. Must be a JSON string |
+| `channel` | string | one of | Target channel name |
+| `channels` | string[] | one of | Target multiple channels (max `max_event_channels_at_once`) |
+| `socket_id` | string | No | Exclude this socket from receiving the event |
+| `info` | string | No | Comma-separated extra fields to return (`subscription_count`, `user_count`) |
+
+### Response
+
+```json
+{}
+```
+
+### Errors
+
+| Status | Error | Cause |
+|---|---|---|
+| `400` | `Invalid event name` | Event name too long |
+| `400` | `Too many channels` | `channels` array exceeds `max_event_channels_at_once` |
+| `403` | `Invalid signature` | HMAC mismatch or `body_md5` mismatch |
+| `401` | `Unauthorized` | `auth_timestamp` outside ±600 s window |
+| `404` | `App not found` | Unknown `app_id` |
+
+---
+
+## POST /apps/{app_id}/batch_events
+
+Broadcast multiple events in a single HTTP call.
+
+### Request body
+
+```json
+{
+  "batch": [
+    {
+      "name": "event-one",
+      "channel": "channel-a",
+      "data": "{\"value\":1}"
+    },
+    {
+      "name": "event-two",
+      "channel": "channel-b",
+      "data": "{\"value\":2}",
+      "socket_id": "123456.654321"
+    }
+  ]
+}
+```
+
+Events are broadcast sequentially in the order given.
+
+### Response
+
+```json
+{}
+```
+
+---
+
+## GET /apps/{app_id}/channels
+
+List all occupied channels for an app.
+
+### Query parameters
+
+In addition to the standard auth params:
+
+| Parameter | Description |
+|---|---|
+| `filter_by_prefix` | Return only channels whose name starts with this prefix |
+| `info` | Comma-separated: `subscription_count`, `user_count` (presence only) |
+
+### Example
+
+```bash
+curl "http://localhost:6001/apps/app-1/channels?filter_by_prefix=presence-&info=user_count&${AUTH_PARAMS}"
+```
+
+### Response
+
+```json
+{
+  "channels": {
+    "presence-room-1": {
+      "user_count": 3
+    },
+    "presence-room-2": {
+      "user_count": 1
+    }
+  }
+}
+```
+
+---
+
+## GET /apps/{app_id}/channels/{channel_name}
+
+Get info about a specific channel.
+
+### Response
+
+```json
+{
+  "occupied": true,
+  "subscription_count": 5,
+  "user_count": 5
+}
+```
+
+`user_count` is only included for presence channels.
+
+---
+
+## GET /apps/{app_id}/channels/{channel_name}/users
+
+List members of a presence channel.
+
+::: warning Presence channels only
+Returns `400` for public or private channels.
+:::
+
+### Response
+
+```json
+{
+  "users": [
+    { "id": "user-1" },
+    { "id": "user-2" },
+    { "id": "user-3" }
+  ]
+}
+```
+
+---
+
+## POST /apps/{app_id}/auth
+
+Sign a channel auth token for a private or presence channel.
+
+This endpoint is called by the Pusher JS SDK automatically when a client subscribes to a private or presence channel. You do **not** need to sign this request with the Pusher REST auth scheme — it is an internal server endpoint called by the server-side auth callback.
+
+### Request body
+
+```json
+{
+  "socket_id": "123456.654321",
+  "channel_name": "private-my-channel",
+  "channel_data": null
+}
+```
+
+For presence channels, include `channel_data`:
+
+```json
+{
+  "socket_id": "123456.654321",
+  "channel_name": "presence-my-channel",
+  "channel_data": "{\"user_id\":\"user-42\",\"user_info\":{\"name\":\"Alice\"}}"
+}
+```
+
+### Response
+
+```json
+{
+  "auth": "app-key-1:abc123def456..."
+}
+```
+
+For presence channels:
+
+```json
+{
+  "auth": "app-key-1:abc123...",
+  "channel_data": "{\"user_id\":\"user-42\",\"user_info\":{\"name\":\"Alice\"}}"
+}
+```
+
+---
+
+## GET /health
+
+```json
+{
+  "status": "ok",
+  "timestamp": "2025-05-06T07:00:00Z"
+}
+```
+
+---
+
+## GET /stats
+
+```json
+{
+  "timestamp": "2025-05-06T07:00:00Z",
+  "total_connections": 1024,
+  "apps": [
+    {
+      "app_id": "app-1",
+      "channels": 42,
+      "connections": 1024
+    }
+  ]
+}
+```
+
+---
+
+## GET /metrics
+
+Prometheus text format metrics. See [Observability](/advanced/observability) for the full metric list.
+
+---
+
+## GET /sse/{app_key}/{channel_name}
+
+Server-Sent Events fallback for environments that cannot use WebSockets (e.g. HTTP/2 proxies that do not support WebSocket upgrades).
+
+**Limitations:**
+- Public channels only (no auth)
+- Receive-only (cannot send `client-*` events)
+- Each SSE connection counts as one subscriber
+
+```js
+const source = new EventSource('http://localhost:6001/sse/my-app-key/my-channel')
+source.onmessage = (e) => console.log(JSON.parse(e.data))
+```
