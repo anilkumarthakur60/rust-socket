@@ -86,6 +86,20 @@ pub struct Config {
     // ── Admin dashboard ───────────────────────────────────────────────────────
     #[serde(default)]
     pub admin: AdminConfig,
+
+    // ── Process-wide load shedding ────────────────────────────────────────────
+    /// Hard cap on total concurrent WebSocket connections across all apps.
+    /// Prevents OS file-descriptor exhaustion when per-app limits sum higher
+    /// than the kernel ulimit. `0` (default) disables the cap.
+    #[serde(default)]
+    pub max_total_connections: usize,
+
+    // ── Graceful shutdown ─────────────────────────────────────────────────────
+    /// On SIGTERM / Ctrl-C, the server tells every connection to reconnect
+    /// (Pusher error 4200), stops accepting new ones, and waits up to this
+    /// many seconds for in-flight messages to drain before exiting.
+    #[serde(default = "default_shutdown_grace")]
+    pub shutdown_grace_period_secs: u64,
 }
 
 /// Configuration for the built-in monitoring dashboard (`/dashboard`).
@@ -184,20 +198,43 @@ fn default_redis_channel() -> String           { "pusher:broadcast".to_string() 
 fn default_redis_max_backoff() -> u64          { 30 }
 fn default_webhook_queue_depth() -> usize      { 10_000 }
 fn default_webhook_concurrency() -> usize      { 16 }
+fn default_shutdown_grace() -> u64             { 30 }
 fn default_true() -> bool                      { true }
 
 impl Config {
     pub fn load() -> Result<Self> {
-        if let Ok(json) = std::env::var("PUSHER_CONFIG") {
-            return serde_json::from_str(&json).context("PUSHER_CONFIG parse error");
+        let mut cfg: Self = if let Ok(json) = std::env::var("PUSHER_CONFIG") {
+            serde_json::from_str(&json).context("PUSHER_CONFIG parse error")?
+        } else {
+            let path = std::env::var("CONFIG_PATH").unwrap_or_else(|_| "config.json".to_string());
+            if Path::new(&path).exists() {
+                let content = std::fs::read_to_string(&path)
+                    .with_context(|| format!("Cannot read config: {path}"))?;
+                serde_json::from_str(&content).context("Config parse error")?
+            } else {
+                Self::from_env_fallback()
+            }
+        };
+        cfg.resolve_env_indirection()?;
+        Ok(cfg)
+    }
+
+    /// Replace `${VAR}` placeholders in fields that commonly hold secrets so
+    /// operators can keep config.json checked-in without leaking the admin key.
+    fn resolve_env_indirection(&mut self) -> Result<()> {
+        if let Some(ref k) = self.admin.key {
+            if let Some(var) = k.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+                let resolved = std::env::var(var).with_context(|| {
+                    format!("admin.key references env var {var} but it is unset")
+                })?;
+                self.admin.key = Some(resolved);
+            }
         }
-        let path = std::env::var("CONFIG_PATH").unwrap_or_else(|_| "config.json".to_string());
-        if Path::new(&path).exists() {
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("Cannot read config: {path}"))?;
-            return serde_json::from_str(&content).context("Config parse error");
-        }
-        Ok(Config {
+        Ok(())
+    }
+
+    fn from_env_fallback() -> Self {
+        Config {
             host: std::env::var("HOST").unwrap_or_else(|_| default_host()),
             port: std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or_else(default_port),
             apps: vec![AppConfig {
@@ -232,7 +269,9 @@ impl Config {
             log_format: LogFormat::default(),
             webhook_concurrency: default_webhook_concurrency(),
             admin: AdminConfig::default(),
-        })
+            max_total_connections: 0,
+            shutdown_grace_period_secs: default_shutdown_grace(),
+        }
     }
 
     pub fn addr(&self) -> String {

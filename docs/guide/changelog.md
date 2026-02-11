@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.4.0
+
+**Operational hardening** — graceful shutdown, runtime app management, load shedding, and security fixes.
+
+### Operations
+- WebSocket-aware graceful shutdown: on SIGTERM/SIGINT every connection now receives a Pusher `error(4200)` "please reconnect" frame, the writer drains its outbound queue, and the socket emits a clean Close frame. The drain window is bounded by `shutdown_grace_period_secs` (default 30 s).
+- New connections accepted *during* the drain window are refused with `503 Service Unavailable` and `Retry-After: 1`.
+- Runtime app management via the dashboard API: `POST /dashboard/api/apps` to add a tenant, `DELETE /dashboard/api/apps/{id}` to remove one. No restart required. Existing connections for a removed app continue until natural close; new upgrades and REST publishes are rejected immediately.
+
+### Capacity & load shedding
+- New `max_total_connections` config caps process-wide concurrent WebSockets (default `0` = unlimited). Reservations are made before per-app counters so a CAS race can't oversubscribe the OS file-descriptor budget.
+- WebSocket upgrades past the global cap return `503 Service Unavailable` + `Retry-After: 5` *before* allocating per-connection state.
+
+### Security
+- Admin dashboard key comparison is now constant-time (`constant_time_eq`) — closes a timing side-channel on `/dashboard/api/*`.
+- `admin.key` supports `${ENV_VAR}` indirection, so the secret can stay out of `config.json` on disk.
+
+### Observability
+- New `pusher_webhook_queue_overflows_total{app_id}` counter + warn log when webhook back-pressure causes a job to be dropped (previously silent).
+- New `pusher_connections_shed_total{reason}` counter for capacity- and shutdown-driven rejections (`global_cap`, `upgrade_refused`, `shutting_down`).
+- `GET /stats` now reads from the live `AppRegistry` instead of the immutable startup config snapshot, so it reflects runtime add/remove/update.
+
+### Performance
+- Heartbeat ping frame is now a single shared `Arc<str>` (`once_cell::Lazy`) instead of being reallocated per heartbeat per connection — saves ~1 M small allocations per minute at full scale.
+- Connection cleanup now drains the writer task with a bounded timeout (was `abort()`), so the shutdown frame and any queued messages actually reach the client.
+
+---
+
 ## v0.3.0
 
 **Production hardening release** — security fixes, correctness improvements, and observability additions.

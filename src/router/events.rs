@@ -181,7 +181,7 @@ fn fire_webhooks(state: &AppState, app_id: &str, req: &BroadcastRequest, channel
     for hook in &app.webhooks {
         if hook.event_types.iter().any(|e| e == "client_event") {
             for ch in channels {
-                let _ = state.webhook_tx.try_send(WebhookJob {
+                let job = WebhookJob {
                     url: hook.url.clone(),
                     app_key: app.key.clone(),
                     app_secret: app.secret.clone(),
@@ -192,7 +192,18 @@ fn fire_webhooks(state: &AppState, app_id: &str, req: &BroadcastRequest, channel
                         data: Some(req.data.clone()),
                         socket_id: req.socket_id.clone(),
                     }],
-                });
+                };
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                    state.webhook_tx.try_send(job)
+                {
+                    metrics::WEBHOOK_QUEUE_OVERFLOWS
+                        .with_label_values(&[app_id])
+                        .inc();
+                    tracing::warn!(
+                        "webhook queue full, dropped client_event {} for {app_id}/{ch}",
+                        req.name
+                    );
+                }
             }
         }
     }

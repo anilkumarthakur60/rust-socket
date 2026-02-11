@@ -1,7 +1,10 @@
 use crate::{
     channel::ChannelManager,
     config::{AppConfig, Config},
-    connection::{bridge::spawn_bridge, tracker::ConnectionTracker},
+    connection::{
+        bridge::spawn_bridge,
+        tracker::{ConnectionTracker, RejectReason},
+    },
     crypto::sign_channel_auth,
     metrics,
     protocol::{ChannelMessage, ChannelType, ClientEvent, PresenceMember, ServerEvent, SubscribeData},
@@ -10,6 +13,7 @@ use crate::{
 };
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
+use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -19,7 +23,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{interval, timeout, Duration},
 };
@@ -28,6 +32,16 @@ use tracing::{debug, info, warn};
 const HEARTBEAT_SECS: u64 = 60;
 const WRITE_TIMEOUT_SECS: u64 = 10;
 const STALE_MULTIPLIER: u64 = 2; // stale after activity_timeout_secs × 2
+
+/// Shared heartbeat ping frame. One allocation for the whole process instead
+/// of one per heartbeat per connection (~1 M/min at full scale).
+static PING_FRAME: Lazy<Arc<str>> = Lazy::new(|| Arc::from(r#"{"event":"pusher:ping"}"#));
+
+/// Pusher protocol error 4200 — server is shutting down or asking the client
+/// to reconnect to another node. Generated once at startup.
+static SHUTDOWN_FRAME: Lazy<Arc<str>> = Lazy::new(|| {
+    ServerEvent::error(4200, "Server is restarting, please reconnect").to_arc_str()
+});
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -38,16 +52,28 @@ pub async fn run(
     connection_tracker: Arc<ConnectionTracker>,
     webhook_tx: mpsc::Sender<WebhookJob>,
     config: Arc<Config>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
-    if !connection_tracker.try_register(&app.id, app.max_connections) {
-        warn!("connection limit {} reached app={}", app.max_connections, app.id);
-        metrics::CONNECTIONS_REJECTED.with_label_values(&[&app.id]).inc();
-        // Send a proper Pusher error frame before dropping the socket.
-        let (mut sink, _) = socket.split();
-        let msg = ServerEvent::error(4004, "Connection limit exceeded").to_arc_str();
-        let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
-        let _ = sink.close().await;
-        return;
+    match connection_tracker.try_register(&app.id, app.max_connections) {
+        Ok(()) => {}
+        Err(RejectReason::AppLimit) => {
+            warn!("connection limit {} reached app={}", app.max_connections, app.id);
+            metrics::CONNECTIONS_REJECTED.with_label_values(&[&app.id]).inc();
+            let (mut sink, _) = socket.split();
+            let msg = ServerEvent::error(4004, "Connection limit exceeded").to_arc_str();
+            let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
+            let _ = sink.close().await;
+            return;
+        }
+        Err(RejectReason::GlobalLimit) => {
+            warn!("global connection cap reached, refusing app={}", app.id);
+            metrics::CONNECTIONS_SHED.with_label_values(&["global_cap"]).inc();
+            let (mut sink, _) = socket.split();
+            let msg = ServerEvent::error(4100, "Server over capacity, retry later").to_arc_str();
+            let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
+            let _ = sink.close().await;
+            return;
+        }
     }
 
     let socket_id = new_socket_id();
@@ -93,35 +119,60 @@ pub async fn run(
     };
 
     // ── Reader loop ───────────────────────────────────────────────────────────
+    //
+    // The `shutdown` branch fires either when the watch value flips to `true`
+    // or when the sender is dropped. Either case means "exit the connection
+    // gracefully": we send the Pusher 4200 frame so the client knows to
+    // reconnect (potentially to another node), then break. Dropping the
+    // reader's `personal_tx` causes the writer task to drain its queue,
+    // send a Close frame, and exit.
     loop {
-        match ws_source.next().await {
-            None | Some(Err(_)) => break,
-            Some(Ok(Message::Close(_))) => break,
-            Some(Ok(Message::Text(text))) => {
-                if text.len() > actor.config.max_event_payload_kb * 1024 {
-                    let _ = actor.personal_tx
-                        .send(ServerEvent::error(4201, "Message too large").to_arc_str())
-                        .await;
-                    continue;
-                }
-                last_activity.store(unix_secs(), Ordering::Relaxed);
-                metrics::MESSAGES_RECEIVED.with_label_values(&[&actor.app.id]).inc();
-                if actor.rate_limited().await {
-                    continue;
-                }
-                actor.dispatch(&text).await;
+        tokio::select! {
+            biased;
+
+            _ = shutdown.changed() => {
+                debug!("shutdown signalled, closing socket={}", actor.socket_id);
+                let _ = actor.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
+                break;
             }
-            Some(Ok(Message::Ping(_))) => {
-                last_activity.store(unix_secs(), Ordering::Relaxed);
-                let _ = actor.personal_tx.send(ServerEvent::pong().to_arc_str()).await;
+
+            frame = ws_source.next() => match frame {
+                None | Some(Err(_)) => break,
+                Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Text(text))) => {
+                    if text.len() > actor.config.max_event_payload_kb * 1024 {
+                        let _ = actor.personal_tx
+                            .send(ServerEvent::error(4201, "Message too large").to_arc_str())
+                            .await;
+                        continue;
+                    }
+                    last_activity.store(unix_secs(), Ordering::Relaxed);
+                    metrics::MESSAGES_RECEIVED.with_label_values(&[&actor.app.id]).inc();
+                    if actor.rate_limited().await {
+                        continue;
+                    }
+                    actor.dispatch(&text).await;
+                }
+                Some(Ok(Message::Ping(_))) => {
+                    last_activity.store(unix_secs(), Ordering::Relaxed);
+                    let _ = actor.personal_tx.send(ServerEvent::pong().to_arc_str()).await;
+                }
+                Some(Ok(_)) => {} // Binary / Pong frames — ignore
             }
-            Some(Ok(_)) => {} // Binary / Pong frames — ignore
         }
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
-    write_task.abort();
+    //
+    // 1. Tear down channel subscriptions and bridge tasks.
+    // 2. Drop the actor (releases personal_tx) so the writer's rx.recv()
+    //    returns None — the writer then drains any pending frames and emits
+    //    a Close frame on its way out.
+    // 3. Await the writer with a hard timeout so a wedged socket can't pin
+    //    the connection task forever.
     actor.teardown();
+    drop(actor);
+    let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write_task).await;
     connection_tracker.unregister(&app.id);
     metrics::CONNECTIONS_ACTIVE.with_label_values(&[&app.id]).dec();
     info!("disconnect socket={socket_id} app={}", app.id);
@@ -406,7 +457,7 @@ impl ConnectionActor {
     fn fire_lifecycle_webhook(&self, event_name: &str, channel: &str) {
         for hook in &self.app.webhooks {
             if hook.event_types.iter().any(|e| e == event_name) {
-                let _ = self.webhook_tx.try_send(WebhookJob {
+                let job = WebhookJob {
                     url: hook.url.clone(),
                     app_key: self.app.key.clone(),
                     app_secret: self.app.secret.clone(),
@@ -417,7 +468,18 @@ impl ConnectionActor {
                         data: None,
                         socket_id: None,
                     }],
-                });
+                };
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                    self.webhook_tx.try_send(job)
+                {
+                    metrics::WEBHOOK_QUEUE_OVERFLOWS
+                        .with_label_values(&[&self.app.id])
+                        .inc();
+                    warn!(
+                        "webhook queue full, dropped {event_name} for {}/{channel}",
+                        self.app.id
+                    );
+                }
             }
         }
     }
@@ -458,10 +520,9 @@ fn spawn_writer(
                         debug!("stale connection — closing");
                         break;
                     }
-                    let ping: Arc<str> = Arc::from(r#"{"event":"pusher:ping"}"#);
                     let r = timeout(
                         Duration::from_secs(WRITE_TIMEOUT_SECS),
-                        ws_sink.send(Message::Text(ping.as_ref().to_string().into())),
+                        ws_sink.send(Message::Text(PING_FRAME.as_ref().to_string().into())),
                     ).await;
                     if r.is_err() || matches!(r, Ok(Err(_))) { break; }
                 }

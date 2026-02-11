@@ -18,7 +18,9 @@ pub fn hmac_verify(secret: &str, message: &str, expected_hex: &str) -> bool {
     constant_time_eq(computed.as_bytes(), expected_hex.as_bytes())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Length-preserving constant-time byte equality. Use anywhere a secret is
+/// compared with attacker-controlled input (HMAC verification, admin keys).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

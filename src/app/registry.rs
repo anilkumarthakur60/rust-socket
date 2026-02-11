@@ -39,6 +39,30 @@ impl AppRegistry {
         apps
     }
 
+    /// Insert a new app at runtime. Returns `false` if either the id or key
+    /// already exists — duplicate keys would silently route traffic to the
+    /// wrong tenant, so we reject the whole insertion atomically.
+    pub fn insert_app(&self, app: AppConfig) -> bool {
+        if self.by_id.contains_key(&app.id) || self.by_key.contains_key(&app.key) {
+            return false;
+        }
+        self.by_id.insert(app.id.clone(), app.clone());
+        self.by_key.insert(app.key.clone(), app);
+        true
+    }
+
+    /// Remove an app at runtime. New WebSocket upgrades and REST publishes
+    /// will start rejecting with `AppNotFound` immediately. Existing
+    /// connections continue until they disconnect naturally — there is no
+    /// per-app force-disconnect path yet.
+    pub fn remove_app(&self, app_id: &str) -> bool {
+        let Some((_, app)) = self.by_id.remove(app_id) else {
+            return false;
+        };
+        self.by_key.remove(&app.key);
+        true
+    }
+
     /// Update safe runtime-mutable fields for an existing app.
     /// Returns `false` if the app id is not found.
     /// Immutable fields (`id`, `key`, `secret`, `name`) are ignored.

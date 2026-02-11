@@ -13,6 +13,7 @@ mod server;
 
 use config::{Config, LogFormat};
 use std::sync::Arc;
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -59,24 +60,42 @@ async fn run(config: Config) -> anyhow::Result<()> {
         apps           = config.apps.len(),
         worker_threads = config.worker_threads(),
         redis_enabled  = config.redis.enabled,
+        global_cap     = config.max_total_connections,
+        grace_secs     = config.shutdown_grace_period_secs,
         "Starting pusher-server"
     );
 
-    let app = server::build(config.clone()).await?;
+    // Single watch channel fans out to every connection actor. The reader half
+    // is cloned into AppState; firing `shutdown_tx.send(true)` makes every
+    // socket emit a Pusher 4200 reconnect frame, drain its writer queue, and
+    // close gracefully.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let app = server::build(config.clone(), shutdown_rx).await?;
 
     let addr     = config.addr();
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!("Listening on {addr}");
 
+    let grace = config.shutdown_grace_period_secs;
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            wait_for_signal().await;
+            info!("Shutdown signalled, notifying connections (grace={grace}s)");
+            let _ = shutdown_tx.send(true);
+            // Give actors a window to flush their personal mpsc and close.
+            // axum::serve has already stopped accepting new TCP at this point,
+            // so the only work happening is the drain.
+            tokio::time::sleep(std::time::Duration::from_secs(grace)).await;
+            info!("Drain window elapsed, exiting");
+        })
         .await?;
 
     info!("Server stopped");
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn wait_for_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await

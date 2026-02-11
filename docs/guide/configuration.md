@@ -62,7 +62,15 @@ Configuration is loaded in this priority order:
   "max_event_payload_kb": 100,
   "max_presence_members": 100,
   "webhook_queue_depth": 10000,
-  "webhook_concurrency": 16
+  "webhook_concurrency": 16,
+
+  "max_total_connections": 0,
+  "shutdown_grace_period_secs": 30,
+
+  "admin": {
+    "enabled": true,
+    "key": "${ADMIN_KEY}"
+  }
 }
 ```
 
@@ -131,8 +139,22 @@ Each entry in the `apps` array represents an isolated application.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `webhook_queue_depth` | number | `10000` | Bounded webhook job queue. Overflow is dropped and counted in metrics |
+| `webhook_queue_depth` | number | `10000` | Bounded webhook job queue. Overflow is dropped, logged at `warn`, and counted in `pusher_webhook_queue_overflows_total` |
 | `webhook_concurrency` | number | `16` | Max concurrent in-flight HTTP webhook deliveries |
+
+### Capacity & shutdown
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `max_total_connections` | number | `0` | Process-wide cap on concurrent WebSockets across all apps. `0` = unlimited. Excess connections are refused at upgrade time with `503` + `Retry-After: 5` so they never allocate per-connection state. Set this *below* the OS file-descriptor ceiling (`ulimit -n`) |
+| `shutdown_grace_period_secs` | number | `30` | On `SIGTERM`/`SIGINT` the server signals every connection with Pusher `error(4200)`, stops accepting new ones, and waits up to this many seconds for in-flight messages to drain before exiting |
+
+### Admin dashboard
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `admin.enabled` | bool | `true` | Mount the dashboard at `/dashboard` and the admin API at `/dashboard/api/*` |
+| `admin.key` | string \| null | `null` | Bearer key required on admin API requests (`X-Admin-Key` header, or `?key=` for the SSE stream). Compared in constant time. Supports `${ENV_VAR}` indirection so you can keep the secret out of `config.json` on disk |
 
 ## Environment variables
 

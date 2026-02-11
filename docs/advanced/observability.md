@@ -29,6 +29,8 @@ curl http://localhost:6001/metrics
 | `pusher_auth_failures_total` | `app_id` | Failed private/presence channel auth attempts |
 | `pusher_rate_limit_hits_total` | `app_id` | Inbound messages rejected by the rate limiter |
 | `pusher_webhook_deliveries_total` | `status` (`success`\|`failed`) | Webhook delivery attempts |
+| `pusher_webhook_queue_overflows_total` | `app_id` | Webhook jobs dropped because the bounded queue was full. Sustained non-zero rate ⇒ raise `webhook_queue_depth` or scale your webhook receiver |
+| `pusher_connections_shed_total` | `reason` | Connections refused for capacity reasons. `reason` values: `global_cap` (post-upgrade), `upgrade_refused` (pre-upgrade by `max_total_connections`), `shutting_down` (during drain) |
 
 `channel_type` label values: `public`, `private`, `presence`.
 
@@ -65,6 +67,12 @@ rate(pusher_webhook_deliveries_total{status="success"}[5m])
 
 # Connection rejection rate
 rate(pusher_connections_rejected_total[1m])
+
+# Capacity shedding (alert if non-zero for sustained periods)
+rate(pusher_connections_shed_total[1m])
+
+# Webhook back-pressure
+rate(pusher_webhook_queue_overflows_total[1m])
 ```
 
 ---

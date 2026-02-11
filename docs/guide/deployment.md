@@ -245,6 +245,47 @@ When running multiple replicas, enable Redis so broadcasts reach all pods. Witho
 
 TLS is configured but currently terminates at the reverse proxy (Nginx/Traefik/AWS ALB). Native TLS via `tls.enabled` is reserved for future releases.
 
+## Graceful shutdown
+
+On `SIGTERM` (the signal Kubernetes, systemd, and Docker send to ask a process to stop) the server runs a coordinated drain:
+
+1. Every connected WebSocket receives a Pusher `error(4200)` "please reconnect" frame so clients can move to a healthy node.
+2. The HTTP listener stops accepting new TCP connections. New WebSocket upgrades that arrive during the drain return `503 Service Unavailable` with `Retry-After: 1`.
+3. Each connection's writer task drains its outbound queue and emits a clean WebSocket Close frame.
+4. After `shutdown_grace_period_secs` (default `30`) the process exits even if some sockets haven't closed.
+
+Tune the grace period to your environment. Behind nginx, 30 s is usually enough; behind a slow client tier (mobile, satellite) you may want 60–120 s.
+
+For Kubernetes, set `terminationGracePeriodSeconds` *higher* than `shutdown_grace_period_secs` so the kubelet waits for the drain instead of `SIGKILL`-ing mid-flight:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 45   # > shutdown_grace_period_secs
+  containers:
+    - name: pusher-server
+      lifecycle:
+        preStop:
+          exec:
+            command: ["sleep", "5"]   # let LB stop sending new traffic first
+```
+
+For systemd, `TimeoutStopSec=` should also exceed `shutdown_grace_period_secs`.
+
+## Load shedding
+
+Set `max_total_connections` to a value comfortably below your `LimitNOFILE` ceiling (each WebSocket is one fd, plus a small overhead). Connections past the cap are refused at upgrade time with `503 Service Unavailable` + `Retry-After: 5` and counted in `pusher_connections_shed_total{reason="upgrade_refused"}`.
+
+```json
+{
+  "max_total_connections": 950000
+}
+```
+
+This protects against:
+- Misconfigured clients in reconnect storms.
+- A single tenant configuring `max_connections` higher than the host can sustain.
+- File-descriptor exhaustion that would otherwise break unrelated subsystems (Redis, webhook HTTP client, log files).
+
 ## Health checks
 
 | Endpoint | Method | Success response |

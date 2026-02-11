@@ -1,6 +1,7 @@
 use crate::{
     app::AppPatch,
-    config::WebhookConfig,
+    config::{AppConfig, WebhookConfig},
+    crypto::constant_time_eq,
     protocol::ChannelType,
     router::state::AppState,
 };
@@ -61,7 +62,7 @@ pub async fn require_admin_key(
 
         let provided = if !from_header.is_empty() { from_header } else { from_query };
 
-        if provided != required.as_str() {
+        if !constant_time_eq(provided.as_bytes(), required.as_bytes()) {
             return (
                 StatusCode::UNAUTHORIZED,
                 [("content-type", "application/json")],
@@ -222,6 +223,88 @@ pub async fn update_app(
         .into_response()
     } else {
         (StatusCode::NOT_FOUND, Json(json!({"error": "App not found"}))).into_response()
+    }
+}
+
+// ── POST /dashboard/api/apps ──────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct CreateAppRequest {
+    pub id:                     String,
+    pub key:                    String,
+    pub secret:                 String,
+    pub name:                   String,
+    #[serde(default)]
+    pub max_connections:        Option<usize>,
+    #[serde(default)]
+    pub enable_client_messages: Option<bool>,
+    #[serde(default)]
+    pub enabled:                Option<bool>,
+    #[serde(default)]
+    pub webhooks:               Option<Vec<WebhookConfig>>,
+}
+
+pub async fn create_app(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreateAppRequest>,
+) -> impl IntoResponse {
+    if body.id.is_empty() || body.key.is_empty() || body.secret.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "id, key, and secret are required"})),
+        )
+            .into_response();
+    }
+
+    let app = AppConfig {
+        id:                     body.id,
+        key:                    body.key,
+        secret:                 body.secret,
+        name:                   body.name,
+        max_connections:        body.max_connections.unwrap_or(10_000),
+        enable_client_messages: body.enable_client_messages.unwrap_or(true),
+        enabled:                body.enabled.unwrap_or(true),
+        webhooks:               body.webhooks.unwrap_or_default(),
+    };
+
+    if state.apps.insert_app(app.clone()) {
+        Json(json!({
+            "id":  app.id,
+            "key": app.key,
+            "name": app.name,
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "App id or key already exists"})),
+        )
+            .into_response()
+    }
+}
+
+// ── DELETE /dashboard/api/apps/{id} ──────────────────────────────────────────
+
+pub async fn delete_app(
+    Path(app_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if state.apps.remove_app(&app_id) {
+        // Existing connections for this app keep running until they
+        // disconnect naturally — new upgrades and REST publishes return 404
+        // immediately because the app is no longer in the registry.
+        Json(json!({
+            "removed":   app_id,
+            "remaining_connections": state.connections.count(&app_id),
+            "note":      "existing connections continue until they close",
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response()
     }
 }
 

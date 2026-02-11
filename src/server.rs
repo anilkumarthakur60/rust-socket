@@ -25,7 +25,7 @@ use axum::{
 };
 use rand::Rng;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
@@ -36,12 +36,15 @@ use tower_http::{
 use tracing::{info, warn};
 
 /// Assemble shared application state and return a fully-configured Axum router.
-pub async fn build(config: Arc<Config>) -> Result<Router> {
+pub async fn build(
+    config: Arc<Config>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Router> {
     metrics::init();
 
     let app_registry      = Arc::new(AppRegistry::new(config.apps.clone()));
     let channel_manager   = Arc::new(ChannelManager::new(config.channel_capacity));
-    let connection_tracker = Arc::new(ConnectionTracker::default());
+    let connection_tracker = Arc::new(ConnectionTracker::new(config.max_total_connections));
 
     let (webhook_tx, webhook_rx) = mpsc::channel(config.webhook_queue_depth);
     tokio::spawn(WebhookWorker::new(webhook_rx, config.webhook_concurrency).run());
@@ -75,6 +78,7 @@ pub async fn build(config: Arc<Config>) -> Result<Router> {
         webhook_tx,
         config:      config.clone(),
         redis,
+        shutdown,
     });
 
     // ── Admin dashboard (optional, key-protected) ─────────────────────────────
@@ -82,9 +86,9 @@ pub async fn build(config: Arc<Config>) -> Result<Router> {
         info!("Admin dashboard enabled at /dashboard (key auth: {})", config.admin.key.is_some());
         let api = Router::new()
             .route("/overview",                       get(admin::overview))
-            .route("/apps",                           get(admin::list_apps))
+            .route("/apps",                           get(admin::list_apps).post(admin::create_app))
             .route("/apps/{id}/channels",             get(admin::list_channels))
-            .route("/apps/{id}",                      patch(admin::update_app))
+            .route("/apps/{id}",                      patch(admin::update_app).delete(admin::delete_app))
             .route("/stream",                         get(admin::metrics_stream))
             .layer(middleware::from_fn_with_state(state.clone(), admin::require_admin_key));
 

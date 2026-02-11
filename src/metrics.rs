@@ -119,6 +119,24 @@ pub static WEBHOOK_DELIVERIES: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("metric registration")
 });
 
+pub static WEBHOOK_QUEUE_OVERFLOWS: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pusher_webhook_queue_overflows_total",
+        "Webhook jobs dropped because the bounded queue was full",
+        &["app_id"]
+    )
+    .expect("metric registration")
+});
+
+pub static CONNECTIONS_SHED: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pusher_connections_shed_total",
+        "Connections refused because a global capacity limit was reached",
+        &["reason"]
+    )
+    .expect("metric registration")
+});
+
 // ── Render ────────────────────────────────────────────────────────────────────
 
 /// Force lazy-static initialization so counters appear in /metrics even before
@@ -136,6 +154,8 @@ pub fn init() {
     Lazy::force(&AUTH_FAILURES);
     Lazy::force(&RATE_LIMIT_HITS);
     Lazy::force(&WEBHOOK_DELIVERIES);
+    Lazy::force(&WEBHOOK_QUEUE_OVERFLOWS);
+    Lazy::force(&CONNECTIONS_SHED);
 }
 
 pub fn render() -> String {

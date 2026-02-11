@@ -44,10 +44,12 @@ pub struct AppStats {
 }
 
 pub async fn stats_handler(State(state): State<Arc<AppState>>) -> Json<StatsResponse> {
+    // Read from AppRegistry — config.apps is the immutable startup snapshot
+    // and won't reflect runtime add/remove/update via the dashboard API.
     let apps = state
-        .config
         .apps
-        .iter()
+        .all_apps()
+        .into_iter()
         .map(|app| AppStats {
             app_id:      app.id.clone(),
             channels:    state.channels.app_channels(&app.id).len(),

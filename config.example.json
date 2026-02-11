@@ -32,5 +32,11 @@
   "max_event_channels_at_once": 100,
   "max_event_name_length": 200,
   "max_event_payload_kb": 100,
-  "max_presence_members": 100
+  "max_presence_members": 100,
+  "max_total_connections": 0,
+  "shutdown_grace_period_secs": 30,
+  "admin": {
+    "enabled": true,
+    "key": "${ADMIN_KEY}"
+  }
 }
