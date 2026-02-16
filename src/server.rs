@@ -41,6 +41,7 @@ pub async fn build(
     shutdown: watch::Receiver<bool>,
 ) -> Result<Router> {
     metrics::init();
+    admin::init();
 
     let app_registry      = Arc::new(AppRegistry::new(config.apps.clone()));
     let channel_manager   = Arc::new(ChannelManager::new(config.channel_capacity));
@@ -86,9 +87,12 @@ pub async fn build(
         info!("Admin dashboard enabled at /dashboard (key auth: {})", config.admin.key.is_some());
         let api = Router::new()
             .route("/overview",                       get(admin::overview))
+            .route("/process",                        get(admin::process_info))
             .route("/apps",                           get(admin::list_apps).post(admin::create_app))
             .route("/apps/{id}/channels",             get(admin::list_channels))
             .route("/apps/{id}",                      patch(admin::update_app).delete(admin::delete_app))
+            .route("/sign",                           post(admin::sign_handler))
+            .route("/publish",                        post(admin::publish_handler))
             .route("/stream",                         get(admin::metrics_stream))
             .layer(middleware::from_fn_with_state(state.clone(), admin::require_admin_key));
 

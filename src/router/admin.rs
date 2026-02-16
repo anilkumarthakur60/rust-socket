@@ -1,8 +1,9 @@
 use crate::{
     app::AppPatch,
     config::{AppConfig, WebhookConfig},
-    crypto::constant_time_eq,
-    protocol::ChannelType,
+    crypto::{constant_time_eq, sign_channel_auth},
+    metrics,
+    protocol::{ChannelType, ChannelMessage},
     router::state::AppState,
 };
 use axum::{
@@ -16,12 +17,22 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use once_cell::sync::Lazy;
 use prometheus::proto::MetricFamily;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, sync::Arc, time::Instant};
 use tokio::time::{interval, Duration};
 use tokio_stream::{wrappers::IntervalStream, StreamExt};
+
+/// Process startup time. Forced from `server::build` so the uptime reading
+/// is accurate to within microseconds of the actual server start.
+static START_TIME: Lazy<Instant> = Lazy::new(Instant::now);
+
+/// Force `START_TIME` to be evaluated now. Call once during server startup.
+pub fn init() {
+    Lazy::force(&START_TIME);
+}
 
 // ── Dashboard HTML (embedded at compile time) ─────────────────────────────────
 
@@ -122,8 +133,10 @@ pub struct Counters {
     pub auth_failures:         f64,
     pub rate_limit_hits:       f64,
     pub connections_rejected:  f64,
+    pub connections_shed:      f64,
     pub webhook_success:       f64,
     pub webhook_failed:        f64,
+    pub webhook_overflows:     f64,
 }
 
 // ── GET /dashboard/api/overview ───────────────────────────────────────────────
@@ -308,6 +321,132 @@ pub async fn delete_app(
     }
 }
 
+// ── POST /dashboard/api/sign ──────────────────────────────────────────────────
+//
+// Server-side helper used by the in-dashboard Debug Console. Signs a
+// private/presence channel auth token using the app's secret without ever
+// exposing the secret to the browser. The endpoint sits behind admin auth.
+
+#[derive(Deserialize)]
+pub struct SignRequest {
+    pub app_id:       String,
+    pub socket_id:    String,
+    pub channel:      String,
+    #[serde(default)]
+    pub channel_data: Option<String>,
+}
+
+pub async fn sign_handler(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SignRequest>,
+) -> impl IntoResponse {
+    let Some(app) = state.apps.get_by_id(&body.app_id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "App not found"}))).into_response();
+    };
+
+    if !ChannelType::from_name(&body.channel).requires_auth() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Channel does not require auth"})),
+        )
+            .into_response();
+    }
+
+    let sig = sign_channel_auth(
+        &app.secret,
+        &body.socket_id,
+        &body.channel,
+        body.channel_data.as_deref(),
+    );
+
+    Json(json!({
+        "auth": format!("{}:{}", app.key, sig),
+        "channel_data": body.channel_data,
+    }))
+    .into_response()
+}
+
+// ── POST /dashboard/api/publish ──────────────────────────────────────────────
+//
+// Direct broadcast that bypasses the public REST API's HMAC signing dance —
+// this endpoint is already gated by the admin key, so we trust the caller.
+// Useful for the Debug Console; equivalent to a server-side library call.
+
+#[derive(Deserialize)]
+pub struct PublishRequest {
+    pub app_id:    String,
+    pub channel:   String,
+    pub event:     String,
+    pub data:      Value,
+    #[serde(default)]
+    pub socket_id: Option<String>,
+}
+
+pub async fn publish_handler(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PublishRequest>,
+) -> impl IntoResponse {
+    if state.apps.get_by_id(&body.app_id).is_none() {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "App not found"}))).into_response();
+    }
+
+    // Pusher event payload always uses the `data` field as a *string* — that's
+    // a long-standing protocol quirk preserved for SDK compatibility.
+    let data_str = match &body.data {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+
+    let payload_str = json!({
+        "event":   body.event,
+        "channel": body.channel,
+        "data":    data_str,
+    })
+    .to_string();
+    let payload: Arc<str> = Arc::from(payload_str.as_str());
+
+    let ch_type = ChannelType::from_name(&body.channel);
+    let msg = match body.socket_id.as_deref() {
+        Some(sid) => ChannelMessage::excluding(payload, Arc::from(sid)),
+        None      => ChannelMessage::new(payload),
+    };
+    let delivered = state.channels.publish(&body.app_id, &body.channel, msg);
+
+    metrics::MESSAGES_PUBLISHED
+        .with_label_values(&[&body.app_id, ch_type.label()])
+        .inc();
+
+    Json(json!({ "ok": true, "delivered": delivered })).into_response()
+}
+
+// ── GET /dashboard/api/process ───────────────────────────────────────────────
+
+pub async fn process_info(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let uptime_secs = START_TIME.elapsed().as_secs();
+    Json(json!({
+        "version":               env!("CARGO_PKG_VERSION"),
+        "uptime_secs":           uptime_secs,
+        "uptime_human":          humanize_secs(uptime_secs),
+        "worker_threads":        state.config.worker_threads(),
+        "redis_enabled":         state.config.redis.enabled,
+        "max_total_connections": state.config.max_total_connections,
+        "shutdown_grace_secs":   state.config.shutdown_grace_period_secs,
+        "global_max":            state.connections.global_max(),
+        "shutting_down":         *state.shutdown.borrow(),
+    }))
+}
+
+fn humanize_secs(s: u64) -> String {
+    let d = s / 86_400;
+    let h = (s % 86_400) / 3_600;
+    let m = (s % 3_600) / 60;
+    let sec = s % 60;
+    if d > 0 { format!("{d}d {h}h {m}m") }
+    else if h > 0 { format!("{h}h {m}m") }
+    else if m > 0 { format!("{m}m {sec}s") }
+    else { format!("{sec}s") }
+}
+
 // ── GET /dashboard/api/stream (SSE) ──────────────────────────────────────────
 
 pub async fn metrics_stream(
@@ -354,8 +493,10 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
             auth_failures:        metric_sum(&families, "pusher_auth_failures_total"),
             rate_limit_hits:      metric_sum(&families, "pusher_rate_limit_hits_total"),
             connections_rejected: metric_sum(&families, "pusher_connections_rejected_total"),
+            connections_shed:     metric_sum(&families, "pusher_connections_shed_total"),
             webhook_success:      metric_sum_label(&families, "pusher_webhook_deliveries_total", "status", "success"),
             webhook_failed:       metric_sum_label(&families, "pusher_webhook_deliveries_total", "status", "failed"),
+            webhook_overflows:    metric_sum(&families, "pusher_webhook_queue_overflows_total"),
         },
     }
 }

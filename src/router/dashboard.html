@@ -320,6 +320,81 @@
   }
 
   .chart-wrap { position: relative; }
+
+  /* ── Debug Console ──────────────────────────────────────────────────────── */
+  .panel-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+  .panel-grid > .card { padding: 18px 20px; }
+
+  .debug-status {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px;
+    border-radius: 99px;
+    font-size: 11.5px; font-weight: 600;
+  }
+  .debug-status .ds-dot {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: currentColor;
+  }
+  .debug-status.connected     { background: rgba(34,197,94,0.12);  color: #4ade80; }
+  .debug-status.connecting    { background: rgba(234,179,8,0.12);  color: #fbbf24; }
+  .debug-status.disconnected  { background: rgba(100,116,139,0.12); color: #94a3b8; }
+
+  .frame-log {
+    background: rgba(0,0,0,0.35);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    height: 320px;
+    overflow-y: auto;
+    font-family: 'SF Mono', 'Monaco', 'Menlo', monospace;
+    font-size: 11.5px;
+    line-height: 1.55;
+  }
+  .frame-row {
+    display: flex; gap: 8px;
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.03);
+    word-break: break-all;
+  }
+  .frame-row:last-child { border-bottom: 0; }
+  .frame-time { color: var(--muted); flex-shrink: 0; }
+  .frame-arrow { font-weight: 700; flex-shrink: 0; width: 16px; text-align: center; }
+  .frame-row.send  .frame-arrow { color: #f97316; }
+  .frame-row.recv  .frame-arrow { color: #22c55e; }
+  .frame-row.info  .frame-arrow { color: #6366f1; }
+  .frame-row.error .frame-arrow { color: #ef4444; }
+  .frame-row.error .frame-text  { color: #fca5a5; }
+  .frame-text { color: var(--text); flex: 1; min-width: 0; }
+
+  .pill-chan {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border);
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-family: 'SF Mono', 'Monaco', 'Menlo', monospace;
+  }
+  .pill-chan .x {
+    cursor: pointer;
+    color: var(--muted);
+    font-weight: 700;
+    line-height: 1;
+  }
+  .pill-chan .x:hover { color: #f87171; }
+
+  textarea.input {
+    font-family: 'SF Mono', 'Monaco', 'Menlo', monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    resize: vertical;
+    min-height: 60px;
+  }
 </style>
 </head>
 <body x-data="dashboard()" x-init="init()" x-cloak>
@@ -383,6 +458,12 @@
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
         Applications
         <span class="chip" style="margin-left:auto;" x-text="apps.length"></span>
+      </div>
+
+      <div class="nav-section" style="margin-top:8px;">Develop</div>
+      <div class="nav-item" :class="page==='debug' && 'active'" x-on:click="page='debug'">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        Debug Console
       </div>
 
       <div class="nav-section" style="margin-top:8px;">Manage</div>
@@ -527,7 +608,7 @@
           </div>
         </div>
 
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px;">
           <div class="card" style="padding:20px 22px;">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
               <div class="section-title" style="margin-bottom:0;">Connections (60s)</div>
@@ -547,6 +628,56 @@
             </div>
           </div>
         </div>
+
+        <!-- Process info + capacity events -->
+        <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:14px;">
+          <div class="card" style="padding:20px 22px;">
+            <div class="section-title">Process</div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;">
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Version</div>
+                <div style="font-size:14px;font-weight:600;font-family:monospace;" x-text="process.version || '—'"></div>
+              </div>
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Uptime</div>
+                <div style="font-size:14px;font-weight:600;" x-text="process.uptime_human || '—'"></div>
+              </div>
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Workers</div>
+                <div style="font-size:14px;font-weight:600;" x-text="process.worker_threads || '—'"></div>
+              </div>
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Redis</div>
+                <div style="font-size:14px;font-weight:600;" :style="process.redis_enabled ? 'color:#4ade80' : 'color:#94a3b8'"
+                  x-text="process.redis_enabled ? 'enabled' : 'disabled'"></div>
+              </div>
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Global cap</div>
+                <div style="font-size:14px;font-weight:600;" x-text="process.global_max ? fmt(process.global_max) : 'unlimited'"></div>
+              </div>
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Status</div>
+                <div style="font-size:14px;font-weight:600;" :style="process.shutting_down ? 'color:#fbbf24' : 'color:#4ade80'"
+                  x-text="process.shutting_down ? 'shutting down' : 'healthy'"></div>
+              </div>
+            </div>
+          </div>
+          <div class="card" style="padding:20px 22px;">
+            <div class="section-title">Capacity events</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+              <div style="padding:14px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:10px;">
+                <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Connections shed</div>
+                <div style="font-size:20px;font-weight:700;color:#fbbf24;" x-text="fmt(snap.counters?.connections_shed ?? 0)"></div>
+                <div style="font-size:10.5px;color:var(--muted);margin-top:3px;">global cap or shutdown</div>
+              </div>
+              <div style="padding:14px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:10px;">
+                <div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Webhook overflows</div>
+                <div style="font-size:20px;font-weight:700;color:#fbbf24;" x-text="fmt(snap.counters?.webhook_overflows ?? 0)"></div>
+                <div style="font-size:10.5px;color:var(--muted);margin-top:3px;">queue full = jobs dropped</div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Apps -->
@@ -555,6 +686,10 @@
           <p style="font-size:13px;color:var(--muted);">
             <span x-text="apps.length"></span> application<span x-show="apps.length!==1">s</span> configured
           </p>
+          <button class="btn btn-primary" x-on:click="openCreateApp()">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            New app
+          </button>
         </div>
 
         <div style="display:flex;flex-direction:column;gap:10px;">
@@ -612,6 +747,135 @@
 
           <div x-show="apps.length===0" class="card" style="padding:40px;text-align:center;color:var(--muted);">
             No applications configured.
+          </div>
+        </div>
+      </div>
+
+      <!-- Debug Console -->
+      <div x-show="page==='debug'" class="fade-enter">
+        <p style="font-size:13px;color:var(--muted);margin-bottom:18px;">
+          Connect to your Pusher server, subscribe to channels, and publish test events without leaving the dashboard.
+          The browser opens a real WebSocket to <code style="color:var(--text);font-family:monospace;font-size:12px;">/app/{key}</code>; auth signing happens server-side so app secrets never reach the browser.
+        </p>
+
+        <div class="panel-grid">
+          <!-- Connection card -->
+          <div class="card">
+            <div class="section-title">Connection</div>
+
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:6px;">App</label>
+            <select class="input" x-model="debug.selectedAppId" x-on:change="debugSelectApp()" style="margin-bottom:14px;">
+              <option value="">— pick an app —</option>
+              <template x-for="app in apps" :key="app.id">
+                <option :value="app.id" x-text="app.name + ' (' + app.id + ')'"></option>
+              </template>
+            </select>
+
+            <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;">
+              <span class="debug-status" :class="debug.state">
+                <span class="ds-dot"></span>
+                <span x-text="debug.state"></span>
+              </span>
+              <span style="font-size:11.5px;color:var(--muted);font-family:monospace;" x-text="debug.socketId ? 'socket: ' + debug.socketId : ''"></span>
+            </div>
+
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-primary" x-on:click="debugConnect()"
+                :disabled="!debug.selectedAppId || debug.state==='connected' || debug.state==='connecting'">
+                Connect
+              </button>
+              <button class="btn btn-ghost" x-on:click="debugDisconnect()" :disabled="debug.state!=='connected'">
+                Disconnect
+              </button>
+            </div>
+          </div>
+
+          <!-- Subscribe card -->
+          <div class="card">
+            <div class="section-title">Subscribe</div>
+
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:6px;">
+              Channel <span style="opacity:0.6;">(prefix <code>private-</code> or <code>presence-</code> for auth)</span>
+            </label>
+            <div style="display:flex;gap:8px;margin-bottom:14px;">
+              <input class="input" type="text" placeholder="my-channel"
+                x-model="debug.channelName"
+                x-on:keydown.enter="debugSubscribe()"
+                :disabled="debug.state!=='connected'">
+              <button class="btn btn-primary" x-on:click="debugSubscribe()"
+                :disabled="debug.state!=='connected' || !debug.channelName.trim()">
+                Subscribe
+              </button>
+            </div>
+
+            <div x-show="debug.subscribed.length===0" style="font-size:12px;color:var(--muted);">
+              Not subscribed to any channel yet.
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;" x-show="debug.subscribed.length>0">
+              <template x-for="ch in debug.subscribed" :key="ch">
+                <span class="pill-chan">
+                  <span x-text="ch"></span>
+                  <span class="x" x-on:click="debugUnsubscribe(ch)" title="Unsubscribe">×</span>
+                </span>
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <!-- Publish card -->
+        <div class="card" style="padding:18px 20px;margin-bottom:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+            <div class="section-title" style="margin-bottom:0;">Publish (REST)</div>
+            <span style="font-size:11px;color:var(--muted);">requires app selected; goes through <code>/dashboard/api/publish</code></span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+            <div>
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Channel</label>
+              <input class="input" type="text" placeholder="my-channel" x-model="debug.pubChannel">
+            </div>
+            <div>
+              <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Event name</label>
+              <input class="input" type="text" placeholder="my-event" x-model="debug.pubEvent">
+            </div>
+          </div>
+          <div style="margin-bottom:12px;">
+            <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Data <span style="opacity:0.6;">(JSON or string)</span></label>
+            <textarea class="input" rows="3" placeholder='{"hello": "world"}' x-model="debug.pubData"></textarea>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <button class="btn btn-primary" x-on:click="debugPublish()"
+              :disabled="!debug.selectedAppId || !debug.pubChannel || !debug.pubEvent">
+              Publish
+            </button>
+            <span x-show="debug.publishMsg" style="font-size:12px;color:#4ade80;" x-text="debug.publishMsg"></span>
+          </div>
+        </div>
+
+        <!-- Frame log -->
+        <div class="card" style="padding:18px 20px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+            <div class="section-title" style="margin-bottom:0;">Frame log</div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <label style="font-size:11.5px;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" x-model="debug.autoScroll" style="margin:0;">
+                auto-scroll
+              </label>
+              <button class="btn btn-ghost" style="padding:5px 10px;font-size:11.5px;" x-on:click="clearDebugLog()">
+                Clear
+              </button>
+            </div>
+          </div>
+          <div class="frame-log" x-ref="frameLog">
+            <div x-show="debug.log.length===0" style="color:var(--muted);text-align:center;padding:30px 0;font-size:12px;">
+              No frames yet. Connect and subscribe to start seeing traffic.
+            </div>
+            <template x-for="(row, i) in debug.log" :key="i">
+              <div class="frame-row" :class="row.dir">
+                <span class="frame-time" x-text="row.time"></span>
+                <span class="frame-arrow" x-text="row.dir==='send' ? '→' : row.dir==='recv' ? '←' : row.dir==='error' ? '!' : 'i'"></span>
+                <span class="frame-text" x-text="row.text"></span>
+              </div>
+            </template>
           </div>
         </div>
       </div>
@@ -702,11 +966,67 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
                 <span x-text="saveMsg[app.id]"></span>
               </div>
+
+              <div class="divider" style="margin:18px 0 14px;"></div>
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <div style="font-size:12.5px;color:var(--muted);">
+                  Removing an app stops new connections immediately. Existing sockets continue until they disconnect.
+                </div>
+                <button x-show="deleteAppConfirm!==app.id" class="btn btn-danger" style="flex-shrink:0;"
+                  x-on:click="deleteAppConfirm=app.id">Delete app</button>
+                <div x-show="deleteAppConfirm===app.id" style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+                  <span style="font-size:12px;color:#fbbf24;">Sure?</span>
+                  <button class="btn btn-ghost" style="padding:5px 10px;font-size:12px;" x-on:click="deleteAppConfirm=null">Cancel</button>
+                  <button class="btn btn-danger" style="padding:5px 10px;font-size:12px;" x-on:click="deleteApp(app.id)">Confirm delete</button>
+                </div>
+              </div>
             </div>
           </template>
         </div>
       </div>
 
+    </div>
+  </div>
+</div>
+
+<!-- Create App Modal -->
+<div x-show="createAppModal.open" x-cloak
+  style="position:fixed;inset:0;background:rgba(0,0,0,0.6);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;z-index:500;"
+  x-on:click.self="createAppModal.open=false">
+  <div class="card" style="width:480px;padding:28px;box-shadow:0 0 60px rgba(0,0,0,0.5);">
+    <div style="font-size:15px;font-weight:600;margin-bottom:6px;">Create application</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:18px;">
+      Provisioned in memory only — restart the server to drop changes.
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+      <div>
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">App ID *</label>
+        <input class="input" type="text" placeholder="my-app" x-model="createAppModal.id">
+      </div>
+      <div>
+        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Name *</label>
+        <input class="input" type="text" placeholder="My App" x-model="createAppModal.name">
+      </div>
+    </div>
+    <div style="margin-bottom:10px;">
+      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">App key * <span style="opacity:0.6;">(public; clients connect with this)</span></label>
+      <input class="input" type="text" placeholder="key-..." x-model="createAppModal.key">
+    </div>
+    <div style="margin-bottom:10px;">
+      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">App secret * <span style="opacity:0.6;">(server-only; used for HMAC signing)</span></label>
+      <div style="display:flex;gap:6px;">
+        <input class="input" type="text" placeholder="secret-..." x-model="createAppModal.secret">
+        <button class="btn btn-ghost" style="padding:8px 12px;font-size:11.5px;" x-on:click="genSecret()">Generate</button>
+      </div>
+    </div>
+    <div style="margin-bottom:18px;">
+      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Max connections</label>
+      <input class="input" type="number" min="1" placeholder="10000" x-model.number="createAppModal.max_connections">
+    </div>
+    <p x-show="createAppModal.error" style="font-size:12px;color:#f87171;margin-bottom:10px;" x-text="createAppModal.error"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn btn-ghost" x-on:click="createAppModal.open=false">Cancel</button>
+      <button class="btn btn-primary" x-on:click="submitCreateApp()">Create app</button>
     </div>
   </div>
 </div>
@@ -759,6 +1079,30 @@ function dashboard() {
       msgs: Array(HIST).fill(0),
     },
     webhookModal: { open: false, appId: null, url: '', events: '' },
+    createAppModal: { open: false, id: '', key: '', secret: '', name: '', max_connections: 10000, error: '' },
+    deleteAppConfirm: null,
+
+    process: {
+      version: '', uptime_human: '', worker_threads: 0,
+      redis_enabled: false, global_max: 0, shutting_down: false,
+    },
+
+    debug: {
+      selectedAppId: '',
+      appKey:        '',
+      appId:         '',
+      ws:            null,
+      socketId:      '',
+      state:         'disconnected',
+      channelName:   '',
+      subscribed:    [],
+      pubChannel:    '',
+      pubEvent:      '',
+      pubData:       '',
+      publishMsg:    '',
+      log:           [],
+      autoScroll:    true,
+    },
 
     init() {
       const stored = sessionStorage.getItem('admin_key');
@@ -782,6 +1126,9 @@ function dashboard() {
         this.initCharts();
         this.connectSSE();
         this.fetchApps();
+        this.fetchProcess();
+        // Refresh process info every 10s — uptime ticks, version is static.
+        setInterval(() => this.fetchProcess(), 10_000);
       });
     },
 
@@ -979,7 +1326,242 @@ function dashboard() {
     },
 
     get pageTitle() {
-      return { overview: 'Overview', apps: 'Applications', settings: 'Settings' }[this.page] || '';
+      return {
+        overview: 'Overview',
+        apps:     'Applications',
+        debug:    'Debug Console',
+        settings: 'Settings',
+      }[this.page] || '';
+    },
+
+    async fetchProcess() {
+      try {
+        const r = await fetch('/dashboard/api/process', { headers: this.apiHeaders() });
+        if (r.ok) this.process = await r.json();
+      } catch (_) {}
+    },
+
+    // ── App lifecycle ─────────────────────────────────────────────────────────
+
+    openCreateApp() {
+      this.createAppModal = {
+        open: true, id: '', key: '', secret: '', name: '',
+        max_connections: 10000, error: '',
+      };
+    },
+
+    genSecret() {
+      const buf = new Uint8Array(24);
+      crypto.getRandomValues(buf);
+      this.createAppModal.secret = Array.from(buf, b => b.toString(16).padStart(2, '0')).join('');
+    },
+
+    async submitCreateApp() {
+      const m = this.createAppModal;
+      if (!m.id || !m.key || !m.secret || !m.name) {
+        m.error = 'id, key, secret, and name are required';
+        return;
+      }
+      try {
+        const r = await fetch('/dashboard/api/apps', {
+          method: 'POST',
+          headers: this.apiHeaders(),
+          body: JSON.stringify({
+            id: m.id, key: m.key, secret: m.secret, name: m.name,
+            max_connections: m.max_connections,
+          }),
+        });
+        if (r.ok) {
+          m.open = false;
+          await this.fetchApps();
+        } else {
+          const d = await r.json().catch(() => ({}));
+          m.error = d.error || `HTTP ${r.status}`;
+        }
+      } catch (e) { m.error = String(e); }
+    },
+
+    async deleteApp(appId) {
+      try {
+        const r = await fetch(`/dashboard/api/apps/${appId}`, {
+          method: 'DELETE',
+          headers: this.apiHeaders(),
+        });
+        if (r.ok) {
+          this.deleteAppConfirm = null;
+          await this.fetchApps();
+        }
+      } catch (_) {}
+    },
+
+    // ── Debug Console ─────────────────────────────────────────────────────────
+
+    debugSelectApp() {
+      const app = this.apps.find(a => a.id === this.debug.selectedAppId);
+      this.debug.appId  = app?.id  || '';
+      this.debug.appKey = app?.key || '';
+    },
+
+    debugLogEntry(dir, text) {
+      const t = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+      this.debug.log.push({ time: t, dir, text });
+      // Cap log length so a chatty channel can't grow it without bound.
+      if (this.debug.log.length > 500) this.debug.log.splice(0, this.debug.log.length - 500);
+      if (this.debug.autoScroll) {
+        this.$nextTick(() => {
+          const el = this.$refs.frameLog;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      }
+    },
+
+    clearDebugLog() { this.debug.log = []; },
+
+    debugConnect() {
+      if (!this.debug.appKey) return;
+      this.debugDisconnect();
+      this.debug.state    = 'connecting';
+      this.debug.socketId = '';
+      this.debug.subscribed = [];
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url   = `${proto}//${window.location.host}/app/${this.debug.appKey}`;
+      this.debugLogEntry('info', `connecting → ${url}`);
+
+      try {
+        const ws = new WebSocket(url);
+        this.debug.ws = ws;
+        ws.onopen    = ()  => this.debugLogEntry('info', 'WebSocket open');
+        ws.onmessage = (e) => {
+          this.debugLogEntry('recv', e.data);
+          try {
+            const f = JSON.parse(e.data);
+            if (f.event === 'pusher:connection_established') {
+              const inner = typeof f.data === 'string' ? JSON.parse(f.data) : f.data;
+              this.debug.socketId = inner.socket_id || '';
+              this.debug.state    = 'connected';
+            }
+            if (f.event === 'pusher:ping') {
+              const pong = JSON.stringify({ event: 'pusher:pong' });
+              ws.send(pong);
+              this.debugLogEntry('send', pong);
+            }
+          } catch (_) {}
+        };
+        ws.onerror = ()  => this.debugLogEntry('error', 'WebSocket error');
+        ws.onclose = (e) => {
+          this.debugLogEntry('info', `WebSocket closed (code=${e.code}${e.reason ? ', ' + e.reason : ''})`);
+          this.debug.state    = 'disconnected';
+          this.debug.socketId = '';
+          this.debug.subscribed = [];
+        };
+      } catch (e) {
+        this.debugLogEntry('error', String(e));
+        this.debug.state = 'disconnected';
+      }
+    },
+
+    debugDisconnect() {
+      if (this.debug.ws) { try { this.debug.ws.close(); } catch (_) {} }
+      this.debug.ws       = null;
+      this.debug.state    = 'disconnected';
+      this.debug.socketId = '';
+    },
+
+    async debugSubscribe() {
+      const ch = (this.debug.channelName || '').trim();
+      if (!ch || this.debug.state !== 'connected' || !this.debug.ws) return;
+      if (this.debug.subscribed.includes(ch)) {
+        this.debugLogEntry('info', `already subscribed to ${ch}`);
+        return;
+      }
+
+      const isPresence = ch.startsWith('presence-');
+      const isPrivate  = ch.startsWith('private-');
+      let auth = null, channelData = null;
+
+      if (isPresence || isPrivate) {
+        if (isPresence) {
+          channelData = JSON.stringify({
+            user_id:   `dashboard-${Math.random().toString(36).slice(2, 8)}`,
+            user_info: { name: 'Debug Console' },
+          });
+        }
+        try {
+          const r = await fetch('/dashboard/api/sign', {
+            method: 'POST',
+            headers: this.apiHeaders(),
+            body: JSON.stringify({
+              app_id:       this.debug.appId,
+              socket_id:    this.debug.socketId,
+              channel:      ch,
+              channel_data: channelData,
+            }),
+          });
+          if (!r.ok) {
+            const d = await r.json().catch(() => ({}));
+            this.debugLogEntry('error', `sign failed: ${d.error || r.status}`);
+            return;
+          }
+          const d = await r.json();
+          auth = d.auth;
+        } catch (e) {
+          this.debugLogEntry('error', `sign error: ${e}`);
+          return;
+        }
+      }
+
+      const data = { channel: ch };
+      if (auth)        data.auth         = auth;
+      if (channelData) data.channel_data = channelData;
+      const frame = JSON.stringify({ event: 'pusher:subscribe', data });
+      this.debug.ws.send(frame);
+      this.debugLogEntry('send', frame);
+      this.debug.subscribed.push(ch);
+      this.debug.channelName = '';
+    },
+
+    debugUnsubscribe(ch) {
+      if (!this.debug.ws || this.debug.state !== 'connected') return;
+      const frame = JSON.stringify({ event: 'pusher:unsubscribe', data: { channel: ch } });
+      this.debug.ws.send(frame);
+      this.debugLogEntry('send', frame);
+      this.debug.subscribed = this.debug.subscribed.filter(c => c !== ch);
+    },
+
+    async debugPublish() {
+      if (!this.debug.selectedAppId || !this.debug.pubChannel || !this.debug.pubEvent) return;
+      let data = this.debug.pubData;
+      // Try to parse as JSON; if it fails, send the raw string.
+      const trimmed = (data || '').trim();
+      if (trimmed) {
+        try { data = JSON.parse(trimmed); } catch (_) { data = trimmed; }
+      } else {
+        data = {};
+      }
+      try {
+        const r = await fetch('/dashboard/api/publish', {
+          method: 'POST',
+          headers: this.apiHeaders(),
+          body: JSON.stringify({
+            app_id:  this.debug.selectedAppId,
+            channel: this.debug.pubChannel,
+            event:   this.debug.pubEvent,
+            data,
+          }),
+        });
+        if (r.ok) {
+          const d = await r.json();
+          this.debug.publishMsg = `→ delivered to ${d.delivered}`;
+          this.debugLogEntry('info', `published "${this.debug.pubEvent}" → ${this.debug.pubChannel} (delivered=${d.delivered})`);
+          setTimeout(() => { this.debug.publishMsg = ''; }, 2500);
+        } else {
+          const d = await r.json().catch(() => ({}));
+          this.debugLogEntry('error', `publish failed: ${d.error || r.status}`);
+        }
+      } catch (e) {
+        this.debugLogEntry('error', `publish error: ${e}`);
+      }
     },
 
     fmt(n) {
