@@ -7,18 +7,23 @@ use crate::{
     },
     crypto::sign_channel_auth,
     metrics,
+    observability::{
+        ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder,
+    },
     protocol::{ChannelMessage, ChannelType, ClientEvent, PresenceMember, ServerEvent, SubscribeData},
     pubsub::webhook::{WebhookEvent, WebhookJob},
     rate_limiter::{new_limiter, Limiter},
 };
 use axum::extract::ws::{Message, WebSocket};
+use chrono::Utc;
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -53,12 +58,22 @@ pub async fn run(
     webhook_tx: mpsc::Sender<WebhookJob>,
     config: Arc<Config>,
     mut shutdown: watch::Receiver<bool>,
+    recorder: Arc<Recorder>,
+    conn_registry: Arc<ConnectionRegistry>,
+    remote_ip: Option<IpAddr>,
 ) {
     match connection_tracker.try_register(&app.id, app.max_connections) {
         Ok(()) => {}
         Err(RejectReason::AppLimit) => {
             warn!("connection limit {} reached app={}", app.max_connections, app.id);
             metrics::CONNECTIONS_REJECTED.with_label_values(&[&app.id]).inc();
+            recorder.record_error(
+                ErrorKind::AppLimitReached,
+                &app.id,
+                format!("app cap = {}", app.max_connections),
+                None,
+                None,
+            );
             let (mut sink, _) = socket.split();
             let msg = ServerEvent::error(4004, "Connection limit exceeded").to_arc_str();
             let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
@@ -68,6 +83,13 @@ pub async fn run(
         Err(RejectReason::GlobalLimit) => {
             warn!("global connection cap reached, refusing app={}", app.id);
             metrics::CONNECTIONS_SHED.with_label_values(&["global_cap"]).inc();
+            recorder.record_error(
+                ErrorKind::GlobalLimitReached,
+                &app.id,
+                "process cap",
+                None,
+                None,
+            );
             let (mut sink, _) = socket.split();
             let msg = ServerEvent::error(4100, "Server over capacity, retry later").to_arc_str();
             let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
@@ -81,7 +103,18 @@ pub async fn run(
 
     metrics::CONNECTIONS_TOTAL.with_label_values(&[&app.id]).inc();
     metrics::CONNECTIONS_ACTIVE.with_label_values(&[&app.id]).inc();
-    info!("connect socket={socket_id} app={}", app.id);
+    info!("connect socket={socket_id} app={} ip={:?}", app.id, remote_ip);
+
+    // Register this socket in the live-connections view. The Arc<ConnectionEntry>
+    // is shared between the registry (for the dashboard list) and the actor
+    // (for incrementing subscription_count on subscribe/unsubscribe).
+    let entry = conn_registry.insert(ConnectionEntry {
+        socket_id:          socket_id_arc.clone(),
+        app_id:             app.id.clone(),
+        remote_ip,
+        connected_at_ms:    Utc::now().timestamp_millis(),
+        subscription_count: AtomicUsize::new(0),
+    });
 
     let (personal_tx, personal_rx) = mpsc::channel::<Arc<str>>(config.client_message_buffer);
     let last_activity = Arc::new(AtomicU64::new(unix_secs()));
@@ -116,6 +149,8 @@ pub async fn run(
         bridge_handles: HashMap::new(),
         subscribed: HashSet::new(),
         limiter,
+        recorder: recorder.clone(),
+        entry: entry.clone(),
     };
 
     // ── Reader loop ───────────────────────────────────────────────────────────
@@ -141,6 +176,13 @@ pub async fn run(
                 Some(Ok(Message::Close(_))) => break,
                 Some(Ok(Message::Text(text))) => {
                     if text.len() > actor.config.max_event_payload_kb * 1024 {
+                        actor.recorder.record_error(
+                            ErrorKind::PayloadTooLarge,
+                            &actor.app.id,
+                            format!("{} bytes (cap {} KB)", text.len(), actor.config.max_event_payload_kb),
+                            None,
+                            Some(&actor.socket_id),
+                        );
                         let _ = actor.personal_tx
                             .send(ServerEvent::error(4201, "Message too large").to_arc_str())
                             .await;
@@ -170,9 +212,11 @@ pub async fn run(
     //    a Close frame on its way out.
     // 3. Await the writer with a hard timeout so a wedged socket can't pin
     //    the connection task forever.
+    // 4. Remove from the live-connections registry.
     actor.teardown();
     drop(actor);
     let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write_task).await;
+    conn_registry.remove(&socket_id);
     connection_tracker.unregister(&app.id);
     metrics::CONNECTIONS_ACTIVE.with_label_values(&[&app.id]).dec();
     info!("disconnect socket={socket_id} app={}", app.id);
@@ -191,6 +235,10 @@ struct ConnectionActor {
     bridge_handles: HashMap<String, JoinHandle<()>>,
     subscribed:     HashSet<String>,
     limiter:        Option<Limiter>,
+    recorder:       Arc<Recorder>,
+    /// Shared with the dashboard's connection registry — bumping this
+    /// counter on subscribe makes the live view accurate without a callback.
+    entry:          Arc<ConnectionEntry>,
 }
 
 impl ConnectionActor {
@@ -198,6 +246,13 @@ impl ConnectionActor {
         if let Some(ref lim) = self.limiter {
             if lim.check().is_err() {
                 metrics::RATE_LIMIT_HITS.with_label_values(&[&self.app.id]).inc();
+                self.recorder.record_error(
+                    ErrorKind::RateLimit,
+                    &self.app.id,
+                    format!("limit = {}/s", self.config.rate_limit.max_messages_per_second),
+                    None,
+                    Some(&self.socket_id),
+                );
                 let _ = self
                     .personal_tx
                     .send(ServerEvent::error(4200, "Rate limit exceeded").to_arc_str())
@@ -211,7 +266,14 @@ impl ConnectionActor {
     async fn dispatch(&mut self, text: &str) {
         let event: ClientEvent = match serde_json::from_str(text) {
             Ok(e) => e,
-            Err(_) => {
+            Err(e) => {
+                self.recorder.record_error(
+                    ErrorKind::InvalidJson,
+                    &self.app.id,
+                    e.to_string(),
+                    None,
+                    Some(&self.socket_id),
+                );
                 let _ = self
                     .personal_tx
                     .send(ServerEvent::error(4200, "Invalid JSON").to_arc_str())
@@ -251,6 +313,13 @@ impl ConnectionActor {
 
     async fn on_subscribe(&mut self, event: &ClientEvent) {
         if self.subscribed.len() >= self.config.max_subscriptions_per_connection {
+            self.recorder.record_error(
+                ErrorKind::SubscribeFailed,
+                &self.app.id,
+                format!("max subs per connection ({})", self.config.max_subscriptions_per_connection),
+                None,
+                Some(&self.socket_id),
+            );
             let _ = self
                 .personal_tx
                 .send(
@@ -268,6 +337,13 @@ impl ConnectionActor {
         {
             Some(d) => d,
             None => {
+                self.recorder.record_error(
+                    ErrorKind::SubscribeFailed,
+                    &self.app.id,
+                    "invalid subscribe data shape",
+                    None,
+                    Some(&self.socket_id),
+                );
                 let _ = self
                     .personal_tx
                     .send(ServerEvent::error(4200, "Invalid subscribe data").to_arc_str())
@@ -279,6 +355,13 @@ impl ConnectionActor {
         let channel = sub_data.channel.clone();
 
         if channel.len() > self.config.max_channel_name_length {
+            self.recorder.record_error(
+                ErrorKind::SubscribeFailed,
+                &self.app.id,
+                format!("channel name too long ({} bytes)", channel.len()),
+                Some(&channel),
+                Some(&self.socket_id),
+            );
             let _ = self
                 .personal_tx
                 .send(
@@ -308,6 +391,13 @@ impl ConnectionActor {
             );
             if expected != sig {
                 metrics::AUTH_FAILURES.with_label_values(&[&self.app.id]).inc();
+                self.recorder.record_error(
+                    ErrorKind::AuthFailure,
+                    &self.app.id,
+                    "bad HMAC on subscribe",
+                    Some(&channel),
+                    Some(&self.socket_id),
+                );
                 let _ = self
                     .personal_tx
                     .send(
@@ -340,6 +430,13 @@ impl ConnectionActor {
                 .map(|p| p.len())
                 .unwrap_or(0);
             if count >= self.config.max_presence_members {
+                self.recorder.record_error(
+                    ErrorKind::SubscribeFailed,
+                    &self.app.id,
+                    format!("presence channel full ({}/{})", count, self.config.max_presence_members),
+                    Some(&channel),
+                    Some(&self.socket_id),
+                );
                 let _ = self
                     .personal_tx
                     .send(
@@ -367,6 +464,7 @@ impl ConnectionActor {
         );
         self.bridge_handles.insert(channel.clone(), bridge);
         self.subscribed.insert(channel.clone());
+        self.entry.subscription_count.fetch_add(1, Ordering::Relaxed);
 
         metrics::SUBSCRIPTIONS_TOTAL
             .with_label_values(&[&self.app.id, ch_type.label()])
@@ -412,16 +510,26 @@ impl ConnectionActor {
         if ChannelType::from_name(channel) == ChannelType::Public {
             return;
         }
-        let payload = serde_json::json!({
+        let payload_str = serde_json::json!({
             "event":   event.event,
             "channel": channel,
             "data":    event.data,
-        });
+        })
+        .to_string();
+        let size = payload_str.len();
+        self.recorder.record_event(
+            &self.app.id,
+            channel,
+            &event.event,
+            size,
+            EventSource::Client,
+            Some(&self.socket_id),
+        );
         self.channel_manager.publish(
             &self.app.id,
             channel,
             ChannelMessage::excluding(
-                Arc::from(payload.to_string().as_str()),
+                Arc::from(payload_str.as_str()),
                 self.socket_id_arc.clone(),
             ),
         );
@@ -432,6 +540,7 @@ impl ConnectionActor {
             if let Some(h) = self.bridge_handles.remove(channel) {
                 h.abort();
             }
+            self.entry.subscription_count.fetch_sub(1, Ordering::Relaxed);
             let vacant = self.channel_manager.unsubscribe(&self.app.id, channel, &self.socket_id);
             if vacant {
                 self.fire_lifecycle_webhook("channel_vacated", channel);
@@ -468,6 +577,7 @@ impl ConnectionActor {
                         data: None,
                         socket_id: None,
                     }],
+                    app_id: Some(self.app.id.clone()),
                 };
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
                     self.webhook_tx.try_send(job)
@@ -475,6 +585,13 @@ impl ConnectionActor {
                     metrics::WEBHOOK_QUEUE_OVERFLOWS
                         .with_label_values(&[&self.app.id])
                         .inc();
+                    self.recorder.record_error(
+                        ErrorKind::WebhookOverflow,
+                        &self.app.id,
+                        format!("queue full, dropped {event_name}"),
+                        Some(channel),
+                        Some(&self.socket_id),
+                    );
                     warn!(
                         "webhook queue full, dropped {event_name} for {}/{channel}",
                         self.app.id

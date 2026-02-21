@@ -1,16 +1,17 @@
 use crate::{connection, metrics, router::state::AppState};
 use axum::{
-    extract::{Path, State, WebSocketUpgrade},
+    extract::{ConnectInfo, Path, State, WebSocketUpgrade},
     http::StatusCode,
     response::IntoResponse,
 };
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 /// `GET /app/{app_key}` — Pusher JS SDK WebSocket endpoint.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     Path(app_key): Path<String>,
     State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
 ) -> impl IntoResponse {
     let app = match state.apps.get_by_key(&app_key) {
         Some(a) if a.enabled => a,
@@ -45,13 +46,27 @@ pub async fn ws_handler(
             .into_response();
     }
 
-    let channels    = state.channels.clone();
-    let connections = state.connections.clone();
-    let webhook_tx  = state.webhook_tx.clone();
-    let config      = state.config.clone();
-    let shutdown    = state.shutdown.clone();
+    let channels      = state.channels.clone();
+    let connections   = state.connections.clone();
+    let webhook_tx    = state.webhook_tx.clone();
+    let config        = state.config.clone();
+    let shutdown      = state.shutdown.clone();
+    let recorder      = state.recorder.clone();
+    let conn_registry = state.conn_registry.clone();
+    let remote_ip     = remote.ip();
 
     ws.on_upgrade(move |socket| {
-        connection::run(socket, app, channels, connections, webhook_tx, config, shutdown)
+        connection::run(
+            socket,
+            app,
+            channels,
+            connections,
+            webhook_tx,
+            config,
+            shutdown,
+            recorder,
+            conn_registry,
+            Some(remote_ip),
+        )
     })
 }

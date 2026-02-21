@@ -1,16 +1,4 @@
-mod app;
-mod channel;
-mod config;
-mod connection;
-mod crypto;
-mod error;
-mod metrics;
-mod protocol;
-mod pubsub;
-mod rate_limiter;
-mod router;
-mod server;
-
+use pusher_server::{config, server};
 use config::{Config, LogFormat};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -77,8 +65,13 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!("Listening on {addr}");
 
+    // `into_make_service_with_connect_info::<SocketAddr>()` is what makes
+    // `ConnectInfo<SocketAddr>` available to handlers — without it the
+    // dashboard's "Active Connections" view can't show client IPs.
+    let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+
     let grace = config.shutdown_grace_period_secs;
-    axum::serve(listener, app)
+    axum::serve(listener, make_service)
         .with_graceful_shutdown(async move {
             wait_for_signal().await;
             info!("Shutdown signalled, notifying connections (grace={grace}s)");

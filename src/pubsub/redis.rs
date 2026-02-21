@@ -1,4 +1,8 @@
-use crate::{channel::ChannelManager, protocol::ChannelMessage};
+use crate::{
+    channel::ChannelManager,
+    observability::{EventSource, Recorder},
+    protocol::ChannelMessage,
+};
 use anyhow::Result;
 use futures_util::StreamExt;
 use rand::Rng;
@@ -46,6 +50,7 @@ impl RedisAdapter {
         channel: String,
         channel_manager: Arc<ChannelManager>,
         max_backoff_secs: u64,
+        recorder: Arc<Recorder>,
     ) -> Result<()> {
         let client = redis::Client::open(url)?;
         let url_str = url.to_string();
@@ -54,7 +59,7 @@ impl RedisAdapter {
         tokio::spawn(async move {
             let mut backoff_secs: u64 = 1;
             loop {
-                match run_listener(&client, &chan, channel_manager.clone()).await {
+                match run_listener(&client, &chan, channel_manager.clone(), recorder.clone()).await {
                     Ok(_) => {
                         info!("Redis listener exited cleanly");
                         backoff_secs = 1;
@@ -81,6 +86,7 @@ async fn run_listener(
     client: &redis::Client,
     channel: &str,
     channel_manager: Arc<ChannelManager>,
+    recorder: Arc<Recorder>,
 ) -> Result<()> {
     let mut pubsub = client.get_async_pubsub().await?;
     pubsub.subscribe(channel).await?;
@@ -97,6 +103,21 @@ async fn run_listener(
             Ok(e) => e,
             Err(e) => { warn!("Redis bad envelope: {e}"); continue; }
         };
+
+        // Tail the cross-node event so the dashboard's "Events" view shows
+        // incoming traffic from other nodes too (labelled `redis`).
+        let event_name = serde_json::from_str::<serde_json::Value>(&envelope.payload)
+            .ok()
+            .and_then(|v| v.get("event").and_then(|e| e.as_str().map(String::from)))
+            .unwrap_or_else(|| "<unknown>".into());
+        recorder.record_event(
+            &envelope.app_id,
+            &envelope.channel,
+            &event_name,
+            envelope.payload.len(),
+            EventSource::Redis,
+            envelope.exclude_socket_id.as_deref(),
+        );
 
         let payload: Arc<str> = Arc::from(envelope.payload.as_str());
         channel_manager.publish(

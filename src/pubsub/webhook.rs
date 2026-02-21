@@ -1,4 +1,8 @@
-use crate::{crypto::hmac_sha256, metrics};
+use crate::{
+    crypto::hmac_sha256,
+    metrics,
+    observability::{ErrorKind, Recorder},
+};
 use anyhow::Result;
 use chrono::Utc;
 use reqwest::Client;
@@ -28,6 +32,10 @@ pub struct WebhookJob {
     pub app_key: String,
     pub app_secret: String,
     pub events: Vec<WebhookEvent>,
+    /// Echoed into the error log when delivery ultimately fails. Optional
+    /// because lifecycle webhooks (channel_occupied / channel_vacated) are
+    /// sometimes fired before we can plumb the app id through.
+    pub app_id: Option<String>,
 }
 
 // ── Worker ────────────────────────────────────────────────────────────────────
@@ -41,17 +49,22 @@ pub struct WebhookWorker {
     rx:          mpsc::Receiver<WebhookJob>,
     client:      Arc<Client>,
     concurrency: usize,
+    recorder:    Arc<Recorder>,
 }
 
 impl WebhookWorker {
-    pub fn new(rx: mpsc::Receiver<WebhookJob>, concurrency: usize) -> Self {
+    pub fn new(
+        rx: mpsc::Receiver<WebhookJob>,
+        concurrency: usize,
+        recorder: Arc<Recorder>,
+    ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(20)
             .tcp_nodelay(true)
             .build()
             .expect("reqwest client");
-        Self { rx, client: Arc::new(client), concurrency }
+        Self { rx, client: Arc::new(client), concurrency, recorder }
     }
 
     pub async fn run(mut self) {
@@ -60,11 +73,21 @@ impl WebhookWorker {
         while let Some(job) = self.rx.recv().await {
             let permit = Arc::clone(&sem).acquire_owned().await.expect("semaphore closed");
             let client = Arc::clone(&self.client);
+            let recorder = self.recorder.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                let url    = job.url.clone();
+                let app_id = job.app_id.clone().unwrap_or_default();
                 if let Err(e) = deliver(&client, job).await {
                     error!("Webhook delivery failed: {e}");
                     metrics::WEBHOOK_DELIVERIES.with_label_values(&["failed"]).inc();
+                    recorder.record_error(
+                        ErrorKind::WebhookFailed,
+                        &app_id,
+                        format!("{url}: {e}"),
+                        None,
+                        None,
+                    );
                 }
             });
         }

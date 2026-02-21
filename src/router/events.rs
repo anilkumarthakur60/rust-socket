@@ -2,6 +2,7 @@ use crate::{
     crypto::verify_pusher_signature,
     error::{ApiResult, AppError},
     metrics,
+    observability::EventSource,
     protocol::ChannelType,
     pubsub::{
         redis::RedisEnvelope,
@@ -148,8 +149,20 @@ async fn do_broadcast(state: &AppState, app_id: &str, req: &BroadcastRequest)
 
     for channel in &channels {
         let payload_str = build_payload(&req.name, &req.data, channel);
+        let size = payload_str.len();
         let payload: Arc<str> = Arc::from(payload_str.as_str());
         let ch_type = ChannelType::from_name(channel);
+
+        // Tail every REST publish so the dashboard's "Events" view shows
+        // server-driven traffic alongside client-relayed events.
+        state.recorder.record_event(
+            app_id,
+            channel,
+            &req.name,
+            size,
+            EventSource::Rest,
+            req.socket_id.as_deref(),
+        );
 
         if let Some(redis) = &state.redis {
             let envelope = RedisEnvelope {
@@ -192,6 +205,7 @@ fn fire_webhooks(state: &AppState, app_id: &str, req: &BroadcastRequest, channel
                         data: Some(req.data.clone()),
                         socket_id: req.socket_id.clone(),
                     }],
+                    app_id: Some(app_id.to_string()),
                 };
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
                     state.webhook_tx.try_send(job)
@@ -199,6 +213,13 @@ fn fire_webhooks(state: &AppState, app_id: &str, req: &BroadcastRequest, channel
                     metrics::WEBHOOK_QUEUE_OVERFLOWS
                         .with_label_values(&[app_id])
                         .inc();
+                    state.recorder.record_error(
+                        crate::observability::ErrorKind::WebhookOverflow,
+                        app_id,
+                        format!("queue full, dropped client_event {}", req.name),
+                        Some(ch),
+                        None,
+                    );
                     tracing::warn!(
                         "webhook queue full, dropped client_event {} for {app_id}/{ch}",
                         req.name

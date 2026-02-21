@@ -4,7 +4,7 @@ use crate::{
 };
 use dashmap::DashMap;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use tokio::sync::broadcast;
@@ -16,6 +16,10 @@ pub struct Channel {
     pub tx: broadcast::Sender<ChannelMessage>,
     pub presence: DashMap<String, PresenceMember>,
     pub subscriber_count: AtomicUsize,
+    /// Cumulative count of messages published to this channel since it was
+    /// created. Used by the dashboard's "top channels" widget to rank by
+    /// activity rather than subscriber count.
+    pub messages_published: AtomicU64,
 }
 
 impl Channel {
@@ -27,6 +31,7 @@ impl Channel {
             // presence subscribers join the same channel concurrently.
             presence: DashMap::with_shard_amount(64),
             subscriber_count: AtomicUsize::new(0),
+            messages_published: AtomicU64::new(0),
         }
     }
 }
@@ -130,6 +135,7 @@ impl ChannelManager {
 
     pub fn publish(&self, app_id: &str, channel: &str, msg: ChannelMessage) -> usize {
         if let Some(ch) = self.get(app_id, channel) {
+            ch.messages_published.fetch_add(1, Ordering::Relaxed);
             if let Ok(n) = ch.tx.send(msg) {
                 metrics::MESSAGES_DELIVERED.with_label_values(&[app_id]).inc_by(n as u64);
                 return n;
@@ -179,6 +185,65 @@ impl ChannelManager {
             .map(|r| r.key()[prefix.len()..].to_string())
             .collect()
     }
+
+    /// Snapshot of channels (optionally filtered to one app) sorted by either
+    /// subscriber count or cumulative message activity.
+    ///
+    /// Used by the dashboard's "Top Channels" widget. We accept an optional
+    /// `app_id` filter so multi-tenant deployments can drill down per app.
+    pub fn top_channels(
+        &self,
+        app_id: Option<&str>,
+        limit: usize,
+        by: TopBy,
+    ) -> Vec<ChannelStats> {
+        let prefix = app_id.map(|id| format!("{id}\x00"));
+        let mut rows: Vec<ChannelStats> = self
+            .channels
+            .iter()
+            .filter(|r| match &prefix {
+                Some(p) => r.key().starts_with(p),
+                None => true,
+            })
+            .map(|r| {
+                let key = r.key();
+                let (app, name) = match key.split_once('\x00') {
+                    Some((a, n)) => (a.to_string(), n.to_string()),
+                    None => (String::new(), key.clone()),
+                };
+                ChannelStats {
+                    app_id:             app,
+                    name:                name.clone(),
+                    channel_type:        ChannelType::from_name(&name).label(),
+                    subscribers:         r.subscriber_count.load(Ordering::Relaxed),
+                    messages_published:  r.messages_published.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+
+        match by {
+            TopBy::Subscribers => rows.sort_by(|a, b| b.subscribers.cmp(&a.subscribers)),
+            TopBy::Activity    => rows.sort_by(|a, b| b.messages_published.cmp(&a.messages_published)),
+        }
+        rows.truncate(limit);
+        rows
+    }
+}
+
+/// Sort order for `ChannelManager::top_channels`.
+#[derive(Debug, Clone, Copy)]
+pub enum TopBy {
+    Subscribers,
+    Activity,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChannelStats {
+    pub app_id:             String,
+    pub name:                String,
+    pub channel_type:        &'static str,
+    pub subscribers:         usize,
+    pub messages_published:  u64,
 }
 
 // ── ChannelInfo ───────────────────────────────────────────────────────────────

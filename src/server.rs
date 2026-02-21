@@ -3,6 +3,7 @@ use crate::{
     channel::ChannelManager,
     connection::ConnectionTracker,
     metrics,
+    observability::{ConnectionRegistry, ProcessSampler, Recorder, ThroughputHistory},
     pubsub::{redis::RedisAdapter, webhook::WebhookWorker},
     router::{
         admin,
@@ -47,8 +48,20 @@ pub async fn build(
     let channel_manager   = Arc::new(ChannelManager::new(config.channel_capacity));
     let connection_tracker = Arc::new(ConnectionTracker::new(config.max_total_connections));
 
+    let recorder      = Arc::new(Recorder::default());
+    let conn_registry = Arc::new(ConnectionRegistry::new());
+    let process       = Arc::new(ProcessSampler::new());
+    let throughput    = Arc::new(ThroughputHistory::new());
+
+    // 1 Hz background task: snapshot Prometheus counters into rolling buckets
+    // so the dashboard can reconstruct charts on a fresh page load instead of
+    // showing 60 seconds of zeros.
+    throughput.clone().spawn_sampler(app_registry.clone());
+
     let (webhook_tx, webhook_rx) = mpsc::channel(config.webhook_queue_depth);
-    tokio::spawn(WebhookWorker::new(webhook_rx, config.webhook_concurrency).run());
+    tokio::spawn(
+        WebhookWorker::new(webhook_rx, config.webhook_concurrency, recorder.clone()).run(),
+    );
 
     let redis = if config.redis.enabled {
         match RedisAdapter::new(&config.redis.url, config.redis.channel.clone()).await {
@@ -58,6 +71,7 @@ pub async fn build(
                     config.redis.channel.clone(),
                     channel_manager.clone(),
                     config.redis.max_backoff_secs,
+                    recorder.clone(),
                 )
                 .await?;
                 info!("Redis adapter enabled");
@@ -73,13 +87,17 @@ pub async fn build(
     };
 
     let state = Arc::new(AppState {
-        apps:        app_registry,
-        channels:    channel_manager,
-        connections: connection_tracker,
+        apps:          app_registry,
+        channels:      channel_manager,
+        connections:   connection_tracker,
         webhook_tx,
-        config:      config.clone(),
+        config:        config.clone(),
         redis,
         shutdown,
+        recorder,
+        conn_registry,
+        process,
+        throughput,
     });
 
     // ── Admin dashboard (optional, key-protected) ─────────────────────────────
@@ -93,6 +111,11 @@ pub async fn build(
             .route("/apps/{id}",                      patch(admin::update_app).delete(admin::delete_app))
             .route("/sign",                           post(admin::sign_handler))
             .route("/publish",                        post(admin::publish_handler))
+            .route("/recent-events",                  get(admin::recent_events))
+            .route("/recent-errors",                  get(admin::recent_errors))
+            .route("/top-channels",                   get(admin::top_channels))
+            .route("/connections",                    get(admin::connections))
+            .route("/throughput",                     get(admin::throughput))
             .route("/stream",                         get(admin::metrics_stream))
             .layer(middleware::from_fn_with_state(state.clone(), admin::require_admin_key));
 

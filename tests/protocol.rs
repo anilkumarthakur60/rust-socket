@@ -1,0 +1,173 @@
+//! End-to-end Pusher protocol test.
+//!
+//! Boots the full router in-process on an ephemeral port, opens a real
+//! WebSocket as a client, walks the protocol (`pusher:connection_established`
+//! → `pusher:subscribe` → `pusher_internal:subscription_succeeded`), then hits
+//! the REST `/apps/{id}/events` endpoint with an HMAC-signed request and
+//! confirms the broadcast frame arrives on the WebSocket.
+//!
+//! This is a **smoke test** for protocol compatibility — it doesn't try to
+//! cover every edge case (presence, private auth, etc.). The point is: if a
+//! protocol regression slips in, this fails on every PR.
+
+use futures_util::{SinkExt, StreamExt};
+use pusher_server::{
+    config::{AppConfig, Config, LogFormat},
+    crypto::hmac_sha256,
+    server,
+};
+use serde_json::Value;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::watch, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
+
+/// Small helper: read frames until we get one matching `wanted_event`, with
+/// a 3-second cap. Lets us skip incidental frames like `pusher:ping` if the
+/// test is slow enough that a heartbeat lands in between.
+async fn read_until<S>(ws: &mut S, wanted_event: &str) -> Value
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("timeout waiting for event '{wanted_event}'");
+        }
+        let frame = timeout(remaining, ws.next())
+            .await
+            .expect("read timeout")
+            .expect("stream closed")
+            .expect("ws error");
+        let text = match frame {
+            Message::Text(t) => t,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        let v: Value = serde_json::from_str(&text).expect("non-json frame");
+        if v["event"] == wanted_event {
+            return v;
+        }
+    }
+}
+
+#[tokio::test]
+async fn pusher_protocol_round_trip() {
+    // ── Build a config with one app, no Redis, admin disabled ────────────────
+    let app = AppConfig {
+        id:                     "test-app".to_string(),
+        key:                    "test-key".to_string(),
+        secret:                 "test-secret".to_string(),
+        name:                   "Test".to_string(),
+        max_connections:        100,
+        enable_client_messages: true,
+        enabled:                true,
+        webhooks:               vec![],
+    };
+
+    let mut config: Config = serde_json::from_str(&format!(
+        r#"{{ "apps": [{}] }}"#,
+        serde_json::to_string(&app).unwrap()
+    ))
+    .unwrap();
+    config.log_format = LogFormat::Pretty;
+    let config = Arc::new(config);
+
+    // ── Start the server on an ephemeral port ────────────────────────────────
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let router = server::build(config.clone(), shutdown_rx).await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+
+    let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        axum::serve(listener, make_service).await.unwrap();
+    });
+
+    // Give the server a tick to start accepting.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // ── Client: open WebSocket ───────────────────────────────────────────────
+    let ws_url = format!("ws://{addr}/app/{}", app.key);
+    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("ws connect");
+    let (mut tx, mut rx) = ws_stream.split();
+
+    // Expect connection_established with a socket_id.
+    let est = read_until(&mut rx, "pusher:connection_established").await;
+    let est_data: Value = serde_json::from_str(est["data"].as_str().unwrap_or("{}"))
+        .unwrap_or_else(|_| est["data"].clone());
+    let socket_id = est_data["socket_id"]
+        .as_str()
+        .expect("socket_id missing")
+        .to_string();
+    assert!(!socket_id.is_empty(), "socket_id should be non-empty");
+
+    // ── Subscribe to a public channel ────────────────────────────────────────
+    let channel_name = "test-channel";
+    let subscribe = serde_json::json!({
+        "event": "pusher:subscribe",
+        "data":  { "channel": channel_name },
+    });
+    tx.send(Message::Text(subscribe.to_string().into()))
+        .await
+        .unwrap();
+
+    let succ = read_until(&mut rx, "pusher_internal:subscription_succeeded").await;
+    assert_eq!(succ["channel"], channel_name);
+
+    // ── REST broadcast with a real Pusher HMAC signature ─────────────────────
+    let body = serde_json::json!({
+        "name":     "test-event",
+        "data":     "{\"hello\":\"world\"}",
+        "channels": [channel_name],
+    })
+    .to_string();
+    let body_md5 = format!("{:x}", md5::compute(&body));
+
+    let auth_timestamp = chrono::Utc::now().timestamp().to_string();
+    let auth_version   = "1.0";
+    let auth_key       = &app.key;
+    let path           = format!("/apps/{}/events", app.id);
+
+    // Pusher signs over a sorted query string; build it the same way the server does.
+    let mut params: Vec<(&str, &str)> = vec![
+        ("auth_key",       auth_key),
+        ("auth_timestamp", auth_timestamp.as_str()),
+        ("auth_version",   auth_version),
+        ("body_md5",       body_md5.as_str()),
+    ];
+    params.sort_by_key(|(k, _)| *k);
+    let qs = params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let to_sign = format!("POST\n{path}\n{qs}");
+    let sig     = hmac_sha256(&app.secret, &to_sign);
+
+    let url = format!("http://{addr}{path}?{qs}&auth_signature={sig}");
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("rest call");
+    assert!(
+        resp.status().is_success(),
+        "broadcast failed: {} {}",
+        resp.status(),
+        resp.text().await.unwrap_or_default()
+    );
+
+    // ── Confirm the broadcast hit the WebSocket subscriber ───────────────────
+    let evt = read_until(&mut rx, "test-event").await;
+    assert_eq!(evt["channel"], channel_name);
+    let inner: Value =
+        serde_json::from_str(evt["data"].as_str().unwrap_or("{}")).unwrap_or(evt["data"].clone());
+    assert_eq!(inner["hello"], "world");
+}

@@ -34,6 +34,49 @@ curl http://localhost:6001/metrics
 
 `channel_type` label values: `public`, `private`, `presence`.
 
+## In-process telemetry (Pulse-style)
+
+In addition to Prometheus, the server keeps bounded in-memory ring buffers and rolling windows that power the dashboard's analytics tabs. These are **per-node** and **non-persistent** — they're a built-in operations console, not a metrics store. Use Prometheus for long-term retention and cross-node aggregation.
+
+### What's tracked
+
+| Telemetry | Cap / window | Endpoint |
+|---|---|---|
+| Recent events tail | last 1000 events | `GET /dashboard/api/recent-events` |
+| Recent errors | last 500 errors, classified by `kind` | `GET /dashboard/api/recent-errors` |
+| Top channels | snapshot, sorted by subscribers or message activity | `GET /dashboard/api/top-channels` |
+| Active connections | every live socket: id / app / IP / age / sub count | `GET /dashboard/api/connections` |
+| Throughput history | 60 × 1 s, 60 × 1 m, 24 × 1 h per-app message-rate buckets | `GET /dashboard/api/throughput` |
+| Process resources | CPU %, RSS, FD count via `sysinfo` | `GET /dashboard/api/process` |
+
+All endpoints require the admin key (sent via `X-Admin-Key` header or `?key=` query parameter for SSE).
+
+### Error kinds
+
+The Errors tab classifies failures into the following kinds. Each is recorded with a timestamp, app id, optional channel and socket id, and a human-readable detail string.
+
+| Kind | When it fires |
+|---|---|
+| `auth_failure` | HMAC mismatch on private/presence channel subscribe |
+| `rate_limit` | Per-connection inbound message rate exceeded |
+| `payload_too_large` | Inbound WS frame > `max_event_payload_kb` |
+| `invalid_json` | Inbound WS frame couldn't be parsed |
+| `app_limit_reached` | Per-app `max_connections` exceeded at upgrade time |
+| `global_limit_reached` | Process-wide `max_total_connections` exceeded |
+| `subscribe_failed` | Bad subscribe data, name too long, presence full, or per-conn sub cap |
+| `webhook_failed` | Webhook delivery failed all 3 retry attempts |
+| `webhook_overflow` | Webhook job queue was full, job dropped |
+| `message_dropped` | Slow consumer's per-connection mpsc was full (also counted in `pusher_messages_dropped_total`) |
+
+### Memory cost
+
+- Events ring: ~250 KB
+- Errors ring: ~75 KB
+- Throughput history: ~250 KB at 100 apps
+- Connection registry: ~150 bytes/socket × open connections (= ~150 MB at 1 M connections)
+
+The connection registry is the only one that scales with load; the rest are constant. Total telemetry overhead at idle is well under 1 MB.
+
 ### Prometheus scrape config
 
 ```yaml

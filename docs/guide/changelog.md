@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.5.0
+
+**Pulse-style operational telemetry.** A full Horizon/Pulse-equivalent observability layer is now built into the dashboard. Everything is in-memory, bounded, and zero new external dependencies (besides `sysinfo` for cross-platform CPU/RSS readings).
+
+### New dashboard tabs
+- **Throughput** — stacked area chart of messages-per-second per app, with `1m / 1h / 24h` window selector. Backed by 1 Hz server-side bucketing (60 × 1s, 60 × 1m, 24 × 1h). Refreshes on page load — no more zero-filled charts after restart.
+- **Events** — live tail of the last 1000 published events with source label (`rest` / `client` / `redis`), app filter, channel filter, pause button, payload size column.
+- **Errors** — last 500 errors classified by kind (`auth_failure`, `rate_limit`, `payload_too_large`, `app_limit_reached`, `global_limit_reached`, `webhook_failed`, `webhook_overflow`, `subscribe_failed`, `invalid_json`, `message_dropped`). Includes a kind breakdown summary and per-kind/per-app filters.
+- **Active Connections** — paginated list of every live socket: `socket_id`, app, client IP, age, current subscription count.
+
+### Overview enhancements
+- **Process card**: live CPU%, RSS in MB, open file-descriptor count (Linux/macOS) via `sysinfo`. PID, version, uptime.
+- **Top Channels** widget: ranked by subscribers or by cumulative message activity.
+
+### New admin API endpoints
+| Endpoint | Purpose |
+|---|---|
+| `GET /dashboard/api/recent-events?limit&app_id&channel` | Last N events |
+| `GET /dashboard/api/recent-errors?limit&app_id&kind` | Last N errors + kind breakdown |
+| `GET /dashboard/api/top-channels?by=subs\|activity&app_id&limit` | Top-N channels |
+| `GET /dashboard/api/connections?limit&offset&app_id` | Paginated live connection list |
+| `GET /dashboard/api/throughput?window=1m\|1h\|24h` | Rolling per-app throughput buckets |
+| `GET /dashboard/api/process` | Extended with CPU%, RSS, FD count |
+
+### Architecture
+- New `src/observability/` module: `Recorder` (events + errors ring buffers), `ConnectionRegistry` (per-socket metadata DashMap), `ProcessSampler` (sysinfo wrapper), `ThroughputHistory` (3-tier rolling buckets sampled at 1 Hz).
+- Instrumentation hooks at every error path in the connection actor, REST publish, Redis listener, webhook delivery.
+- `ws_handler` now uses `ConnectInfo<SocketAddr>` for client IP capture (`main.rs` switches to `into_make_service_with_connect_info`).
+- `Channel` struct gains a `messages_published: AtomicU64` field for activity ranking.
+
+### Memory cost
+At full scale (1M connections): events ring ~250 KB, errors ring ~75 KB, connection registry ~150 MB (the bulk — bounded by connection count, not retention), throughput history ~250 KB. Connection registry is unbounded by design — operators expect the dashboard to show *who* is connected.
+
+---
+
 ## v0.4.0
 
 **Operational hardening** — graceful shutdown, runtime app management, load shedding, and security fixes.

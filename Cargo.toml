@@ -1,7 +1,13 @@
 [package]
 name = "pusher-server"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Production-ready, Pusher-protocol-compatible WebSocket server in Rust. A fast, self-hosted alternative to Pusher / Soketi / Reverb."
+repository = "https://github.com/anilkumarthakur60/rust-socket"
+readme = "README.md"
+keywords = ["websocket", "pusher", "real-time", "broadcasting", "soketi"]
+categories = ["network-programming", "web-programming::websocket"]
 
 [[bin]]
 name = "pusher-server"
@@ -69,6 +75,11 @@ rand = "0.8"
 # MD5 for Pusher body_md5 request verification
 md5 = "0.7"
 
+# Cross-platform process metrics (CPU%, RSS, FDs) for the dashboard.
+# `default-features = false` strips disk/network/sensors collectors we don't use,
+# leaving just process introspection — keeps the dependency tree small.
+sysinfo = { version = "0.30", default-features = false }
+
 # ── Performance-critical allocator ────────────────────────────────────────────
 # mimalloc reduces allocator lock contention by ~40% under heavy concurrency.
 # Disable secure mode (default-features = false) for max throughput.
@@ -83,3 +94,11 @@ strip = "symbols"      # smaller binary
 
 [profile.dev]
 opt-level = 1          # enough to not be painfully slow in dev
+
+# ── Test-only dependencies ────────────────────────────────────────────────────
+[dev-dependencies]
+# In-process WebSocket client for the protocol integration test.
+tokio-tungstenite = "0.24"
+# REST API integration test signs requests with the same HMAC helpers
+# the server uses, so we re-export them via the lib.
+url = "2"

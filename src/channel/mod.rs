@@ -1,2 +1,2 @@
 mod manager;
-pub use manager::ChannelManager;
+pub use manager::{ChannelManager, TopBy};

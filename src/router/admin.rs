@@ -1,13 +1,15 @@
 use crate::{
     app::AppPatch,
+    channel::TopBy,
     config::{AppConfig, WebhookConfig},
     crypto::{constant_time_eq, sign_channel_auth},
     metrics,
+    observability::{ErrorKind, ThroughputWindow},
     protocol::{ChannelType, ChannelMessage},
     router::state::AppState,
 };
 use axum::{
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
     middleware::Next,
     response::{
@@ -423,6 +425,7 @@ pub async fn publish_handler(
 
 pub async fn process_info(State(state): State<Arc<AppState>>) -> Json<Value> {
     let uptime_secs = START_TIME.elapsed().as_secs();
+    let snap = state.process.sample();
     Json(json!({
         "version":               env!("CARGO_PKG_VERSION"),
         "uptime_secs":           uptime_secs,
@@ -433,6 +436,166 @@ pub async fn process_info(State(state): State<Arc<AppState>>) -> Json<Value> {
         "shutdown_grace_secs":   state.config.shutdown_grace_period_secs,
         "global_max":            state.connections.global_max(),
         "shutting_down":         *state.shutdown.borrow(),
+        "pid":                   snap.pid,
+        "cpu_percent":           snap.cpu_percent,
+        "rss_mb":                snap.rss_mb,
+        "fd_count":              snap.fd_count,
+    }))
+}
+
+// ── GET /dashboard/api/recent-events ─────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct RecentEventsQuery {
+    /// Cap on the number of returned entries (max 1000).
+    #[serde(default = "default_event_limit")]
+    pub limit:  usize,
+    /// Filter to a single app.
+    pub app_id: Option<String>,
+    /// Filter to a single channel.
+    pub channel: Option<String>,
+}
+fn default_event_limit() -> usize { 100 }
+
+pub async fn recent_events(
+    Query(q): Query<RecentEventsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let limit = q.limit.min(1000);
+    let mut events = state.recorder.recent_events(limit * 4); // over-fetch for filters
+    if let Some(app) = &q.app_id {
+        events.retain(|e| &e.app_id == app);
+    }
+    if let Some(ch) = &q.channel {
+        events.retain(|e| &e.channel == ch);
+    }
+    events.truncate(limit);
+    Json(json!({
+        "events":      events,
+        "events_seen": state.recorder.events_seen.load(std::sync::atomic::Ordering::Relaxed),
+    }))
+}
+
+// ── GET /dashboard/api/recent-errors ─────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct RecentErrorsQuery {
+    #[serde(default = "default_error_limit")]
+    pub limit:  usize,
+    pub app_id: Option<String>,
+    pub kind:   Option<String>,
+}
+fn default_error_limit() -> usize { 100 }
+
+pub async fn recent_errors(
+    Query(q): Query<RecentErrorsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let limit = q.limit.min(500);
+    let kind_filter = q.kind.as_deref().and_then(parse_error_kind);
+    let mut errors = state.recorder.recent_errors(limit * 4, kind_filter);
+    if let Some(app) = &q.app_id {
+        errors.retain(|e| &e.app_id == app);
+    }
+    errors.truncate(limit);
+    let breakdown: Vec<_> = state
+        .recorder
+        .error_breakdown()
+        .into_iter()
+        .map(|(k, n)| json!({ "kind": k.label(), "count": n }))
+        .collect();
+    Json(json!({
+        "errors":      errors,
+        "breakdown":   breakdown,
+        "errors_seen": state.recorder.errors_seen.load(std::sync::atomic::Ordering::Relaxed),
+    }))
+}
+
+fn parse_error_kind(s: &str) -> Option<ErrorKind> {
+    match s {
+        "auth_failure"         => Some(ErrorKind::AuthFailure),
+        "rate_limit"           => Some(ErrorKind::RateLimit),
+        "message_dropped"      => Some(ErrorKind::MessageDropped),
+        "invalid_json"         => Some(ErrorKind::InvalidJson),
+        "payload_too_large"    => Some(ErrorKind::PayloadTooLarge),
+        "app_limit_reached"    => Some(ErrorKind::AppLimitReached),
+        "global_limit_reached" => Some(ErrorKind::GlobalLimitReached),
+        "webhook_failed"       => Some(ErrorKind::WebhookFailed),
+        "webhook_overflow"     => Some(ErrorKind::WebhookOverflow),
+        "subscribe_failed"     => Some(ErrorKind::SubscribeFailed),
+        _ => None,
+    }
+}
+
+// ── GET /dashboard/api/top-channels ──────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TopChannelsQuery {
+    #[serde(default = "default_top_limit")]
+    pub limit:  usize,
+    pub app_id: Option<String>,
+    /// "subs" (default) or "activity".
+    #[serde(default = "default_top_by")]
+    pub by:     String,
+}
+fn default_top_limit() -> usize { 20 }
+fn default_top_by()    -> String { "subs".into() }
+
+pub async fn top_channels(
+    Query(q): Query<TopChannelsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let by = match q.by.as_str() {
+        "activity" | "messages" => TopBy::Activity,
+        _ => TopBy::Subscribers,
+    };
+    let rows = state.channels.top_channels(q.app_id.as_deref(), q.limit.min(200), by);
+    Json(json!({ "channels": rows }))
+}
+
+// ── GET /dashboard/api/connections ───────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ConnectionsQuery {
+    #[serde(default = "default_conn_limit")]
+    pub limit:  usize,
+    #[serde(default)]
+    pub offset: usize,
+    pub app_id: Option<String>,
+}
+fn default_conn_limit() -> usize { 50 }
+
+pub async fn connections(
+    Query(q): Query<ConnectionsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let limit = q.limit.min(500);
+    let rows = state.conn_registry.list(q.app_id.as_deref(), limit, q.offset);
+    Json(json!({
+        "connections": rows,
+        "total":       state.conn_registry.count(),
+    }))
+}
+
+// ── GET /dashboard/api/throughput ────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ThroughputQuery {
+    /// "1m" (default) | "1h" | "24h"
+    #[serde(default = "default_window")]
+    pub window: String,
+}
+fn default_window() -> String { "1m".into() }
+
+pub async fn throughput(
+    Query(q): Query<ThroughputQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let window = ThroughputWindow::from_str(&q.window).unwrap_or(ThroughputWindow::Sec);
+    let buckets = state.throughput.snapshot(window);
+    Json(json!({
+        "window":  q.window,
+        "buckets": buckets,
     }))
 }
 

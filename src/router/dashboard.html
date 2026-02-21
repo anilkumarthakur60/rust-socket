@@ -395,6 +395,106 @@
     resize: vertical;
     min-height: 60px;
   }
+
+  /* ── Tables (Events / Errors / Connections) ────────────────────────────── */
+  .tbl {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 12.5px;
+  }
+  .tbl thead th {
+    text-align: left;
+    font-weight: 600;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--muted);
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255,255,255,0.02);
+    position: sticky; top: 0; z-index: 1;
+  }
+  .tbl tbody td {
+    padding: 8px 12px;
+    border-bottom: 1px solid rgba(255,255,255,0.03);
+    vertical-align: middle;
+  }
+  .tbl tbody tr:hover td { background: rgba(255,255,255,0.02); }
+  .tbl tbody tr:last-child td { border-bottom: 0; }
+  .tbl .mono { font-family: 'SF Mono', 'Monaco', 'Menlo', monospace; font-size: 11.5px; }
+  .tbl .num  { text-align: right; font-variant-numeric: tabular-nums; }
+  .tbl-wrap { max-height: 600px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+
+  .src-badge {
+    display: inline-flex; align-items: center;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    text-transform: uppercase;
+  }
+  .src-rest   { background: rgba(99,102,241,0.14);  color: #a5b4fc; }
+  .src-client { background: rgba(249,115,22,0.14);  color: #fb923c; }
+  .src-redis  { background: rgba(239,68,68,0.14);   color: #f87171; }
+
+  .kind-badge {
+    display: inline-flex; align-items: center;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: lowercase;
+    letter-spacing: 0.2px;
+  }
+  .kind-auth_failure        { background: rgba(239,68,68,0.14);   color: #f87171; }
+  .kind-rate_limit          { background: rgba(234,179,8,0.14);   color: #fbbf24; }
+  .kind-message_dropped     { background: rgba(234,179,8,0.14);   color: #fbbf24; }
+  .kind-invalid_json        { background: rgba(99,102,241,0.14);  color: #a5b4fc; }
+  .kind-payload_too_large   { background: rgba(99,102,241,0.14);  color: #a5b4fc; }
+  .kind-app_limit_reached   { background: rgba(239,68,68,0.14);   color: #f87171; }
+  .kind-global_limit_reached{ background: rgba(239,68,68,0.14);   color: #f87171; }
+  .kind-webhook_failed      { background: rgba(239,68,68,0.14);   color: #f87171; }
+  .kind-webhook_overflow    { background: rgba(234,179,8,0.14);   color: #fbbf24; }
+  .kind-subscribe_failed    { background: rgba(99,102,241,0.14);  color: #a5b4fc; }
+
+  .gauge-bar {
+    height: 6px;
+    background: rgba(255,255,255,0.06);
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .gauge-bar > .fill { height: 100%; border-radius: 99px; transition: width 0.5s ease; }
+
+  .toolbar {
+    display: flex; align-items: center; gap: 10px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .toolbar select.input,
+  .toolbar input.input { max-width: 220px; }
+
+  .seg {
+    display: inline-flex;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .seg button {
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 12px;
+    font-size: 12px; font-weight: 500;
+    border: none; cursor: pointer;
+    transition: all 0.15s;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button.active {
+    background: rgba(249,115,22,0.15);
+    color: var(--orange);
+  }
 </style>
 </head>
 <body x-data="dashboard()" x-init="init()" x-cloak>
@@ -450,24 +550,42 @@
 
     <nav class="sidebar-nav">
       <div class="nav-section">Monitor</div>
-      <div class="nav-item" :class="page==='overview' && 'active'" x-on:click="page='overview'">
+      <div class="nav-item" :class="page==='overview' && 'active'" x-on:click="setPage('overview')">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
         Overview
       </div>
-      <div class="nav-item" :class="page==='apps' && 'active'" x-on:click="page='apps'">
+      <div class="nav-item" :class="page==='apps' && 'active'" x-on:click="setPage('apps')">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
         Applications
         <span class="chip" style="margin-left:auto;" x-text="apps.length"></span>
       </div>
 
+      <div class="nav-section" style="margin-top:8px;">Telemetry</div>
+      <div class="nav-item" :class="page==='throughput' && 'active'" x-on:click="setPage('throughput')">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 17 9 11 13 15 21 7"/><polyline points="14 7 21 7 21 14"/></svg>
+        Throughput
+      </div>
+      <div class="nav-item" :class="page==='events' && 'active'" x-on:click="setPage('events')">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        Events
+      </div>
+      <div class="nav-item" :class="page==='errors' && 'active'" x-on:click="setPage('errors')">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        Errors
+      </div>
+      <div class="nav-item" :class="page==='connections' && 'active'" x-on:click="setPage('connections')">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        Connections
+      </div>
+
       <div class="nav-section" style="margin-top:8px;">Develop</div>
-      <div class="nav-item" :class="page==='debug' && 'active'" x-on:click="page='debug'">
+      <div class="nav-item" :class="page==='debug' && 'active'" x-on:click="setPage('debug')">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
         Debug Console
       </div>
 
       <div class="nav-section" style="margin-top:8px;">Manage</div>
-      <div class="nav-item" :class="page==='settings' && 'active'" x-on:click="page='settings'">
+      <div class="nav-item" :class="page==='settings' && 'active'" x-on:click="setPage('settings')">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M4.93 4.93a10 10 0 0 0 0 14.14"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/></svg>
         Settings
       </div>
@@ -630,10 +748,10 @@
         </div>
 
         <!-- Process info + capacity events -->
-        <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:14px;">
+        <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:14px;margin-bottom:14px;">
           <div class="card" style="padding:20px 22px;">
             <div class="section-title">Process</div>
-            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;">
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:14px;">
               <div>
                 <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Version</div>
                 <div style="font-size:14px;font-weight:600;font-family:monospace;" x-text="process.version || '—'"></div>
@@ -641,6 +759,10 @@
               <div>
                 <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Uptime</div>
                 <div style="font-size:14px;font-weight:600;" x-text="process.uptime_human || '—'"></div>
+              </div>
+              <div>
+                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">PID</div>
+                <div style="font-size:14px;font-weight:600;font-family:monospace;" x-text="process.pid || '—'"></div>
               </div>
               <div>
                 <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Workers</div>
@@ -652,13 +774,33 @@
                   x-text="process.redis_enabled ? 'enabled' : 'disabled'"></div>
               </div>
               <div>
-                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Global cap</div>
-                <div style="font-size:14px;font-weight:600;" x-text="process.global_max ? fmt(process.global_max) : 'unlimited'"></div>
-              </div>
-              <div>
                 <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Status</div>
                 <div style="font-size:14px;font-weight:600;" :style="process.shutting_down ? 'color:#fbbf24' : 'color:#4ade80'"
                   x-text="process.shutting_down ? 'shutting down' : 'healthy'"></div>
+              </div>
+            </div>
+            <div class="divider" style="margin-bottom:14px;"></div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;">
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:5px;">
+                  <span>CPU</span>
+                  <span x-text="process.cpu_percent != null ? process.cpu_percent.toFixed(1) + '%' : '—'"></span>
+                </div>
+                <div class="gauge-bar"><div class="fill" :style="`width:${Math.min(100, (process.cpu_percent ?? 0))}%;background:linear-gradient(90deg,#f97316,#fbbf24);`"></div></div>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:5px;">
+                  <span>Memory (RSS)</span>
+                  <span x-text="process.rss_mb != null ? fmt(process.rss_mb) + ' MB' : '—'"></span>
+                </div>
+                <div class="gauge-bar"><div class="fill" :style="`width:${Math.min(100, (process.rss_mb ?? 0) / 20)}%;background:linear-gradient(90deg,#6366f1,#a5b4fc);`"></div></div>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-bottom:5px;">
+                  <span>FDs open</span>
+                  <span x-text="process.fd_count != null ? fmt(process.fd_count) : '—'"></span>
+                </div>
+                <div class="gauge-bar"><div class="fill" :style="`width:${Math.min(100, (process.fd_count ?? 0) / 100)}%;background:linear-gradient(90deg,#06b6d4,#67e8f9);`"></div></div>
               </div>
             </div>
           </div>
@@ -676,6 +818,38 @@
                 <div style="font-size:10.5px;color:var(--muted);margin-top:3px;">queue full = jobs dropped</div>
               </div>
             </div>
+          </div>
+        </div>
+
+        <!-- Top channels -->
+        <div class="card" style="padding:20px 22px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
+            <div class="section-title" style="margin-bottom:0;">Top channels</div>
+            <div class="seg">
+              <button :class="topChannels.by==='subs' && 'active'" x-on:click="topChannels.by='subs'; fetchTopChannels()">By subscribers</button>
+              <button :class="topChannels.by==='activity' && 'active'" x-on:click="topChannels.by='activity'; fetchTopChannels()">By activity</button>
+            </div>
+          </div>
+          <div x-show="topChannels.items.length===0" style="font-size:12.5px;color:var(--muted);text-align:center;padding:20px 0;">
+            No active channels.
+          </div>
+          <div class="tbl-wrap" x-show="topChannels.items.length>0" style="max-height:280px;">
+            <table class="tbl">
+              <thead><tr>
+                <th>Channel</th><th>App</th><th>Type</th><th class="num">Subscribers</th><th class="num">Messages</th>
+              </tr></thead>
+              <tbody>
+                <template x-for="c in topChannels.items" :key="c.app_id + '\x00' + c.name">
+                  <tr>
+                    <td class="mono" x-text="c.name"></td>
+                    <td x-text="c.app_id"></td>
+                    <td><span class="badge" :class="chBadge(c.channel_type)" x-text="c.channel_type" style="font-size:9.5px;"></span></td>
+                    <td class="num" x-text="fmt(c.subscribers)"></td>
+                    <td class="num" x-text="fmt(c.messages_published)"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -748,6 +922,195 @@
           <div x-show="apps.length===0" class="card" style="padding:40px;text-align:center;color:var(--muted);">
             No applications configured.
           </div>
+        </div>
+      </div>
+
+      <!-- Throughput -->
+      <div x-show="page==='throughput'" class="fade-enter">
+        <div class="toolbar">
+          <span style="font-size:13px;color:var(--muted);">Window:</span>
+          <div class="seg">
+            <button :class="throughput.window==='1m' && 'active'" x-on:click="setThroughputWindow('1m')">1 minute</button>
+            <button :class="throughput.window==='1h' && 'active'" x-on:click="setThroughputWindow('1h')">1 hour</button>
+            <button :class="throughput.window==='24h' && 'active'" x-on:click="setThroughputWindow('24h')">24 hours</button>
+          </div>
+          <span style="font-size:11.5px;color:var(--muted);margin-left:auto;">
+            Total in window: <strong style="color:var(--text);" x-text="fmt(throughput.total)"></strong> messages
+          </span>
+        </div>
+        <div class="card" style="padding:20px 22px;">
+          <div class="chart-wrap" style="height:340px;">
+            <canvas x-ref="throughputChart"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <!-- Events tail -->
+      <div x-show="page==='events'" class="fade-enter">
+        <div class="toolbar">
+          <select class="input" x-model="events.filterApp" x-on:change="fetchEvents()">
+            <option value="">All apps</option>
+            <template x-for="app in apps" :key="app.id">
+              <option :value="app.id" x-text="app.name + ' (' + app.id + ')'"></option>
+            </template>
+          </select>
+          <input class="input" type="text" placeholder="Filter by channel"
+            x-model="events.filterChannel" x-on:input.debounce.300ms="fetchEvents()">
+          <button class="btn btn-ghost" x-on:click="events.paused = !events.paused"
+            :style="events.paused ? 'border-color:rgba(234,179,8,0.3);color:#fbbf24;' : ''"
+            x-text="events.paused ? 'Resume' : 'Pause'"></button>
+          <button class="btn btn-ghost" x-on:click="fetchEvents()">Refresh</button>
+          <span style="font-size:11.5px;color:var(--muted);margin-left:auto;">
+            <span x-text="events.items.length"></span> shown · seen
+            <strong style="color:var(--text);" x-text="fmt(events.totalSeen)"></strong> total
+          </span>
+        </div>
+        <div class="tbl-wrap">
+          <table class="tbl">
+            <thead><tr>
+              <th style="width:80px;">Time</th>
+              <th style="width:70px;">Source</th>
+              <th>App</th>
+              <th>Channel</th>
+              <th>Event</th>
+              <th class="num" style="width:80px;">Bytes</th>
+              <th>Socket</th>
+            </tr></thead>
+            <tbody>
+              <tr x-show="events.items.length===0">
+                <td colspan="7" style="text-align:center;color:var(--muted);padding:30px 0;">
+                  No events yet. Publish via the Debug Console or your app to populate this view.
+                </td>
+              </tr>
+              <template x-for="(e, i) in events.items" :key="e.time_ms + '-' + i">
+                <tr>
+                  <td class="mono" x-text="hhmmss(e.time_ms)"></td>
+                  <td><span class="src-badge" :class="'src-' + e.source" x-text="e.source"></span></td>
+                  <td x-text="e.app_id"></td>
+                  <td class="mono" x-text="e.channel"></td>
+                  <td class="mono" x-text="e.event"></td>
+                  <td class="num" x-text="fmt(e.size)"></td>
+                  <td class="mono" style="opacity:0.7;" x-text="e.socket_id || '—'"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Errors -->
+      <div x-show="page==='errors'" class="fade-enter">
+        <div class="toolbar">
+          <select class="input" x-model="errors.filterApp" x-on:change="fetchErrors()">
+            <option value="">All apps</option>
+            <template x-for="app in apps" :key="app.id">
+              <option :value="app.id" x-text="app.name + ' (' + app.id + ')'"></option>
+            </template>
+          </select>
+          <select class="input" x-model="errors.filterKind" x-on:change="fetchErrors()">
+            <option value="">All kinds</option>
+            <option value="auth_failure">Auth failure</option>
+            <option value="rate_limit">Rate limit</option>
+            <option value="message_dropped">Message dropped</option>
+            <option value="invalid_json">Invalid JSON</option>
+            <option value="payload_too_large">Payload too large</option>
+            <option value="app_limit_reached">App limit reached</option>
+            <option value="global_limit_reached">Global limit reached</option>
+            <option value="webhook_failed">Webhook failed</option>
+            <option value="webhook_overflow">Webhook overflow</option>
+            <option value="subscribe_failed">Subscribe failed</option>
+          </select>
+          <button class="btn btn-ghost" x-on:click="fetchErrors()">Refresh</button>
+          <span style="font-size:11.5px;color:var(--muted);margin-left:auto;">
+            seen <strong style="color:var(--text);" x-text="fmt(errors.totalSeen)"></strong> total
+          </span>
+        </div>
+
+        <div x-show="errors.breakdown.length>0" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;">
+          <template x-for="row in errors.breakdown" :key="row.kind">
+            <span class="kind-badge" :class="'kind-' + row.kind">
+              <span x-text="row.kind"></span>
+              <span style="margin-left:5px;opacity:0.85;" x-text="row.count"></span>
+            </span>
+          </template>
+        </div>
+
+        <div class="tbl-wrap">
+          <table class="tbl">
+            <thead><tr>
+              <th style="width:80px;">Time</th>
+              <th style="width:170px;">Kind</th>
+              <th>App</th>
+              <th>Channel</th>
+              <th>Detail</th>
+              <th>Socket</th>
+            </tr></thead>
+            <tbody>
+              <tr x-show="errors.items.length===0">
+                <td colspan="6" style="text-align:center;color:var(--muted);padding:30px 0;">
+                  No errors recorded. Nothing's broken (lately).
+                </td>
+              </tr>
+              <template x-for="(e, i) in errors.items" :key="e.time_ms + '-' + i">
+                <tr>
+                  <td class="mono" x-text="hhmmss(e.time_ms)"></td>
+                  <td><span class="kind-badge" :class="'kind-' + e.kind" x-text="e.kind"></span></td>
+                  <td x-text="e.app_id || '—'"></td>
+                  <td class="mono" x-text="e.channel || '—'"></td>
+                  <td x-text="e.detail" style="word-break:break-word;"></td>
+                  <td class="mono" style="opacity:0.7;" x-text="e.socket_id || '—'"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Connections -->
+      <div x-show="page==='connections'" class="fade-enter">
+        <div class="toolbar">
+          <select class="input" x-model="conns.filterApp" x-on:change="conns.offset=0; fetchConnections()">
+            <option value="">All apps</option>
+            <template x-for="app in apps" :key="app.id">
+              <option :value="app.id" x-text="app.name + ' (' + app.id + ')'"></option>
+            </template>
+          </select>
+          <button class="btn btn-ghost" x-on:click="fetchConnections()">Refresh</button>
+          <span style="font-size:11.5px;color:var(--muted);margin-left:auto;">
+            <span x-text="(conns.offset + 1) + '–' + (conns.offset + conns.items.length)"></span>
+            of <strong style="color:var(--text);" x-text="fmt(conns.total)"></strong>
+          </span>
+          <button class="btn btn-ghost" :disabled="conns.offset===0" x-on:click="connsPrev()">Prev</button>
+          <button class="btn btn-ghost" :disabled="conns.offset + conns.items.length >= conns.total" x-on:click="connsNext()">Next</button>
+        </div>
+        <div class="tbl-wrap">
+          <table class="tbl">
+            <thead><tr>
+              <th>Socket ID</th>
+              <th>App</th>
+              <th>IP</th>
+              <th class="num" style="width:90px;">Age</th>
+              <th class="num" style="width:90px;">Subs</th>
+              <th>Connected at</th>
+            </tr></thead>
+            <tbody>
+              <tr x-show="conns.items.length===0">
+                <td colspan="6" style="text-align:center;color:var(--muted);padding:30px 0;">
+                  No active connections.
+                </td>
+              </tr>
+              <template x-for="c in conns.items" :key="c.socket_id">
+                <tr>
+                  <td class="mono" x-text="c.socket_id"></td>
+                  <td x-text="c.app_id"></td>
+                  <td class="mono" x-text="c.remote_ip || '—'"></td>
+                  <td class="num" x-text="ageHuman(c.age_secs)"></td>
+                  <td class="num" x-text="fmt(c.subscription_count)"></td>
+                  <td class="mono" style="opacity:0.7;" x-text="hhmmss(c.connected_at_ms)"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -1104,6 +1467,28 @@ function dashboard() {
       autoScroll:    true,
     },
 
+    // ── Telemetry tabs ────────────────────────────────────────────────────────
+    topChannels: { by: 'subs', items: [] },
+    events: {
+      items: [], totalSeen: 0,
+      filterApp: '', filterChannel: '',
+      paused: false, polling: null,
+    },
+    errors: {
+      items: [], breakdown: [], totalSeen: 0,
+      filterApp: '', filterKind: '',
+      polling: null,
+    },
+    conns: {
+      items: [], total: 0,
+      filterApp: '', limit: 50, offset: 0,
+      polling: null,
+    },
+    throughput: {
+      window: '1m', buckets: [], total: 0, chart: null, polling: null,
+    },
+    pollers: {},  // pageName -> intervalId, for setPage to stop the previous page's polling
+
     init() {
       const stored = sessionStorage.getItem('admin_key');
       if (stored !== null) { this.authKey = stored; this.boot(); }
@@ -1127,8 +1512,10 @@ function dashboard() {
         this.connectSSE();
         this.fetchApps();
         this.fetchProcess();
-        // Refresh process info every 10s — uptime ticks, version is static.
-        setInterval(() => this.fetchProcess(), 10_000);
+        this.fetchTopChannels();
+        // Refresh process info + top channels every few seconds.
+        setInterval(() => this.fetchProcess(),    5_000);
+        setInterval(() => this.fetchTopChannels(),5_000);
       });
     },
 
@@ -1247,6 +1634,177 @@ function dashboard() {
       this.patch(app.id, { webhooks: updated });
     },
 
+    // ── Telemetry: Top channels ──────────────────────────────────────────────
+
+    async fetchTopChannels() {
+      try {
+        const r = await fetch(`/dashboard/api/top-channels?limit=15&by=${this.topChannels.by}`,
+          { headers: this.apiHeaders() });
+        if (r.ok) {
+          const d = await r.json();
+          this.topChannels.items = d.channels || [];
+        }
+      } catch (_) {}
+    },
+
+    // ── Telemetry: Events tail ───────────────────────────────────────────────
+
+    async fetchEvents() {
+      try {
+        const params = new URLSearchParams({ limit: '200' });
+        if (this.events.filterApp)     params.set('app_id',  this.events.filterApp);
+        if (this.events.filterChannel) params.set('channel', this.events.filterChannel);
+        const r = await fetch(`/dashboard/api/recent-events?${params}`, { headers: this.apiHeaders() });
+        if (r.ok) {
+          const d = await r.json();
+          this.events.items     = d.events || [];
+          this.events.totalSeen = d.events_seen || 0;
+        }
+      } catch (_) {}
+    },
+
+    // ── Telemetry: Errors ────────────────────────────────────────────────────
+
+    async fetchErrors() {
+      try {
+        const params = new URLSearchParams({ limit: '200' });
+        if (this.errors.filterApp)  params.set('app_id', this.errors.filterApp);
+        if (this.errors.filterKind) params.set('kind',   this.errors.filterKind);
+        const r = await fetch(`/dashboard/api/recent-errors?${params}`, { headers: this.apiHeaders() });
+        if (r.ok) {
+          const d = await r.json();
+          this.errors.items     = d.errors || [];
+          this.errors.breakdown = d.breakdown || [];
+          this.errors.totalSeen = d.errors_seen || 0;
+        }
+      } catch (_) {}
+    },
+
+    // ── Telemetry: Active connections ────────────────────────────────────────
+
+    async fetchConnections() {
+      try {
+        const params = new URLSearchParams({
+          limit:  String(this.conns.limit),
+          offset: String(this.conns.offset),
+        });
+        if (this.conns.filterApp) params.set('app_id', this.conns.filterApp);
+        const r = await fetch(`/dashboard/api/connections?${params}`, { headers: this.apiHeaders() });
+        if (r.ok) {
+          const d = await r.json();
+          this.conns.items = d.connections || [];
+          this.conns.total = d.total || 0;
+        }
+      } catch (_) {}
+    },
+
+    connsPrev() {
+      this.conns.offset = Math.max(0, this.conns.offset - this.conns.limit);
+      this.fetchConnections();
+    },
+    connsNext() {
+      if (this.conns.offset + this.conns.limit < this.conns.total) {
+        this.conns.offset += this.conns.limit;
+        this.fetchConnections();
+      }
+    },
+
+    // ── Telemetry: Throughput ────────────────────────────────────────────────
+
+    setThroughputWindow(w) {
+      this.throughput.window = w;
+      this.fetchThroughput();
+    },
+
+    async fetchThroughput() {
+      try {
+        const r = await fetch(`/dashboard/api/throughput?window=${this.throughput.window}`,
+          { headers: this.apiHeaders() });
+        if (!r.ok) return;
+        const d = await r.json();
+        this.throughput.buckets = d.buckets || [];
+        this.throughput.total   = this.throughput.buckets.reduce(
+          (acc, b) => acc + Object.values(b.apps || {}).reduce((a, v) => a + v, 0),
+          0
+        );
+        this.renderThroughputChart();
+      } catch (_) {}
+    },
+
+    renderThroughputChart() {
+      const canvas = this.$refs.throughputChart;
+      if (!canvas) return;
+
+      // Build per-app series: x = bucket index, y = delta in that bucket.
+      const buckets = this.throughput.buckets;
+      const labels  = buckets.map(b => {
+        const d = new Date(b.t_ms);
+        if (this.throughput.window === '24h') {
+          return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        }
+        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+      });
+
+      const allApps = new Set();
+      buckets.forEach(b => Object.keys(b.apps || {}).forEach(a => allApps.add(a)));
+
+      const palette = ['#f97316','#6366f1','#22c55e','#06b6d4','#a855f7','#ec4899','#eab308','#14b8a6'];
+      const datasets = Array.from(allApps).map((app, idx) => ({
+        label: app,
+        data:  buckets.map(b => (b.apps?.[app] ?? 0)),
+        backgroundColor: palette[idx % palette.length] + '55',
+        borderColor:     palette[idx % palette.length],
+        borderWidth: 1.5,
+        pointRadius: 0,
+        fill: true,
+        tension: 0.35,
+        stack: 'all',
+      }));
+
+      if (this.throughput.chart) {
+        this.throughput.chart.data.labels   = labels;
+        this.throughput.chart.data.datasets = datasets;
+        this.throughput.chart.update('none');
+        return;
+      }
+
+      this.throughput.chart = new Chart(canvas, {
+        type: 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          animation: { duration: 200 },
+          plugins: {
+            legend: { display: true, labels: { boxWidth: 10, usePointStyle: true } },
+            tooltip: { mode: 'index' },
+          },
+          scales: {
+            x: { grid: { color: 'rgba(255,255,255,0.04)' } },
+            y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(255,255,255,0.04)' } },
+          },
+        },
+      });
+    },
+
+    // ── Formatting helpers ───────────────────────────────────────────────────
+
+    hhmmss(ms) {
+      if (!ms) return '—';
+      return new Date(ms).toLocaleTimeString([], {
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+      });
+    },
+
+    ageHuman(s) {
+      s = Math.max(0, s | 0);
+      if (s < 60)    return s + 's';
+      if (s < 3600)  return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+      if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+      return Math.floor(s / 86400) + 'd ' + Math.floor((s % 86400) / 3600) + 'h';
+    },
+
     initCharts() {
       Chart.defaults.color = '#64748b';
       Chart.defaults.font.family = "'Inter', system-ui, sans-serif";
@@ -1327,11 +1885,30 @@ function dashboard() {
 
     get pageTitle() {
       return {
-        overview: 'Overview',
-        apps:     'Applications',
-        debug:    'Debug Console',
-        settings: 'Settings',
+        overview:    'Overview',
+        apps:        'Applications',
+        debug:       'Debug Console',
+        settings:    'Settings',
+        throughput:  'Throughput',
+        events:      'Events',
+        errors:      'Errors',
+        connections: 'Active Connections',
       }[this.page] || '';
+    },
+
+    /// Change active page and (re)start the right poller. Each telemetry view
+    /// pulls fresh data on entry, then polls every few seconds while visible.
+    setPage(p) {
+      // Tear down whatever the previous page was polling.
+      Object.values(this.pollers).forEach(id => id && clearInterval(id));
+      this.pollers = {};
+      this.page = p;
+
+      if (p === 'overview')    { this.fetchTopChannels(); }
+      if (p === 'throughput')  { this.fetchThroughput(); this.pollers.t = setInterval(() => this.fetchThroughput(), 2000); }
+      if (p === 'events')      { this.fetchEvents();     this.pollers.e = setInterval(() => { if (!this.events.paused) this.fetchEvents(); }, 2000); }
+      if (p === 'errors')      { this.fetchErrors();     this.pollers.r = setInterval(() => this.fetchErrors(),     5000); }
+      if (p === 'connections') { this.fetchConnections();this.pollers.c = setInterval(() => this.fetchConnections(),3000); }
     },
 
     async fetchProcess() {
