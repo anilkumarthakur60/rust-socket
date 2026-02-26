@@ -21,21 +21,21 @@ use std::{
 
 #[derive(Debug)]
 pub struct ConnectionEntry {
-    pub socket_id:        Arc<str>,
-    pub app_id:           String,
-    pub remote_ip:        Option<IpAddr>,
-    pub connected_at_ms:  i64,
+    pub socket_id: Arc<str>,
+    pub app_id: String,
+    pub remote_ip: Option<IpAddr>,
+    pub connected_at_ms: i64,
     pub subscription_count: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectionView {
-    pub socket_id:         String,
-    pub app_id:            String,
-    pub remote_ip:         Option<String>,
-    pub connected_at_ms:   i64,
+    pub socket_id: String,
+    pub app_id: String,
+    pub remote_ip: Option<String>,
+    pub connected_at_ms: i64,
     /// Convenience for the UI: server-current age in seconds.
-    pub age_secs:          i64,
+    pub age_secs: i64,
     pub subscription_count: usize,
 }
 
@@ -70,12 +70,7 @@ impl ConnectionRegistry {
 
     /// Paginated view, optionally filtered by app. Output is newest-first
     /// (most recently connected at the top — usually what you want).
-    pub fn list(
-        &self,
-        app_id: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> Vec<ConnectionView> {
+    pub fn list(&self, app_id: Option<&str>, limit: usize, offset: usize) -> Vec<ConnectionView> {
         let now_ms = Utc::now().timestamp_millis();
         let mut rows: Vec<ConnectionView> = self
             .inner
@@ -85,17 +80,17 @@ impl ConnectionRegistry {
                 None => true,
             })
             .map(|r| ConnectionView {
-                socket_id:          r.socket_id.as_ref().to_string(),
-                app_id:             r.app_id.clone(),
-                remote_ip:          r.remote_ip.map(|ip| ip.to_string()),
-                connected_at_ms:    r.connected_at_ms,
-                age_secs:           ((now_ms - r.connected_at_ms) / 1000).max(0),
+                socket_id: r.socket_id.as_ref().to_string(),
+                app_id: r.app_id.clone(),
+                remote_ip: r.remote_ip.map(|ip| ip.to_string()),
+                connected_at_ms: r.connected_at_ms,
+                age_secs: ((now_ms - r.connected_at_ms) / 1000).max(0),
                 subscription_count: r.subscription_count.load(Ordering::Relaxed),
             })
             .collect();
 
         // Newest first.
-        rows.sort_by(|a, b| b.connected_at_ms.cmp(&a.connected_at_ms));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.connected_at_ms));
         rows.into_iter().skip(offset).take(limit).collect()
     }
 }

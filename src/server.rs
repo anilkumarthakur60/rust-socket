@@ -1,6 +1,7 @@
 use crate::{
     app::AppRegistry,
     channel::ChannelManager,
+    config::Config,
     connection::ConnectionTracker,
     metrics,
     observability::{ConnectionRegistry, ProcessSampler, Recorder, ThroughputHistory},
@@ -15,7 +16,6 @@ use crate::{
         state::AppState,
         ws::ws_handler,
     },
-    config::Config,
 };
 use anyhow::Result;
 use axum::{
@@ -37,21 +37,18 @@ use tower_http::{
 use tracing::{info, warn};
 
 /// Assemble shared application state and return a fully-configured Axum router.
-pub async fn build(
-    config: Arc<Config>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<Router> {
+pub async fn build(config: Arc<Config>, shutdown: watch::Receiver<bool>) -> Result<Router> {
     metrics::init();
     admin::init();
 
-    let app_registry      = Arc::new(AppRegistry::new(config.apps.clone()));
-    let channel_manager   = Arc::new(ChannelManager::new(config.channel_capacity));
+    let app_registry = Arc::new(AppRegistry::new(config.apps.clone()));
+    let channel_manager = Arc::new(ChannelManager::new(config.channel_capacity));
     let connection_tracker = Arc::new(ConnectionTracker::new(config.max_total_connections));
 
-    let recorder      = Arc::new(Recorder::default());
+    let recorder = Arc::new(Recorder::default());
     let conn_registry = Arc::new(ConnectionRegistry::new());
-    let process       = Arc::new(ProcessSampler::new());
-    let throughput    = Arc::new(ThroughputHistory::new());
+    let process = Arc::new(ProcessSampler::new());
+    let throughput = Arc::new(ThroughputHistory::new());
 
     // 1 Hz background task: snapshot Prometheus counters into rolling buckets
     // so the dashboard can reconstruct charts on a fresh page load instead of
@@ -87,11 +84,11 @@ pub async fn build(
     };
 
     let state = Arc::new(AppState {
-        apps:          app_registry,
-        channels:      channel_manager,
-        connections:   connection_tracker,
+        apps: app_registry,
+        channels: channel_manager,
+        connections: connection_tracker,
         webhook_tx,
-        config:        config.clone(),
+        config: config.clone(),
         redis,
         shutdown,
         recorder,
@@ -102,26 +99,35 @@ pub async fn build(
 
     // ── Admin dashboard (optional, key-protected) ─────────────────────────────
     let admin_router = if config.admin.enabled {
-        info!("Admin dashboard enabled at /dashboard (key auth: {})", config.admin.key.is_some());
+        info!(
+            "Admin dashboard enabled at /dashboard (key auth: {})",
+            config.admin.key.is_some()
+        );
         let api = Router::new()
-            .route("/overview",                       get(admin::overview))
-            .route("/process",                        get(admin::process_info))
-            .route("/apps",                           get(admin::list_apps).post(admin::create_app))
-            .route("/apps/{id}/channels",             get(admin::list_channels))
-            .route("/apps/{id}",                      patch(admin::update_app).delete(admin::delete_app))
-            .route("/sign",                           post(admin::sign_handler))
-            .route("/publish",                        post(admin::publish_handler))
-            .route("/recent-events",                  get(admin::recent_events))
-            .route("/recent-errors",                  get(admin::recent_errors))
-            .route("/top-channels",                   get(admin::top_channels))
-            .route("/connections",                    get(admin::connections))
-            .route("/throughput",                     get(admin::throughput))
-            .route("/stream",                         get(admin::metrics_stream))
-            .layer(middleware::from_fn_with_state(state.clone(), admin::require_admin_key));
+            .route("/overview", get(admin::overview))
+            .route("/process", get(admin::process_info))
+            .route("/apps", get(admin::list_apps).post(admin::create_app))
+            .route("/apps/{id}/channels", get(admin::list_channels))
+            .route(
+                "/apps/{id}",
+                patch(admin::update_app).delete(admin::delete_app),
+            )
+            .route("/sign", post(admin::sign_handler))
+            .route("/publish", post(admin::publish_handler))
+            .route("/recent-events", get(admin::recent_events))
+            .route("/recent-errors", get(admin::recent_errors))
+            .route("/top-channels", get(admin::top_channels))
+            .route("/connections", get(admin::connections))
+            .route("/throughput", get(admin::throughput))
+            .route("/stream", get(admin::metrics_stream))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                admin::require_admin_key,
+            ));
 
         Router::new()
-            .route("/dashboard",     get(admin::dashboard_page))
-            .nest("/dashboard/api",  api)
+            .route("/dashboard", get(admin::dashboard_page))
+            .nest("/dashboard/api", api)
     } else {
         Router::new()
     };
@@ -136,7 +142,10 @@ pub async fn build(
         .route("/apps/{app_id}/batch_events", post(broadcast_batch))
         .route("/apps/{app_id}/channels", get(get_channels))
         .route("/apps/{app_id}/channels/{channel_name}", get(get_channel))
-        .route("/apps/{app_id}/channels/{channel_name}/users", get(get_channel_users))
+        .route(
+            "/apps/{app_id}/channels/{channel_name}/users",
+            get(get_channel_users),
+        )
         .route("/apps/{app_id}/auth", post(auth_handler))
         // ── Observability ─────────────────────────────────────────────────────
         .route("/stats", get(stats_handler))
@@ -145,15 +154,24 @@ pub async fn build(
         // ── Admin dashboard ───────────────────────────────────────────────────
         .merge(admin_router)
         // ── Middleware (outermost → innermost) ────────────────────────────────
-        .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
-        .layer(RequestBodyLimitLayer::new(config.max_event_payload_kb * 1024))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(RequestBodyLimitLayer::new(
+            config.max_event_payload_kb * 1024,
+        ))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),
         ))
         // Propagate X-Request-ID to response; generate one if the client
         // didn't send it. Enables distributed tracing with no extra deps.
-        .layer(PropagateRequestIdLayer::new(HeaderName::from_static("x-request-id")))
+        .layer(PropagateRequestIdLayer::new(HeaderName::from_static(
+            "x-request-id",
+        )))
         .layer(SetRequestIdLayer::new(
             HeaderName::from_static("x-request-id"),
             RandomRequestId,
@@ -172,6 +190,8 @@ struct RandomRequestId;
 impl MakeRequestId for RandomRequestId {
     fn make_request_id<B>(&mut self, _req: &axum::http::Request<B>) -> Option<RequestId> {
         let id = format!("{:032x}", rand::thread_rng().gen::<u128>());
-        axum::http::HeaderValue::from_str(&id).ok().map(RequestId::new)
+        axum::http::HeaderValue::from_str(&id)
+            .ok()
+            .map(RequestId::new)
     }
 }

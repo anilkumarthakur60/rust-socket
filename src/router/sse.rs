@@ -44,7 +44,9 @@ pub async fn sse_handler(
         format!("sse-{}.{}", rng.gen::<u32>(), rng.gen::<u32>())
     };
 
-    let rx = state.channels.subscribe(&app.id, &channel_name, &socket_id, None);
+    let rx = state
+        .channels
+        .subscribe(&app.id, &channel_name, &socket_id, None);
 
     let guard = SseCleanup {
         channel_manager: state.channels.clone(),
@@ -55,12 +57,16 @@ pub async fn sse_handler(
 
     let inner = BroadcastStream::new(rx).filter_map(|result| match result {
         Ok(msg) => Some(Ok::<_, std::convert::Infallible>(
-            Event::default().data(msg.payload.as_ref().to_string()),
+            Event::default().data(msg.payload.as_ref()),
         )),
         Err(_) => None, // lagged — drop and continue
     });
 
-    Ok(Sse::new(GuardedStream { inner, _guard: guard }).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(GuardedStream {
+        inner,
+        _guard: guard,
+    })
+    .keep_alive(KeepAlive::default()))
 }
 
 // ── SSE cleanup guard ─────────────────────────────────────────────────────────
@@ -69,14 +75,15 @@ pub async fn sse_handler(
 /// keeping `subscriber_count` accurate.
 struct SseCleanup {
     channel_manager: Arc<ChannelManager>,
-    app_id:          String,
-    channel_name:    String,
-    socket_id:       String,
+    app_id: String,
+    channel_name: String,
+    socket_id: String,
 }
 
 impl Drop for SseCleanup {
     fn drop(&mut self) {
-        let _ = self.channel_manager
+        let _ = self
+            .channel_manager
             .unsubscribe(&self.app_id, &self.channel_name, &self.socket_id);
     }
 }
@@ -84,7 +91,7 @@ impl Drop for SseCleanup {
 /// Wraps a stream and keeps a `SseCleanup` guard alive for the stream's
 /// entire lifetime.
 struct GuardedStream<S> {
-    inner:  S,
+    inner: S,
     _guard: SseCleanup,
 }
 

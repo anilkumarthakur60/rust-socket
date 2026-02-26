@@ -15,11 +15,17 @@ pub struct ChannelMessage {
 
 impl ChannelMessage {
     pub fn new(payload: Arc<str>) -> Self {
-        Self { payload, exclude_socket_id: None }
+        Self {
+            payload,
+            exclude_socket_id: None,
+        }
     }
 
     pub fn excluding(payload: Arc<str>, socket_id: Arc<str>) -> Self {
-        Self { payload, exclude_socket_id: Some(socket_id) }
+        Self {
+            payload,
+            exclude_socket_id: Some(socket_id),
+        }
     }
 }
 
@@ -46,7 +52,10 @@ impl ChannelType {
     }
 
     pub fn requires_auth(&self) -> bool {
-        matches!(self, Self::Private | Self::PrivateEncrypted | Self::Presence)
+        matches!(
+            self,
+            Self::Private | Self::PrivateEncrypted | Self::Presence
+        )
     }
 
     /// Short string used as a Prometheus label value.

@@ -2,12 +2,15 @@ import { defineConfig } from 'vitepress'
 
 export default defineConfig({
   title: 'pusher-server',
-  description: 'High-performance Pusher-protocol WebSocket server in Rust',
+  description: 'High-performance Pusher-protocol WebSocket server in Rust, with built-in Pulse-style telemetry and Debug Console',
 
   head: [
-    ['meta', { name: 'theme-color', content: '#e44d26' }],
+    ['meta', { name: 'theme-color', content: '#f97316' }],
     ['meta', { name: 'og:type', content: 'website' }],
-    ['meta', { name: 'og:description', content: 'Drop-in Pusher-compatible WebSocket server built for 1M+ concurrent connections' }],
+    ['meta', {
+      name: 'og:description',
+      content: 'Drop-in Pusher-compatible WebSocket server in Rust. Built-in dashboard with live telemetry, browser-based Debug Console, hot-reload of apps, and a 4.9 MB single binary.',
+    }],
   ],
 
   themeConfig: {
@@ -15,14 +18,15 @@ export default defineConfig({
     siteTitle: 'pusher-server',
 
     nav: [
-      { text: 'Guide', link: '/guide/introduction' },
-      { text: 'API Reference', link: '/api/rest-api' },
-      { text: 'Advanced', link: '/advanced/redis-scaling' },
-      { text: 'Clients', link: '/clients/javascript' },
+      { text: 'Guide',     link: '/guide/introduction' },
+      { text: 'API',       link: '/api/rest-api' },
+      { text: 'Advanced',  link: '/advanced/redis-scaling' },
+      { text: 'Clients',   link: '/clients/javascript' },
       {
-        text: 'v0.3.0',
+        text: 'v0.5.0',
         items: [
           { text: 'Changelog', link: '/guide/changelog' },
+          { text: 'GitHub',    link: 'https://github.com/anilkumarthakur60/rust-socket' },
         ],
       },
     ],
@@ -30,24 +34,37 @@ export default defineConfig({
     sidebar: {
       '/guide/': [
         {
-          text: 'Getting Started',
+          text: 'Getting started',
           items: [
             { text: 'Introduction', link: '/guide/introduction' },
-            { text: 'Quick Start', link: '/guide/quick-start' },
+            { text: 'Quick start',  link: '/guide/quick-start' },
             { text: 'Configuration', link: '/guide/configuration' },
-            { text: 'Deployment', link: '/guide/deployment' },
+          ],
+        },
+        {
+          text: 'Operations',
+          items: [
+            { text: 'Dashboard tour', link: '/guide/dashboard' },
+            { text: 'Debug Console',  link: '/guide/debug-console' },
+            { text: 'Production checklist', link: '/guide/operations' },
+            { text: 'Deployment',     link: '/guide/deployment' },
+          ],
+        },
+        {
+          text: 'Reference',
+          items: [
             { text: 'Changelog', link: '/guide/changelog' },
           ],
         },
       ],
       '/api/': [
         {
-          text: 'API Reference',
+          text: 'API reference',
           items: [
-            { text: 'REST API', link: '/api/rest-api' },
-            { text: 'WebSocket Protocol', link: '/api/websocket-protocol' },
-            { text: 'Authentication', link: '/api/authentication' },
-            { text: 'Channels', link: '/api/channels' },
+            { text: 'REST API',           link: '/api/rest-api' },
+            { text: 'WebSocket protocol', link: '/api/websocket-protocol' },
+            { text: 'Authentication',     link: '/api/authentication' },
+            { text: 'Channels',           link: '/api/channels' },
           ],
         },
       ],
@@ -55,20 +72,20 @@ export default defineConfig({
         {
           text: 'Advanced',
           items: [
-            { text: 'Redis & Horizontal Scaling', link: '/advanced/redis-scaling' },
-            { text: 'Webhooks', link: '/advanced/webhooks' },
-            { text: 'Observability', link: '/advanced/observability' },
-            { text: 'Rate Limiting', link: '/advanced/rate-limiting' },
+            { text: 'Redis & horizontal scaling', link: '/advanced/redis-scaling' },
+            { text: 'Webhooks',                   link: '/advanced/webhooks' },
+            { text: 'Observability',              link: '/advanced/observability' },
+            { text: 'Rate limiting',              link: '/advanced/rate-limiting' },
           ],
         },
       ],
       '/clients/': [
         {
-          text: 'Client Integration',
+          text: 'Client integration',
           items: [
-            { text: 'JavaScript / Browser', link: '/clients/javascript' },
-            { text: 'Laravel / PHP', link: '/clients/laravel' },
-            { text: 'Server-Side Publishing', link: '/clients/server-side' },
+            { text: 'JavaScript / browser',   link: '/clients/javascript' },
+            { text: 'Laravel / PHP',          link: '/clients/laravel' },
+            { text: 'Server-side publishing', link: '/clients/server-side' },
           ],
         },
       ],
@@ -79,8 +96,8 @@ export default defineConfig({
     ],
 
     footer: {
-      message: 'Released under the MIT License.',
-      copyright: 'Copyright © 2025 pusher-server contributors',
+      message: 'Released under the Apache-2.0 OR MIT license.',
+      copyright: 'Copyright © 2026 pusher-server contributors',
     },
 
     search: {

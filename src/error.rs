@@ -30,14 +30,14 @@ pub enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = match &self {
-            AppError::AppNotFound(_)      => StatusCode::NOT_FOUND,
-            AppError::InvalidSignature    => StatusCode::FORBIDDEN,
-            AppError::Unauthorized        => StatusCode::UNAUTHORIZED,
+            AppError::AppNotFound(_) => StatusCode::NOT_FOUND,
+            AppError::InvalidSignature => StatusCode::FORBIDDEN,
+            AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::InvalidEventName(_) => StatusCode::BAD_REQUEST,
             AppError::InvalidChannelName(_) => StatusCode::BAD_REQUEST,
-            AppError::TooManyChannels     => StatusCode::BAD_REQUEST,
-            AppError::Json(_)             => StatusCode::BAD_REQUEST,
-            AppError::Internal(_)         => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::TooManyChannels => StatusCode::BAD_REQUEST,
+            AppError::Json(_) => StatusCode::BAD_REQUEST,
+            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let msg = match &self {
             AppError::Internal(_) => "Internal server error".into(),

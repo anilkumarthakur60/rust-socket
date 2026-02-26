@@ -3,9 +3,7 @@
 /// All counters/gauges are lazily registered into the global default registry
 /// so they work correctly whether or not the /metrics route is called.
 use once_cell::sync::Lazy;
-use prometheus::{
-    self, Encoder, IntCounterVec, IntGaugeVec, TextEncoder,
-};
+use prometheus::{self, Encoder, IntCounterVec, IntGaugeVec, TextEncoder};
 
 // ── Gauges (current state) ────────────────────────────────────────────────────
 

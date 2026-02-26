@@ -2,32 +2,39 @@
 
 ## Docker
 
-### Dockerfile
+The repo ships with a production `Dockerfile` at the project root. It's a 3-stage multi-stage build:
 
-```dockerfile
-# ── Build stage ────────────────────────────────────────────────────────────────
-FROM rust:1.80-slim AS builder
-WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-RUN cargo build --release
+1. **chef** — base layer with Rust + build tools
+2. **planner** — compiles a stub `src/main.rs` against the real `Cargo.lock` so the dependency graph gets cached
+3. **builder** — copies the real source and builds the release binary
+4. **runtime** — `gcr.io/distroless/cc-debian12:nonroot` (no shell, no package manager, runs as UID 65532)
 
-# ── Runtime stage ──────────────────────────────────────────────────────────────
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /app/target/release/pusher-server /usr/local/bin/pusher-server
-
-EXPOSE 6001
-ENTRYPOINT ["pusher-server"]
-```
+Final image size is ~25 MB. Build and run:
 
 ```bash
-docker build -t pusher-server .
-docker run -p 6001:6001 \
+docker build -t pusher-server:0.5.0 .
+docker run --rm -p 6001:6001 \
   -e APP_ID=my-app \
   -e APP_KEY=my-key \
   -e APP_SECRET=my-secret \
-  pusher-server
+  pusher-server:0.5.0
+```
+
+For real deployments, mount a config file instead of using env vars:
+
+```bash
+docker run --rm -p 6001:6001 \
+  -v "$(pwd)/config.json:/app/config.json:ro" \
+  -e CONFIG_PATH=/app/config.json \
+  -e ADMIN_KEY="$(openssl rand -hex 24)" \
+  pusher-server:0.5.0
+```
+
+Push to a registry the way you push any image:
+
+```bash
+docker tag pusher-server:0.5.0 ghcr.io/<your-org>/pusher-server:0.5.0
+docker push ghcr.io/<your-org>/pusher-server:0.5.0
 ```
 
 ### Docker Compose (with Redis)
@@ -294,4 +301,30 @@ This protects against:
 | `/metrics` | GET | `200` Prometheus text format |
 | `/stats` | GET | `200` JSON connection counts |
 
-Use `/health` for load balancer and Kubernetes probes. Use `/metrics` for Prometheus scraping.
+Use `/health` for load-balancer and Kubernetes probes. Use `/metrics` for Prometheus scraping.
+
+::: tip Use the integration test as a deploy smoke test
+The repo ships with a real Pusher protocol round-trip in `tests/protocol.rs` (boots the router on an ephemeral port, opens a WebSocket, signs a REST call, asserts the broadcast). Wire it into your deploy pipeline:
+
+```bash
+cargo test --release
+```
+
+The included GitHub Actions workflow (`.github/workflows/ci.yml`) runs it on every push and PR.
+:::
+
+## Load testing
+
+A k6 script lives in `scripts/loadtest.js`. It runs N concurrent WebSocket subscribers against your server while a publisher publishes signed REST events, then asserts a p99 broadcast-latency threshold.
+
+```bash
+# Baseline
+APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
+  k6 run --duration 60s scripts/loadtest.js
+
+# Heavier
+APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
+  k6 run -e SUBS=10000 -e PUB_RATE=20 --duration 120s scripts/loadtest.js
+```
+
+See [Production checklist](/guide/operations#load-testing) for what to expect and how to interpret results.

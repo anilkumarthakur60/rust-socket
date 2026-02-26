@@ -7,10 +7,10 @@ use crate::{
     },
     crypto::sign_channel_auth,
     metrics,
-    observability::{
-        ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder,
+    observability::{ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder},
+    protocol::{
+        ChannelMessage, ChannelType, ClientEvent, PresenceMember, ServerEvent, SubscribeData,
     },
-    protocol::{ChannelMessage, ChannelType, ClientEvent, PresenceMember, ServerEvent, SubscribeData},
     pubsub::webhook::{WebhookEvent, WebhookJob},
     rate_limiter::{new_limiter, Limiter},
 };
@@ -44,12 +44,15 @@ static PING_FRAME: Lazy<Arc<str>> = Lazy::new(|| Arc::from(r#"{"event":"pusher:p
 
 /// Pusher protocol error 4200 — server is shutting down or asking the client
 /// to reconnect to another node. Generated once at startup.
-static SHUTDOWN_FRAME: Lazy<Arc<str>> = Lazy::new(|| {
-    ServerEvent::error(4200, "Server is restarting, please reconnect").to_arc_str()
-});
+static SHUTDOWN_FRAME: Lazy<Arc<str>> =
+    Lazy::new(|| ServerEvent::error(4200, "Server is restarting, please reconnect").to_arc_str());
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+// 10 args is past clippy's 7-arg threshold but bundling them into a config
+// struct just to satisfy the lint trades clarity for ceremony — every field
+// is genuinely independent state owned by the caller.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     socket: WebSocket,
     app: AppConfig,
@@ -65,8 +68,13 @@ pub async fn run(
     match connection_tracker.try_register(&app.id, app.max_connections) {
         Ok(()) => {}
         Err(RejectReason::AppLimit) => {
-            warn!("connection limit {} reached app={}", app.max_connections, app.id);
-            metrics::CONNECTIONS_REJECTED.with_label_values(&[&app.id]).inc();
+            warn!(
+                "connection limit {} reached app={}",
+                app.max_connections, app.id
+            );
+            metrics::CONNECTIONS_REJECTED
+                .with_label_values(&[&app.id])
+                .inc();
             recorder.record_error(
                 ErrorKind::AppLimitReached,
                 &app.id,
@@ -76,13 +84,17 @@ pub async fn run(
             );
             let (mut sink, _) = socket.split();
             let msg = ServerEvent::error(4004, "Connection limit exceeded").to_arc_str();
-            let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
+            let _ = sink
+                .send(Message::Text(msg.as_ref().to_string().into()))
+                .await;
             let _ = sink.close().await;
             return;
         }
         Err(RejectReason::GlobalLimit) => {
             warn!("global connection cap reached, refusing app={}", app.id);
-            metrics::CONNECTIONS_SHED.with_label_values(&["global_cap"]).inc();
+            metrics::CONNECTIONS_SHED
+                .with_label_values(&["global_cap"])
+                .inc();
             recorder.record_error(
                 ErrorKind::GlobalLimitReached,
                 &app.id,
@@ -92,7 +104,9 @@ pub async fn run(
             );
             let (mut sink, _) = socket.split();
             let msg = ServerEvent::error(4100, "Server over capacity, retry later").to_arc_str();
-            let _ = sink.send(Message::Text(msg.as_ref().to_string().into())).await;
+            let _ = sink
+                .send(Message::Text(msg.as_ref().to_string().into()))
+                .await;
             let _ = sink.close().await;
             return;
         }
@@ -101,18 +115,25 @@ pub async fn run(
     let socket_id = new_socket_id();
     let socket_id_arc: Arc<str> = Arc::from(socket_id.as_str());
 
-    metrics::CONNECTIONS_TOTAL.with_label_values(&[&app.id]).inc();
-    metrics::CONNECTIONS_ACTIVE.with_label_values(&[&app.id]).inc();
-    info!("connect socket={socket_id} app={} ip={:?}", app.id, remote_ip);
+    metrics::CONNECTIONS_TOTAL
+        .with_label_values(&[&app.id])
+        .inc();
+    metrics::CONNECTIONS_ACTIVE
+        .with_label_values(&[&app.id])
+        .inc();
+    info!(
+        "connect socket={socket_id} app={} ip={:?}",
+        app.id, remote_ip
+    );
 
     // Register this socket in the live-connections view. The Arc<ConnectionEntry>
     // is shared between the registry (for the dashboard list) and the actor
     // (for incrementing subscription_count on subscribe/unsubscribe).
     let entry = conn_registry.insert(ConnectionEntry {
-        socket_id:          socket_id_arc.clone(),
-        app_id:             app.id.clone(),
+        socket_id: socket_id_arc.clone(),
+        app_id: app.id.clone(),
         remote_ip,
-        connected_at_ms:    Utc::now().timestamp_millis(),
+        connected_at_ms: Utc::now().timestamp_millis(),
         subscription_count: AtomicUsize::new(0),
     });
 
@@ -130,7 +151,10 @@ pub async fn run(
     );
 
     let _ = personal_tx
-        .send(ServerEvent::connection_established(&socket_id, config.activity_timeout_secs).to_arc_str())
+        .send(
+            ServerEvent::connection_established(&socket_id, config.activity_timeout_secs)
+                .to_arc_str(),
+        )
         .await;
 
     let limiter = config
@@ -218,38 +242,45 @@ pub async fn run(
     let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write_task).await;
     conn_registry.remove(&socket_id);
     connection_tracker.unregister(&app.id);
-    metrics::CONNECTIONS_ACTIVE.with_label_values(&[&app.id]).dec();
+    metrics::CONNECTIONS_ACTIVE
+        .with_label_values(&[&app.id])
+        .dec();
     info!("disconnect socket={socket_id} app={}", app.id);
 }
 
 // ── ConnectionActor ───────────────────────────────────────────────────────────
 
 struct ConnectionActor {
-    socket_id:      String,
-    socket_id_arc:  Arc<str>,
-    app:            AppConfig,
-    personal_tx:    mpsc::Sender<Arc<str>>,
+    socket_id: String,
+    socket_id_arc: Arc<str>,
+    app: AppConfig,
+    personal_tx: mpsc::Sender<Arc<str>>,
     channel_manager: Arc<ChannelManager>,
-    webhook_tx:     mpsc::Sender<WebhookJob>,
-    config:         Arc<Config>,
+    webhook_tx: mpsc::Sender<WebhookJob>,
+    config: Arc<Config>,
     bridge_handles: HashMap<String, JoinHandle<()>>,
-    subscribed:     HashSet<String>,
-    limiter:        Option<Limiter>,
-    recorder:       Arc<Recorder>,
+    subscribed: HashSet<String>,
+    limiter: Option<Limiter>,
+    recorder: Arc<Recorder>,
     /// Shared with the dashboard's connection registry — bumping this
     /// counter on subscribe makes the live view accurate without a callback.
-    entry:          Arc<ConnectionEntry>,
+    entry: Arc<ConnectionEntry>,
 }
 
 impl ConnectionActor {
     async fn rate_limited(&self) -> bool {
         if let Some(ref lim) = self.limiter {
             if lim.check().is_err() {
-                metrics::RATE_LIMIT_HITS.with_label_values(&[&self.app.id]).inc();
+                metrics::RATE_LIMIT_HITS
+                    .with_label_values(&[&self.app.id])
+                    .inc();
                 self.recorder.record_error(
                     ErrorKind::RateLimit,
                     &self.app.id,
-                    format!("limit = {}/s", self.config.rate_limit.max_messages_per_second),
+                    format!(
+                        "limit = {}/s",
+                        self.config.rate_limit.max_messages_per_second
+                    ),
                     None,
                     Some(&self.socket_id),
                 );
@@ -286,7 +317,10 @@ impl ConnectionActor {
 
         match event.event.as_str() {
             "pusher:ping" | "pusher:pong" => {
-                let _ = self.personal_tx.send(ServerEvent::pong().to_arc_str()).await;
+                let _ = self
+                    .personal_tx
+                    .send(ServerEvent::pong().to_arc_str())
+                    .await;
             }
             "pusher:subscribe" => self.on_subscribe(&event).await,
             "pusher:unsubscribe" => {
@@ -298,10 +332,7 @@ impl ConnectionActor {
                 if !self.app.enable_client_messages {
                     let _ = self
                         .personal_tx
-                        .send(
-                            ServerEvent::error(4301, "Client messages are disabled")
-                                .to_arc_str(),
-                        )
+                        .send(ServerEvent::error(4301, "Client messages are disabled").to_arc_str())
                         .await;
                 } else {
                     self.relay_client_event(&event);
@@ -316,7 +347,10 @@ impl ConnectionActor {
             self.recorder.record_error(
                 ErrorKind::SubscribeFailed,
                 &self.app.id,
-                format!("max subs per connection ({})", self.config.max_subscriptions_per_connection),
+                format!(
+                    "max subs per connection ({})",
+                    self.config.max_subscriptions_per_connection
+                ),
                 None,
                 Some(&self.socket_id),
             );
@@ -365,8 +399,7 @@ impl ConnectionActor {
             let _ = self
                 .personal_tx
                 .send(
-                    ServerEvent::subscription_error(&channel, "Channel name too long")
-                        .to_arc_str(),
+                    ServerEvent::subscription_error(&channel, "Channel name too long").to_arc_str(),
                 )
                 .await;
             return;
@@ -382,7 +415,7 @@ impl ConnectionActor {
         // ── Auth check ────────────────────────────────────────────────────────
         if ch_type.requires_auth() {
             let auth = sub_data.auth.as_deref().unwrap_or("");
-            let sig = auth.splitn(2, ':').nth(1).unwrap_or("");
+            let sig = auth.split_once(':').map(|x| x.1).unwrap_or("");
             let expected = sign_channel_auth(
                 &self.app.secret,
                 &self.socket_id,
@@ -390,7 +423,9 @@ impl ConnectionActor {
                 sub_data.channel_data.as_deref(),
             );
             if expected != sig {
-                metrics::AUTH_FAILURES.with_label_values(&[&self.app.id]).inc();
+                metrics::AUTH_FAILURES
+                    .with_label_values(&[&self.app.id])
+                    .inc();
                 self.recorder.record_error(
                     ErrorKind::AuthFailure,
                     &self.app.id,
@@ -412,10 +447,12 @@ impl ConnectionActor {
         // ── Presence member ───────────────────────────────────────────────────
         let presence_member = if ch_type == ChannelType::Presence {
             sub_data.channel_data.as_deref().and_then(|raw| {
-                serde_json::from_str::<Value>(raw).ok().map(|v| PresenceMember {
-                    user_id: v["user_id"].as_str().unwrap_or("").to_string(),
-                    user_info: v["user_info"].clone(),
-                })
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .map(|v| PresenceMember {
+                        user_id: v["user_id"].as_str().unwrap_or("").to_string(),
+                        user_info: v["user_info"].clone(),
+                    })
             })
         } else {
             None
@@ -433,7 +470,10 @@ impl ConnectionActor {
                 self.recorder.record_error(
                     ErrorKind::SubscribeFailed,
                     &self.app.id,
-                    format!("presence channel full ({}/{})", count, self.config.max_presence_members),
+                    format!(
+                        "presence channel full ({}/{})",
+                        count, self.config.max_presence_members
+                    ),
                     Some(&channel),
                     Some(&self.socket_id),
                 );
@@ -464,7 +504,9 @@ impl ConnectionActor {
         );
         self.bridge_handles.insert(channel.clone(), bridge);
         self.subscribed.insert(channel.clone());
-        self.entry.subscription_count.fetch_add(1, Ordering::Relaxed);
+        self.entry
+            .subscription_count
+            .fetch_add(1, Ordering::Relaxed);
 
         metrics::SUBSCRIPTIONS_TOTAL
             .with_label_values(&[&self.app.id, ch_type.label()])
@@ -528,10 +570,7 @@ impl ConnectionActor {
         self.channel_manager.publish(
             &self.app.id,
             channel,
-            ChannelMessage::excluding(
-                Arc::from(payload_str.as_str()),
-                self.socket_id_arc.clone(),
-            ),
+            ChannelMessage::excluding(Arc::from(payload_str.as_str()), self.socket_id_arc.clone()),
         );
     }
 
@@ -540,8 +579,12 @@ impl ConnectionActor {
             if let Some(h) = self.bridge_handles.remove(channel) {
                 h.abort();
             }
-            self.entry.subscription_count.fetch_sub(1, Ordering::Relaxed);
-            let vacant = self.channel_manager.unsubscribe(&self.app.id, channel, &self.socket_id);
+            self.entry
+                .subscription_count
+                .fetch_sub(1, Ordering::Relaxed);
+            let vacant = self
+                .channel_manager
+                .unsubscribe(&self.app.id, channel, &self.socket_id);
             if vacant {
                 self.fire_lifecycle_webhook("channel_vacated", channel);
             }
@@ -556,7 +599,9 @@ impl ConnectionActor {
             if let Some(h) = self.bridge_handles.remove(&channel) {
                 h.abort();
             }
-            let vacant = self.channel_manager.unsubscribe(&self.app.id, &channel, &self.socket_id);
+            let vacant = self
+                .channel_manager
+                .unsubscribe(&self.app.id, &channel, &self.socket_id);
             if vacant {
                 self.fire_lifecycle_webhook("channel_vacated", &channel);
             }

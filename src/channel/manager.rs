@@ -71,7 +71,9 @@ impl ChannelManager {
     }
 
     pub fn get(&self, app_id: &str, channel: &str) -> Option<Arc<Channel>> {
-        self.channels.get(&Self::key(app_id, channel)).map(|r| r.clone())
+        self.channels
+            .get(&Self::key(app_id, channel))
+            .map(|r| r.clone())
     }
 
     // ── Subscribe ─────────────────────────────────────────────────────────────
@@ -137,7 +139,9 @@ impl ChannelManager {
         if let Some(ch) = self.get(app_id, channel) {
             ch.messages_published.fetch_add(1, Ordering::Relaxed);
             if let Ok(n) = ch.tx.send(msg) {
-                metrics::MESSAGES_DELIVERED.with_label_values(&[app_id]).inc_by(n as u64);
+                metrics::MESSAGES_DELIVERED
+                    .with_label_values(&[app_id])
+                    .inc_by(n as u64);
                 return n;
             }
         }
@@ -162,12 +166,15 @@ impl ChannelManager {
 
     pub fn channel_info(&self, app_id: &str, channel: &str) -> ChannelInfo {
         match self.get(app_id, channel) {
-            None => ChannelInfo { occupied: false, subscriber_count: 0, presence: None },
+            None => ChannelInfo {
+                occupied: false,
+                subscriber_count: 0,
+                presence: None,
+            },
             Some(ch) => {
-                let is_presence =
-                    ChannelType::from_name(channel) == ChannelType::Presence;
-                let presence = is_presence
-                    .then(|| ch.presence.iter().map(|r| r.value().clone()).collect());
+                let is_presence = ChannelType::from_name(channel) == ChannelType::Presence;
+                let presence =
+                    is_presence.then(|| ch.presence.iter().map(|r| r.value().clone()).collect());
                 ChannelInfo {
                     occupied: true,
                     subscriber_count: ch.subscriber_count.load(Ordering::Relaxed),
@@ -191,12 +198,7 @@ impl ChannelManager {
     ///
     /// Used by the dashboard's "Top Channels" widget. We accept an optional
     /// `app_id` filter so multi-tenant deployments can drill down per app.
-    pub fn top_channels(
-        &self,
-        app_id: Option<&str>,
-        limit: usize,
-        by: TopBy,
-    ) -> Vec<ChannelStats> {
+    pub fn top_channels(&self, app_id: Option<&str>, limit: usize, by: TopBy) -> Vec<ChannelStats> {
         let prefix = app_id.map(|id| format!("{id}\x00"));
         let mut rows: Vec<ChannelStats> = self
             .channels
@@ -212,18 +214,19 @@ impl ChannelManager {
                     None => (String::new(), key.clone()),
                 };
                 ChannelStats {
-                    app_id:             app,
-                    name:                name.clone(),
-                    channel_type:        ChannelType::from_name(&name).label(),
-                    subscribers:         r.subscriber_count.load(Ordering::Relaxed),
-                    messages_published:  r.messages_published.load(Ordering::Relaxed),
+                    app_id: app,
+                    name: name.clone(),
+                    channel_type: ChannelType::from_name(&name).label(),
+                    subscribers: r.subscriber_count.load(Ordering::Relaxed),
+                    messages_published: r.messages_published.load(Ordering::Relaxed),
                 }
             })
             .collect();
 
+        // sort_by_key + Reverse keeps the descending order without a manual closure.
         match by {
-            TopBy::Subscribers => rows.sort_by(|a, b| b.subscribers.cmp(&a.subscribers)),
-            TopBy::Activity    => rows.sort_by(|a, b| b.messages_published.cmp(&a.messages_published)),
+            TopBy::Subscribers => rows.sort_by_key(|r| std::cmp::Reverse(r.subscribers)),
+            TopBy::Activity => rows.sort_by_key(|r| std::cmp::Reverse(r.messages_published)),
         }
         rows.truncate(limit);
         rows
@@ -239,11 +242,11 @@ pub enum TopBy {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ChannelStats {
-    pub app_id:             String,
-    pub name:                String,
-    pub channel_type:        &'static str,
-    pub subscribers:         usize,
-    pub messages_published:  u64,
+    pub app_id: String,
+    pub name: String,
+    pub channel_type: &'static str,
+    pub subscribers: usize,
+    pub messages_published: u64,
 }
 
 // ── ChannelInfo ───────────────────────────────────────────────────────────────

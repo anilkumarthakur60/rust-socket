@@ -32,13 +32,13 @@ pub enum EventSource {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct EventLogEntry {
-    pub time_ms:   i64,
-    pub app_id:    String,
-    pub channel:   String,
-    pub event:     String,
+    pub time_ms: i64,
+    pub app_id: String,
+    pub channel: String,
+    pub event: String,
     /// Raw payload bytes — useful for spotting surprisingly large messages.
-    pub size:      usize,
-    pub source:    EventSource,
+    pub size: usize,
+    pub source: EventSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socket_id: Option<String>,
 }
@@ -61,16 +61,16 @@ pub enum ErrorKind {
 impl ErrorKind {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::AuthFailure        => "auth_failure",
-            Self::RateLimit          => "rate_limit",
-            Self::MessageDropped     => "message_dropped",
-            Self::InvalidJson        => "invalid_json",
-            Self::PayloadTooLarge    => "payload_too_large",
-            Self::AppLimitReached    => "app_limit_reached",
+            Self::AuthFailure => "auth_failure",
+            Self::RateLimit => "rate_limit",
+            Self::MessageDropped => "message_dropped",
+            Self::InvalidJson => "invalid_json",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::AppLimitReached => "app_limit_reached",
             Self::GlobalLimitReached => "global_limit_reached",
-            Self::WebhookFailed      => "webhook_failed",
-            Self::WebhookOverflow    => "webhook_overflow",
-            Self::SubscribeFailed    => "subscribe_failed",
+            Self::WebhookFailed => "webhook_failed",
+            Self::WebhookOverflow => "webhook_overflow",
+            Self::SubscribeFailed => "subscribe_failed",
         }
     }
 }
@@ -78,9 +78,9 @@ impl ErrorKind {
 #[derive(Clone, Debug, Serialize)]
 pub struct ErrorLogEntry {
     pub time_ms: i64,
-    pub kind:    ErrorKind,
-    pub app_id:  String,
-    pub detail:  String,
+    pub kind: ErrorKind,
+    pub app_id: String,
+    pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,10 +88,10 @@ pub struct ErrorLogEntry {
 }
 
 pub struct Recorder {
-    events:        Mutex<VecDeque<EventLogEntry>>,
-    errors:        Mutex<VecDeque<ErrorLogEntry>>,
-    max_events:    usize,
-    max_errors:    usize,
+    events: Mutex<VecDeque<EventLogEntry>>,
+    errors: Mutex<VecDeque<ErrorLogEntry>>,
+    max_events: usize,
+    max_errors: usize,
     /// Cumulative count of events ever recorded (for "you scrolled past N").
     pub events_seen: AtomicU64,
     pub errors_seen: AtomicU64,
@@ -106,8 +106,8 @@ impl Default for Recorder {
 impl Recorder {
     pub fn new(max_events: usize, max_errors: usize) -> Self {
         Self {
-            events:      Mutex::new(VecDeque::with_capacity(max_events)),
-            errors:      Mutex::new(VecDeque::with_capacity(max_errors)),
+            events: Mutex::new(VecDeque::with_capacity(max_events)),
+            errors: Mutex::new(VecDeque::with_capacity(max_errors)),
             max_events,
             max_errors,
             events_seen: AtomicU64::new(0),
@@ -117,18 +117,18 @@ impl Recorder {
 
     pub fn record_event(
         &self,
-        app_id:    &str,
-        channel:   &str,
-        event:     &str,
-        size:      usize,
-        source:    EventSource,
+        app_id: &str,
+        channel: &str,
+        event: &str,
+        size: usize,
+        source: EventSource,
         socket_id: Option<&str>,
     ) {
         let entry = EventLogEntry {
-            time_ms:  Utc::now().timestamp_millis(),
-            app_id:   app_id.to_string(),
-            channel:  channel.to_string(),
-            event:    event.to_string(),
+            time_ms: Utc::now().timestamp_millis(),
+            app_id: app_id.to_string(),
+            channel: channel.to_string(),
+            event: event.to_string(),
             size,
             source,
             socket_id: socket_id.map(str::to_string),
@@ -144,18 +144,18 @@ impl Recorder {
 
     pub fn record_error(
         &self,
-        kind:      ErrorKind,
-        app_id:    &str,
-        detail:    impl Into<String>,
-        channel:   Option<&str>,
+        kind: ErrorKind,
+        app_id: &str,
+        detail: impl Into<String>,
+        channel: Option<&str>,
         socket_id: Option<&str>,
     ) {
         let entry = ErrorLogEntry {
-            time_ms:  Utc::now().timestamp_millis(),
+            time_ms: Utc::now().timestamp_millis(),
             kind,
-            app_id:   app_id.to_string(),
-            detail:   detail.into(),
-            channel:  channel.map(str::to_string),
+            app_id: app_id.to_string(),
+            detail: detail.into(),
+            channel: channel.map(str::to_string),
             socket_id: socket_id.map(str::to_string),
         };
         if let Ok(mut q) = self.errors.lock() {
@@ -182,7 +182,7 @@ impl Recorder {
             Ok(q) => q
                 .iter()
                 .rev()
-                .filter(|e| kind.map_or(true, |k| e.kind == k))
+                .filter(|e| kind.is_none_or(|k| e.kind == k))
                 .take(limit)
                 .cloned()
                 .collect(),
@@ -192,14 +192,16 @@ impl Recorder {
 
     /// Aggregated error counts by kind across the retained window.
     pub fn error_breakdown(&self) -> Vec<(ErrorKind, u64)> {
-        let Ok(q) = self.errors.lock() else { return Vec::new() };
+        let Ok(q) = self.errors.lock() else {
+            return Vec::new();
+        };
         let mut counts: std::collections::HashMap<ErrorKind, u64> =
             std::collections::HashMap::new();
         for e in q.iter() {
             *counts.entry(e.kind).or_insert(0) += 1;
         }
         let mut v: Vec<_> = counts.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         v
     }
 }

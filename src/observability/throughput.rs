@@ -17,6 +17,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
+    str::FromStr,
     sync::{Arc, Mutex},
 };
 
@@ -35,13 +36,14 @@ pub enum ThroughputWindow {
     Hour,
 }
 
-impl ThroughputWindow {
-    pub fn from_str(s: &str) -> Option<Self> {
+impl FromStr for ThroughputWindow {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "1m" | "60s" | "sec" => Some(Self::Sec),
-            "1h" | "60m" | "min" => Some(Self::Min),
-            "24h" | "day" | "hour" => Some(Self::Hour),
-            _ => None,
+            "1m" | "60s" | "sec" => Ok(Self::Sec),
+            "1h" | "60m" | "min" => Ok(Self::Min),
+            "24h" | "day" | "hour" => Ok(Self::Hour),
+            _ => Err(()),
         }
     }
 }
@@ -55,7 +57,10 @@ pub struct Bucket {
 
 impl Bucket {
     fn empty(t_ms: i64) -> Self {
-        Self { t_ms, apps: HashMap::new() }
+        Self {
+            t_ms,
+            apps: HashMap::new(),
+        }
     }
     fn merge(&mut self, other: &Bucket) {
         for (k, v) in &other.apps {
@@ -65,8 +70,8 @@ impl Bucket {
 }
 
 pub struct ThroughputHistory {
-    sec:  Mutex<VecDeque<Bucket>>,
-    min:  Mutex<VecDeque<Bucket>>,
+    sec: Mutex<VecDeque<Bucket>>,
+    min: Mutex<VecDeque<Bucket>>,
     hour: Mutex<VecDeque<Bucket>>,
     /// Last cumulative count per app, used to compute the 1s delta.
     last: Mutex<HashMap<String, u64>>,
@@ -81,8 +86,8 @@ impl Default for ThroughputHistory {
 impl ThroughputHistory {
     pub fn new() -> Self {
         Self {
-            sec:  Mutex::new(VecDeque::with_capacity(SEC_BUCKETS)),
-            min:  Mutex::new(VecDeque::with_capacity(MIN_BUCKETS)),
+            sec: Mutex::new(VecDeque::with_capacity(SEC_BUCKETS)),
+            min: Mutex::new(VecDeque::with_capacity(MIN_BUCKETS)),
             hour: Mutex::new(VecDeque::with_capacity(HOUR_BUCKETS)),
             last: Mutex::new(HashMap::new()),
         }
@@ -227,8 +232,8 @@ impl ThroughputHistory {
 
     pub fn snapshot(&self, window: ThroughputWindow) -> Vec<Bucket> {
         let q = match window {
-            ThroughputWindow::Sec  => self.sec.lock(),
-            ThroughputWindow::Min  => self.min.lock(),
+            ThroughputWindow::Sec => self.sec.lock(),
+            ThroughputWindow::Min => self.min.lock(),
             ThroughputWindow::Hour => self.hour.lock(),
         };
         q.map(|q| q.iter().cloned().collect()).unwrap_or_default()

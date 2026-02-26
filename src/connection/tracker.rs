@@ -17,8 +17,8 @@ pub enum RejectReason {
 /// without a mutex on the hot accept path — all operations are CAS atomics.
 #[derive(Clone)]
 pub struct ConnectionTracker {
-    counts:    Arc<DashMap<String, Arc<AtomicUsize>>>,
-    total:     Arc<AtomicUsize>,
+    counts: Arc<DashMap<String, Arc<AtomicUsize>>>,
+    total: Arc<AtomicUsize>,
     /// Process-wide cap. `0` means unlimited.
     global_max: usize,
 }
@@ -32,8 +32,8 @@ impl Default for ConnectionTracker {
 impl ConnectionTracker {
     pub fn new(global_max: usize) -> Self {
         Self {
-            counts:    Arc::new(DashMap::new()),
-            total:     Arc::new(AtomicUsize::new(0)),
+            counts: Arc::new(DashMap::new()),
+            total: Arc::new(AtomicUsize::new(0)),
             global_max,
         }
     }

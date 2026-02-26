@@ -23,7 +23,9 @@ pub async fn ws_handler(
     // accepted during the drain window would otherwise stay alive until natural
     // close. 503 + Retry-After lets clients reconnect to a healthy node.
     if *state.shutdown.borrow() {
-        metrics::CONNECTIONS_SHED.with_label_values(&["shutting_down"]).inc();
+        metrics::CONNECTIONS_SHED
+            .with_label_values(&["shutting_down"])
+            .inc();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [("retry-after", "1")],
@@ -37,7 +39,9 @@ pub async fn ws_handler(
     // on a connection that would be closed immediately by the actor.
     let global_max = state.connections.global_max();
     if global_max > 0 && state.connections.total() >= global_max {
-        metrics::CONNECTIONS_SHED.with_label_values(&["upgrade_refused"]).inc();
+        metrics::CONNECTIONS_SHED
+            .with_label_values(&["upgrade_refused"])
+            .inc();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [("retry-after", "5")],
@@ -46,14 +50,14 @@ pub async fn ws_handler(
             .into_response();
     }
 
-    let channels      = state.channels.clone();
-    let connections   = state.connections.clone();
-    let webhook_tx    = state.webhook_tx.clone();
-    let config        = state.config.clone();
-    let shutdown      = state.shutdown.clone();
-    let recorder      = state.recorder.clone();
+    let channels = state.channels.clone();
+    let connections = state.connections.clone();
+    let webhook_tx = state.webhook_tx.clone();
+    let config = state.config.clone();
+    let shutdown = state.shutdown.clone();
+    let recorder = state.recorder.clone();
     let conn_registry = state.conn_registry.clone();
-    let remote_ip     = remote.ip();
+    let remote_ip = remote.ip();
 
     ws.on_upgrade(move |socket| {
         connection::run(

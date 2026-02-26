@@ -25,20 +25,24 @@ pub fn spawn_bridge(
                     if msg
                         .exclude_socket_id
                         .as_deref()
-                        .map_or(false, |e| e == my_socket_id.as_ref())
+                        .is_some_and(|e| e == my_socket_id.as_ref())
                     {
                         continue;
                     }
                     match tx.try_send(msg.payload) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            metrics::MESSAGES_DROPPED.with_label_values(&[&app_id]).inc();
+                            metrics::MESSAGES_DROPPED
+                                .with_label_values(&[&app_id])
+                                .inc();
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    metrics::MESSAGES_DROPPED.with_label_values(&[&app_id]).inc_by(n);
+                    metrics::MESSAGES_DROPPED
+                        .with_label_values(&[&app_id])
+                        .inc_by(n);
                     warn!("bridge lagged {n} msgs app={app_id} socket={my_socket_id}");
                 }
                 Err(broadcast::error::RecvError::Closed) => break,

@@ -24,16 +24,16 @@ pub struct ProcessSnapshot {
 }
 
 pub struct ProcessSampler {
-    pid:     Pid,
+    pid: Pid,
     pid_u32: u32,
-    system:  Mutex<System>,
+    system: Mutex<System>,
 }
 
 impl ProcessSampler {
     pub fn new() -> Self {
         let pid_u32 = std::process::id();
-        let pid     = Pid::from(pid_u32 as usize);
-        let system  = System::new_with_specifics(
+        let pid = Pid::from(pid_u32 as usize);
+        let system = System::new_with_specifics(
             RefreshKind::new().with_processes(ProcessRefreshKind::everything()),
         );
         Self {
@@ -48,7 +48,9 @@ impl ProcessSampler {
             pid: self.pid_u32,
             ..Default::default()
         };
-        let Ok(mut sys) = self.system.lock() else { return snap };
+        let Ok(mut sys) = self.system.lock() else {
+            return snap;
+        };
         sys.refresh_process_specifics(self.pid, ProcessRefreshKind::everything());
         if let Some(p) = sys.process(self.pid) {
             snap.cpu_percent = Some(p.cpu_usage());

@@ -1,6 +1,6 @@
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use anyhow::{Context, Result};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -116,7 +116,10 @@ pub struct AdminConfig {
 
 impl Default for AdminConfig {
     fn default() -> Self {
-        Self { enabled: true, key: None }
+        Self {
+            enabled: true,
+            key: None,
+        }
     }
 }
 
@@ -174,32 +177,75 @@ pub struct RateLimitConfig {
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
-        RateLimitConfig { enabled: true, max_messages_per_second: default_msg_per_sec() }
+        RateLimitConfig {
+            enabled: true,
+            max_messages_per_second: default_msg_per_sec(),
+        }
     }
 }
 
 // ── Defaults ──────────────────────────────────────────────────────────────────
 
-fn default_host() -> String             { "0.0.0.0".to_string() }
-fn default_port() -> u16                { 6001 }
-fn default_max_connections() -> usize   { 10_000 }
-fn default_channel_capacity() -> usize  { 128 }
-fn default_client_buffer() -> usize     { 32 }
-fn default_activity_timeout() -> u64    { 120 }
-fn default_max_subs_per_conn() -> usize { 100 }
-fn default_max_channel_name_length() -> usize  { 200 }
-fn default_max_event_channels_at_once() -> usize { 100 }
-fn default_max_event_name_length() -> usize    { 200 }
-fn default_max_event_payload_kb() -> usize     { 100 }
-fn default_max_presence_members() -> usize     { 100 }
-fn default_msg_per_sec() -> u32                { 200 }
-fn default_redis_url() -> String               { "redis://127.0.0.1:6379".to_string() }
-fn default_redis_channel() -> String           { "pusher:broadcast".to_string() }
-fn default_redis_max_backoff() -> u64          { 30 }
-fn default_webhook_queue_depth() -> usize      { 10_000 }
-fn default_webhook_concurrency() -> usize      { 16 }
-fn default_shutdown_grace() -> u64             { 30 }
-fn default_true() -> bool                      { true }
+fn default_host() -> String {
+    "0.0.0.0".to_string()
+}
+fn default_port() -> u16 {
+    6001
+}
+fn default_max_connections() -> usize {
+    10_000
+}
+fn default_channel_capacity() -> usize {
+    128
+}
+fn default_client_buffer() -> usize {
+    32
+}
+fn default_activity_timeout() -> u64 {
+    120
+}
+fn default_max_subs_per_conn() -> usize {
+    100
+}
+fn default_max_channel_name_length() -> usize {
+    200
+}
+fn default_max_event_channels_at_once() -> usize {
+    100
+}
+fn default_max_event_name_length() -> usize {
+    200
+}
+fn default_max_event_payload_kb() -> usize {
+    100
+}
+fn default_max_presence_members() -> usize {
+    100
+}
+fn default_msg_per_sec() -> u32 {
+    200
+}
+fn default_redis_url() -> String {
+    "redis://127.0.0.1:6379".to_string()
+}
+fn default_redis_channel() -> String {
+    "pusher:broadcast".to_string()
+}
+fn default_redis_max_backoff() -> u64 {
+    30
+}
+fn default_webhook_queue_depth() -> usize {
+    10_000
+}
+fn default_webhook_concurrency() -> usize {
+    16
+}
+fn default_shutdown_grace() -> u64 {
+    30
+}
+fn default_true() -> bool {
+    true
+}
 
 impl Config {
     pub fn load() -> Result<Self> {
@@ -236,7 +282,10 @@ impl Config {
     fn from_env_fallback() -> Self {
         Config {
             host: std::env::var("HOST").unwrap_or_else(|_| default_host()),
-            port: std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or_else(default_port),
+            port: std::env::var("PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or_else(default_port),
             apps: vec![AppConfig {
                 id: std::env::var("APP_ID").unwrap_or_else(|_| "app-1".to_string()),
                 key: std::env::var("APP_KEY").unwrap_or_else(|_| "app-key".to_string()),
@@ -248,7 +297,9 @@ impl Config {
                 webhooks: vec![],
             }],
             redis: RedisConfig {
-                enabled: std::env::var("REDIS_ENABLED").map(|v| v == "true" || v == "1").unwrap_or(false),
+                enabled: std::env::var("REDIS_ENABLED")
+                    .map(|v| v == "true" || v == "1")
+                    .unwrap_or(false),
                 url: std::env::var("REDIS_URL").unwrap_or_else(|_| default_redis_url()),
                 channel: default_redis_channel(),
                 max_backoff_secs: default_redis_max_backoff(),

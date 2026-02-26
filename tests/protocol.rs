@@ -26,8 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 /// test is slow enough that a heartbeat lands in between.
 async fn read_until<S>(ws: &mut S, wanted_event: &str) -> Value
 where
-    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
-        + Unpin,
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -56,22 +55,25 @@ where
 async fn pusher_protocol_round_trip() {
     // ── Build a config with one app, no Redis, admin disabled ────────────────
     let app = AppConfig {
-        id:                     "test-app".to_string(),
-        key:                    "test-key".to_string(),
-        secret:                 "test-secret".to_string(),
-        name:                   "Test".to_string(),
-        max_connections:        100,
+        id: "test-app".to_string(),
+        key: "test-key".to_string(),
+        secret: "test-secret".to_string(),
+        name: "Test".to_string(),
+        max_connections: 100,
         enable_client_messages: true,
-        enabled:                true,
-        webhooks:               vec![],
+        enabled: true,
+        webhooks: vec![],
     };
 
-    let mut config: Config = serde_json::from_str(&format!(
+    let json = format!(
         r#"{{ "apps": [{}] }}"#,
         serde_json::to_string(&app).unwrap()
-    ))
-    .unwrap();
+    );
+    let mut config: Config = serde_json::from_str(&json)
+        .unwrap_or_else(|e| panic!("config parse failed: {e} for: {json}"));
     config.log_format = LogFormat::Pretty;
+    assert_eq!(config.apps.len(), 1, "config did not retain the app");
+    assert_eq!(config.apps[0].key, "test-key");
     let config = Arc::new(config);
 
     // ── Start the server on an ephemeral port ────────────────────────────────
@@ -96,10 +98,14 @@ async fn pusher_protocol_round_trip() {
         .expect("ws connect");
     let (mut tx, mut rx) = ws_stream.split();
 
-    // Expect connection_established with a socket_id.
+    // Expect connection_established with a socket_id. Internal Pusher events
+    // carry `data` as an object; broadcast events carry it as a string. Handle
+    // both by trying string-decode first and falling back to the object form.
     let est = read_until(&mut rx, "pusher:connection_established").await;
-    let est_data: Value = serde_json::from_str(est["data"].as_str().unwrap_or("{}"))
-        .unwrap_or_else(|_| est["data"].clone());
+    let est_data: Value = match est["data"].as_str() {
+        Some(s) => serde_json::from_str(s).unwrap_or_else(|_| est["data"].clone()),
+        None => est["data"].clone(),
+    };
     let socket_id = est_data["socket_id"]
         .as_str()
         .expect("socket_id missing")
@@ -112,9 +118,7 @@ async fn pusher_protocol_round_trip() {
         "event": "pusher:subscribe",
         "data":  { "channel": channel_name },
     });
-    tx.send(Message::Text(subscribe.to_string().into()))
-        .await
-        .unwrap();
+    tx.send(Message::Text(subscribe.to_string())).await.unwrap();
 
     let succ = read_until(&mut rx, "pusher_internal:subscription_succeeded").await;
     assert_eq!(succ["channel"], channel_name);
@@ -129,16 +133,16 @@ async fn pusher_protocol_round_trip() {
     let body_md5 = format!("{:x}", md5::compute(&body));
 
     let auth_timestamp = chrono::Utc::now().timestamp().to_string();
-    let auth_version   = "1.0";
-    let auth_key       = &app.key;
-    let path           = format!("/apps/{}/events", app.id);
+    let auth_version = "1.0";
+    let auth_key = &app.key;
+    let path = format!("/apps/{}/events", app.id);
 
     // Pusher signs over a sorted query string; build it the same way the server does.
     let mut params: Vec<(&str, &str)> = vec![
-        ("auth_key",       auth_key),
+        ("auth_key", auth_key),
         ("auth_timestamp", auth_timestamp.as_str()),
-        ("auth_version",   auth_version),
-        ("body_md5",       body_md5.as_str()),
+        ("auth_version", auth_version),
+        ("body_md5", body_md5.as_str()),
     ];
     params.sort_by_key(|(k, _)| *k);
     let qs = params
@@ -147,7 +151,7 @@ async fn pusher_protocol_round_trip() {
         .collect::<Vec<_>>()
         .join("&");
     let to_sign = format!("POST\n{path}\n{qs}");
-    let sig     = hmac_sha256(&app.secret, &to_sign);
+    let sig = hmac_sha256(&app.secret, &to_sign);
 
     let url = format!("http://{addr}{path}?{qs}&auth_signature={sig}");
     let resp = reqwest::Client::new()

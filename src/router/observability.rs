@@ -15,7 +15,10 @@ use std::sync::Arc;
 pub async fn metrics_handler() -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         metrics::render(),
     )
         .into_response()
@@ -31,15 +34,15 @@ pub async fn health_handler() -> Json<Value> {
 
 #[derive(Serialize)]
 pub struct StatsResponse {
-    pub timestamp:         String,
+    pub timestamp: String,
     pub total_connections: usize,
-    pub apps:              Vec<AppStats>,
+    pub apps: Vec<AppStats>,
 }
 
 #[derive(Serialize)]
 pub struct AppStats {
-    pub app_id:      String,
-    pub channels:    usize,
+    pub app_id: String,
+    pub channels: usize,
     pub connections: usize,
 }
 
@@ -51,14 +54,14 @@ pub async fn stats_handler(State(state): State<Arc<AppState>>) -> Json<StatsResp
         .all_apps()
         .into_iter()
         .map(|app| AppStats {
-            app_id:      app.id.clone(),
-            channels:    state.channels.app_channels(&app.id).len(),
+            app_id: app.id.clone(),
+            channels: state.channels.app_channels(&app.id).len(),
             connections: state.connections.count(&app.id),
         })
         .collect();
 
     Json(StatsResponse {
-        timestamp:         Utc::now().to_rfc3339(),
+        timestamp: Utc::now().to_rfc3339(),
         total_connections: state.connections.total(),
         apps,
     })

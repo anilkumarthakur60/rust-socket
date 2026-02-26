@@ -1,5 +1,5 @@
-use pusher_server::{config, server};
 use config::{Config, LogFormat};
+use pusher_server::{config, server};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::info;
@@ -61,7 +61,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
 
     let app = server::build(config.clone(), shutdown_rx).await?;
 
-    let addr     = config.addr();
+    let addr = config.addr();
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!("Listening on {addr}");
 

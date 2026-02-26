@@ -46,10 +46,10 @@ pub struct WebhookJob {
 /// of in-flight HTTP calls to `concurrency` (default 16) so we don't exhaust
 /// the connection pool under a burst of events.
 pub struct WebhookWorker {
-    rx:          mpsc::Receiver<WebhookJob>,
-    client:      Arc<Client>,
+    rx: mpsc::Receiver<WebhookJob>,
+    client: Arc<Client>,
     concurrency: usize,
-    recorder:    Arc<Recorder>,
+    recorder: Arc<Recorder>,
 }
 
 impl WebhookWorker {
@@ -64,23 +64,33 @@ impl WebhookWorker {
             .tcp_nodelay(true)
             .build()
             .expect("reqwest client");
-        Self { rx, client: Arc::new(client), concurrency, recorder }
+        Self {
+            rx,
+            client: Arc::new(client),
+            concurrency,
+            recorder,
+        }
     }
 
     pub async fn run(mut self) {
         info!("Webhook worker started (concurrency={})", self.concurrency);
         let sem = Arc::new(Semaphore::new(self.concurrency));
         while let Some(job) = self.rx.recv().await {
-            let permit = Arc::clone(&sem).acquire_owned().await.expect("semaphore closed");
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .expect("semaphore closed");
             let client = Arc::clone(&self.client);
             let recorder = self.recorder.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let url    = job.url.clone();
+                let url = job.url.clone();
                 let app_id = job.app_id.clone().unwrap_or_default();
                 if let Err(e) = deliver(&client, job).await {
                     error!("Webhook delivery failed: {e}");
-                    metrics::WEBHOOK_DELIVERIES.with_label_values(&["failed"]).inc();
+                    metrics::WEBHOOK_DELIVERIES
+                        .with_label_values(&["failed"])
+                        .inc();
                     recorder.record_error(
                         ErrorKind::WebhookFailed,
                         &app_id,
@@ -125,10 +135,17 @@ async fn deliver(client: &Client, job: WebhookJob) -> Result<()> {
             .await
         {
             Ok(r) if r.status().is_success() => {
-                metrics::WEBHOOK_DELIVERIES.with_label_values(&["success"]).inc();
+                metrics::WEBHOOK_DELIVERIES
+                    .with_label_values(&["success"])
+                    .inc();
                 return Ok(());
             }
-            Ok(r) => warn!("webhook {} → HTTP {}, attempt {}", job.url, r.status(), attempt + 1),
+            Ok(r) => warn!(
+                "webhook {} → HTTP {}, attempt {}",
+                job.url,
+                r.status(),
+                attempt + 1
+            ),
             Err(e) => warn!("webhook {} error: {e}, attempt {}", job.url, attempt + 1),
         }
     }

@@ -17,9 +17,9 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Deserialize)]
 pub struct ChannelsQuery {
     #[serde(flatten)]
-    pub auth:             SignedQuery,
+    pub auth: SignedQuery,
     pub filter_by_prefix: Option<String>,
-    pub info:             Option<String>,
+    pub info: Option<String>,
 }
 
 pub async fn get_channels(
@@ -28,10 +28,20 @@ pub async fn get_channels(
     State(state): State<Arc<AppState>>,
     _body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    super::events::verify_signed(&state, &app_id, "GET", &format!("/apps/{app_id}/channels"), &q.auth)?;
+    super::events::verify_signed(
+        &state,
+        &app_id,
+        "GET",
+        &format!("/apps/{app_id}/channels"),
+        &q.auth,
+    )?;
 
-    let prefix     = q.filter_by_prefix.as_deref().unwrap_or("");
-    let want_subs  = q.info.as_deref().unwrap_or("").contains("subscription_count");
+    let prefix = q.filter_by_prefix.as_deref().unwrap_or("");
+    let want_subs = q
+        .info
+        .as_deref()
+        .unwrap_or("")
+        .contains("subscription_count");
     let want_users = q.info.as_deref().unwrap_or("").contains("user_count");
 
     let map: HashMap<String, Value> = state
@@ -67,11 +77,14 @@ pub async fn get_channel(
     _body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     super::events::verify_signed(
-        &state, &app_id, "GET",
-        &format!("/apps/{app_id}/channels/{channel_name}"), &q,
+        &state,
+        &app_id,
+        "GET",
+        &format!("/apps/{app_id}/channels/{channel_name}"),
+        &q,
     )?;
 
-    let info    = state.channels.channel_info(&app_id, &channel_name);
+    let info = state.channels.channel_info(&app_id, &channel_name);
     let ch_type = ChannelType::from_name(&channel_name);
 
     let mut result = json!({
@@ -97,8 +110,11 @@ pub async fn get_channel_users(
     _body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     super::events::verify_signed(
-        &state, &app_id, "GET",
-        &format!("/apps/{app_id}/channels/{channel_name}/users"), &q,
+        &state,
+        &app_id,
+        "GET",
+        &format!("/apps/{app_id}/channels/{channel_name}/users"),
+        &q,
     )?;
 
     if ChannelType::from_name(&channel_name) != ChannelType::Presence {

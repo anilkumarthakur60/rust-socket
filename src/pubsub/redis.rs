@@ -25,7 +25,7 @@ pub struct RedisEnvelope {
 
 pub struct RedisAdapter {
     publisher: redis::aio::ConnectionManager,
-    channel:   String,
+    channel: String,
 }
 
 impl RedisAdapter {
@@ -59,7 +59,8 @@ impl RedisAdapter {
         tokio::spawn(async move {
             let mut backoff_secs: u64 = 1;
             loop {
-                match run_listener(&client, &chan, channel_manager.clone(), recorder.clone()).await {
+                match run_listener(&client, &chan, channel_manager.clone(), recorder.clone()).await
+                {
                     Ok(_) => {
                         info!("Redis listener exited cleanly");
                         backoff_secs = 1;
@@ -67,8 +68,7 @@ impl RedisAdapter {
                     Err(e) => {
                         warn!("Redis listener error: {e}, reconnecting in {backoff_secs}s");
                         tokio::time::sleep(tokio::time::Duration::from_secs(backoff_secs)).await;
-                        let jitter = rand::thread_rng()
-                            .gen_range(0..=(backoff_secs / 4).max(1));
+                        let jitter = rand::thread_rng().gen_range(0..=(backoff_secs / 4).max(1));
                         backoff_secs = (backoff_secs * 2 + jitter).min(max_backoff_secs);
                     }
                 }
@@ -96,12 +96,18 @@ async fn run_listener(
     while let Some(msg) = stream.next().await {
         let raw: String = match msg.get_payload() {
             Ok(s) => s,
-            Err(e) => { error!("Redis payload error: {e}"); continue; }
+            Err(e) => {
+                error!("Redis payload error: {e}");
+                continue;
+            }
         };
 
         let envelope: RedisEnvelope = match serde_json::from_str(&raw) {
             Ok(e) => e,
-            Err(e) => { warn!("Redis bad envelope: {e}"); continue; }
+            Err(e) => {
+                warn!("Redis bad envelope: {e}");
+                continue;
+            }
         };
 
         // Tail the cross-node event so the dashboard's "Events" view shows
@@ -125,7 +131,7 @@ async fn run_listener(
             &envelope.channel,
             match envelope.exclude_socket_id.as_deref() {
                 Some(sid) => ChannelMessage::excluding(payload, Arc::from(sid)),
-                None      => ChannelMessage::new(payload),
+                None => ChannelMessage::new(payload),
             },
         );
     }

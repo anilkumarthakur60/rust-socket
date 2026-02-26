@@ -4,13 +4,16 @@ use crate::{
     protocol::ChannelType,
     router::state::AppState,
 };
-use axum::{extract::{Path, State}, Json};
+use axum::{
+    extract::{Path, State},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub struct AuthRequest {
-    pub socket_id:    String,
+    pub socket_id: String,
     pub channel_name: String,
     pub channel_data: Option<String>,
 }

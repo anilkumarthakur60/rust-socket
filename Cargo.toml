@@ -18,7 +18,9 @@ path = "src/main.rs"
 tokio = { version = "1", features = ["full"] }
 
 # HTTP + WebSocket
-axum = { version = "0.7", features = ["ws", "macros"] }
+# axum 0.8 — the route syntax in src/server.rs (`/app/{app_key}`) is the 0.8
+# matchit 0.8 form, so 0.7 silently 404s every dynamic route.
+axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5" }
 tower-http = { version = "0.6", features = ["cors", "trace", "limit", "timeout", "request-id"] }
 

@@ -45,7 +45,11 @@ impl ServerEvent {
     }
 
     pub fn pong() -> Self {
-        Self { event: "pusher:pong".into(), channel: None, data: None }
+        Self {
+            event: "pusher:pong".into(),
+            channel: None,
+            data: None,
+        }
     }
 
     pub fn error(code: u32, message: &str) -> Self {

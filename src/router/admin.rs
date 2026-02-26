@@ -5,7 +5,7 @@ use crate::{
     crypto::{constant_time_eq, sign_channel_auth},
     metrics,
     observability::{ErrorKind, ThroughputWindow},
-    protocol::{ChannelType, ChannelMessage},
+    protocol::{ChannelMessage, ChannelType},
     router::state::AppState,
 };
 use axum::{
@@ -73,7 +73,11 @@ pub async fn require_admin_key(
             })
             .unwrap_or("");
 
-        let provided = if !from_header.is_empty() { from_header } else { from_query };
+        let provided = if !from_header.is_empty() {
+            from_header
+        } else {
+            from_query
+        };
 
         if !constant_time_eq(provided.as_bytes(), required.as_bytes()) {
             return (
@@ -91,54 +95,54 @@ pub async fn require_admin_key(
 
 #[derive(Serialize)]
 pub struct AppSummary {
-    pub id:                     String,
-    pub name:                   String,
-    pub key:                    String,
-    pub enabled:                bool,
+    pub id: String,
+    pub name: String,
+    pub key: String,
+    pub enabled: bool,
     pub enable_client_messages: bool,
-    pub max_connections:        usize,
-    pub connections:            usize,
-    pub channels:               usize,
-    pub webhooks:               Vec<WebhookConfig>,
+    pub max_connections: usize,
+    pub connections: usize,
+    pub channels: usize,
+    pub webhooks: Vec<WebhookConfig>,
 }
 
 #[derive(Serialize)]
 pub struct ChannelSummary {
-    pub name:         String,
+    pub name: String,
     pub channel_type: &'static str,
-    pub subscribers:  usize,
-    pub user_count:   Option<usize>,
+    pub subscribers: usize,
+    pub user_count: Option<usize>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct MetricsSnapshot {
-    pub timestamp:           String,
-    pub total_connections:   usize,
-    pub total_channels:      usize,
-    pub apps:                Vec<AppSnap>,
-    pub counters:            Counters,
+    pub timestamp: String,
+    pub total_connections: usize,
+    pub total_channels: usize,
+    pub apps: Vec<AppSnap>,
+    pub counters: Counters,
 }
 
 #[derive(Serialize, Clone)]
 pub struct AppSnap {
-    pub id:          String,
+    pub id: String,
     pub connections: usize,
-    pub channels:    usize,
-    pub enabled:     bool,
+    pub channels: usize,
+    pub enabled: bool,
 }
 
 #[derive(Serialize, Clone)]
 pub struct Counters {
-    pub messages_published:    f64,
-    pub messages_delivered:    f64,
-    pub messages_dropped:      f64,
-    pub auth_failures:         f64,
-    pub rate_limit_hits:       f64,
-    pub connections_rejected:  f64,
-    pub connections_shed:      f64,
-    pub webhook_success:       f64,
-    pub webhook_failed:        f64,
-    pub webhook_overflows:     f64,
+    pub messages_published: f64,
+    pub messages_delivered: f64,
+    pub messages_dropped: f64,
+    pub auth_failures: f64,
+    pub rate_limit_hits: f64,
+    pub connections_rejected: f64,
+    pub connections_shed: f64,
+    pub webhook_success: f64,
+    pub webhook_failed: f64,
+    pub webhook_overflows: f64,
 }
 
 // ── GET /dashboard/api/overview ───────────────────────────────────────────────
@@ -156,15 +160,15 @@ pub async fn list_apps(State(state): State<Arc<AppState>>) -> Json<Value> {
         .all_apps()
         .into_iter()
         .map(|app| AppSummary {
-            connections:            state.connections.count(&app.id),
-            channels:               state.channels.app_channels(&app.id).len(),
-            id:                     app.id,
-            name:                   app.name,
-            key:                    app.key,
-            enabled:                app.enabled,
+            connections: state.connections.count(&app.id),
+            channels: state.channels.app_channels(&app.id).len(),
+            id: app.id,
+            name: app.name,
+            key: app.key,
+            enabled: app.enabled,
             enable_client_messages: app.enable_client_messages,
-            max_connections:        app.max_connections,
-            webhooks:               app.webhooks,
+            max_connections: app.max_connections,
+            webhooks: app.webhooks,
         })
         .collect();
 
@@ -178,7 +182,11 @@ pub async fn list_channels(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     if state.apps.get_by_id(&app_id).is_none() {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "App not found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response();
     }
 
     let channels: Vec<ChannelSummary> = state
@@ -208,10 +216,10 @@ pub async fn list_channels(
 
 #[derive(Deserialize)]
 pub struct AppUpdateRequest {
-    pub enabled:               Option<bool>,
-    pub max_connections:       Option<usize>,
+    pub enabled: Option<bool>,
+    pub max_connections: Option<usize>,
     pub enable_client_messages: Option<bool>,
-    pub webhooks:              Option<Vec<WebhookConfig>>,
+    pub webhooks: Option<Vec<WebhookConfig>>,
 }
 
 pub async fn update_app(
@@ -220,10 +228,10 @@ pub async fn update_app(
     Json(body): Json<AppUpdateRequest>,
 ) -> impl IntoResponse {
     let patch = AppPatch {
-        enabled:               body.enabled,
-        max_connections:       body.max_connections,
+        enabled: body.enabled,
+        max_connections: body.max_connections,
         enable_client_messages: body.enable_client_messages,
-        webhooks:              body.webhooks,
+        webhooks: body.webhooks,
     };
 
     if state.apps.update_app(&app_id, patch) {
@@ -237,7 +245,11 @@ pub async fn update_app(
         }))
         .into_response()
     } else {
-        (StatusCode::NOT_FOUND, Json(json!({"error": "App not found"}))).into_response()
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response()
     }
 }
 
@@ -245,18 +257,18 @@ pub async fn update_app(
 
 #[derive(Deserialize)]
 pub struct CreateAppRequest {
-    pub id:                     String,
-    pub key:                    String,
-    pub secret:                 String,
-    pub name:                   String,
+    pub id: String,
+    pub key: String,
+    pub secret: String,
+    pub name: String,
     #[serde(default)]
-    pub max_connections:        Option<usize>,
+    pub max_connections: Option<usize>,
     #[serde(default)]
     pub enable_client_messages: Option<bool>,
     #[serde(default)]
-    pub enabled:                Option<bool>,
+    pub enabled: Option<bool>,
     #[serde(default)]
-    pub webhooks:               Option<Vec<WebhookConfig>>,
+    pub webhooks: Option<Vec<WebhookConfig>>,
 }
 
 pub async fn create_app(
@@ -272,14 +284,14 @@ pub async fn create_app(
     }
 
     let app = AppConfig {
-        id:                     body.id,
-        key:                    body.key,
-        secret:                 body.secret,
-        name:                   body.name,
-        max_connections:        body.max_connections.unwrap_or(10_000),
+        id: body.id,
+        key: body.key,
+        secret: body.secret,
+        name: body.name,
+        max_connections: body.max_connections.unwrap_or(10_000),
         enable_client_messages: body.enable_client_messages.unwrap_or(true),
-        enabled:                body.enabled.unwrap_or(true),
-        webhooks:               body.webhooks.unwrap_or_default(),
+        enabled: body.enabled.unwrap_or(true),
+        webhooks: body.webhooks.unwrap_or_default(),
     };
 
     if state.apps.insert_app(app.clone()) {
@@ -331,9 +343,9 @@ pub async fn delete_app(
 
 #[derive(Deserialize)]
 pub struct SignRequest {
-    pub app_id:       String,
-    pub socket_id:    String,
-    pub channel:      String,
+    pub app_id: String,
+    pub socket_id: String,
+    pub channel: String,
     #[serde(default)]
     pub channel_data: Option<String>,
 }
@@ -343,7 +355,11 @@ pub async fn sign_handler(
     Json(body): Json<SignRequest>,
 ) -> impl IntoResponse {
     let Some(app) = state.apps.get_by_id(&body.app_id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "App not found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response();
     };
 
     if !ChannelType::from_name(&body.channel).requires_auth() {
@@ -376,10 +392,10 @@ pub async fn sign_handler(
 
 #[derive(Deserialize)]
 pub struct PublishRequest {
-    pub app_id:    String,
-    pub channel:   String,
-    pub event:     String,
-    pub data:      Value,
+    pub app_id: String,
+    pub channel: String,
+    pub event: String,
+    pub data: Value,
     #[serde(default)]
     pub socket_id: Option<String>,
 }
@@ -389,7 +405,11 @@ pub async fn publish_handler(
     Json(body): Json<PublishRequest>,
 ) -> impl IntoResponse {
     if state.apps.get_by_id(&body.app_id).is_none() {
-        return (StatusCode::NOT_FOUND, Json(json!({"error": "App not found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response();
     }
 
     // Pusher event payload always uses the `data` field as a *string* — that's
@@ -410,7 +430,7 @@ pub async fn publish_handler(
     let ch_type = ChannelType::from_name(&body.channel);
     let msg = match body.socket_id.as_deref() {
         Some(sid) => ChannelMessage::excluding(payload, Arc::from(sid)),
-        None      => ChannelMessage::new(payload),
+        None => ChannelMessage::new(payload),
     };
     let delivered = state.channels.publish(&body.app_id, &body.channel, msg);
 
@@ -449,13 +469,15 @@ pub async fn process_info(State(state): State<Arc<AppState>>) -> Json<Value> {
 pub struct RecentEventsQuery {
     /// Cap on the number of returned entries (max 1000).
     #[serde(default = "default_event_limit")]
-    pub limit:  usize,
+    pub limit: usize,
     /// Filter to a single app.
     pub app_id: Option<String>,
     /// Filter to a single channel.
     pub channel: Option<String>,
 }
-fn default_event_limit() -> usize { 100 }
+fn default_event_limit() -> usize {
+    100
+}
 
 pub async fn recent_events(
     Query(q): Query<RecentEventsQuery>,
@@ -481,11 +503,13 @@ pub async fn recent_events(
 #[derive(Deserialize)]
 pub struct RecentErrorsQuery {
     #[serde(default = "default_error_limit")]
-    pub limit:  usize,
+    pub limit: usize,
     pub app_id: Option<String>,
-    pub kind:   Option<String>,
+    pub kind: Option<String>,
 }
-fn default_error_limit() -> usize { 100 }
+fn default_error_limit() -> usize {
+    100
+}
 
 pub async fn recent_errors(
     Query(q): Query<RecentErrorsQuery>,
@@ -513,16 +537,16 @@ pub async fn recent_errors(
 
 fn parse_error_kind(s: &str) -> Option<ErrorKind> {
     match s {
-        "auth_failure"         => Some(ErrorKind::AuthFailure),
-        "rate_limit"           => Some(ErrorKind::RateLimit),
-        "message_dropped"      => Some(ErrorKind::MessageDropped),
-        "invalid_json"         => Some(ErrorKind::InvalidJson),
-        "payload_too_large"    => Some(ErrorKind::PayloadTooLarge),
-        "app_limit_reached"    => Some(ErrorKind::AppLimitReached),
+        "auth_failure" => Some(ErrorKind::AuthFailure),
+        "rate_limit" => Some(ErrorKind::RateLimit),
+        "message_dropped" => Some(ErrorKind::MessageDropped),
+        "invalid_json" => Some(ErrorKind::InvalidJson),
+        "payload_too_large" => Some(ErrorKind::PayloadTooLarge),
+        "app_limit_reached" => Some(ErrorKind::AppLimitReached),
         "global_limit_reached" => Some(ErrorKind::GlobalLimitReached),
-        "webhook_failed"       => Some(ErrorKind::WebhookFailed),
-        "webhook_overflow"     => Some(ErrorKind::WebhookOverflow),
-        "subscribe_failed"     => Some(ErrorKind::SubscribeFailed),
+        "webhook_failed" => Some(ErrorKind::WebhookFailed),
+        "webhook_overflow" => Some(ErrorKind::WebhookOverflow),
+        "subscribe_failed" => Some(ErrorKind::SubscribeFailed),
         _ => None,
     }
 }
@@ -532,14 +556,18 @@ fn parse_error_kind(s: &str) -> Option<ErrorKind> {
 #[derive(Deserialize)]
 pub struct TopChannelsQuery {
     #[serde(default = "default_top_limit")]
-    pub limit:  usize,
+    pub limit: usize,
     pub app_id: Option<String>,
     /// "subs" (default) or "activity".
     #[serde(default = "default_top_by")]
-    pub by:     String,
+    pub by: String,
 }
-fn default_top_limit() -> usize { 20 }
-fn default_top_by()    -> String { "subs".into() }
+fn default_top_limit() -> usize {
+    20
+}
+fn default_top_by() -> String {
+    "subs".into()
+}
 
 pub async fn top_channels(
     Query(q): Query<TopChannelsQuery>,
@@ -549,7 +577,9 @@ pub async fn top_channels(
         "activity" | "messages" => TopBy::Activity,
         _ => TopBy::Subscribers,
     };
-    let rows = state.channels.top_channels(q.app_id.as_deref(), q.limit.min(200), by);
+    let rows = state
+        .channels
+        .top_channels(q.app_id.as_deref(), q.limit.min(200), by);
     Json(json!({ "channels": rows }))
 }
 
@@ -558,19 +588,23 @@ pub async fn top_channels(
 #[derive(Deserialize)]
 pub struct ConnectionsQuery {
     #[serde(default = "default_conn_limit")]
-    pub limit:  usize,
+    pub limit: usize,
     #[serde(default)]
     pub offset: usize,
     pub app_id: Option<String>,
 }
-fn default_conn_limit() -> usize { 50 }
+fn default_conn_limit() -> usize {
+    50
+}
 
 pub async fn connections(
     Query(q): Query<ConnectionsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Json<Value> {
     let limit = q.limit.min(500);
-    let rows = state.conn_registry.list(q.app_id.as_deref(), limit, q.offset);
+    let rows = state
+        .conn_registry
+        .list(q.app_id.as_deref(), limit, q.offset);
     Json(json!({
         "connections": rows,
         "total":       state.conn_registry.count(),
@@ -585,13 +619,15 @@ pub struct ThroughputQuery {
     #[serde(default = "default_window")]
     pub window: String,
 }
-fn default_window() -> String { "1m".into() }
+fn default_window() -> String {
+    "1m".into()
+}
 
 pub async fn throughput(
     Query(q): Query<ThroughputQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Json<Value> {
-    let window = ThroughputWindow::from_str(&q.window).unwrap_or(ThroughputWindow::Sec);
+    let window: ThroughputWindow = q.window.parse().unwrap_or(ThroughputWindow::Sec);
     let buckets = state.throughput.snapshot(window);
     Json(json!({
         "window":  q.window,
@@ -604,10 +640,15 @@ fn humanize_secs(s: u64) -> String {
     let h = (s % 86_400) / 3_600;
     let m = (s % 3_600) / 60;
     let sec = s % 60;
-    if d > 0 { format!("{d}d {h}h {m}m") }
-    else if h > 0 { format!("{h}h {m}m") }
-    else if m > 0 { format!("{m}m {sec}s") }
-    else { format!("{sec}s") }
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {sec}s")
+    } else {
+        format!("{sec}s")
+    }
 }
 
 // ── GET /dashboard/api/stream (SSE) ──────────────────────────────────────────
@@ -635,9 +676,9 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
         .into_iter()
         .map(|app| AppSnap {
             connections: state.connections.count(&app.id),
-            channels:    state.channels.app_channels(&app.id).len(),
-            enabled:     app.enabled,
-            id:          app.id,
+            channels: state.channels.app_channels(&app.id).len(),
+            enabled: app.enabled,
+            id: app.id,
         })
         .collect();
 
@@ -645,21 +686,31 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
     let total_channels: usize = apps.iter().map(|a| a.channels).sum();
 
     MetricsSnapshot {
-        timestamp:         Utc::now().to_rfc3339(),
+        timestamp: Utc::now().to_rfc3339(),
         total_connections,
         total_channels,
         apps,
         counters: Counters {
-            messages_published:   metric_sum(&families, "pusher_messages_published_total"),
-            messages_delivered:   metric_sum(&families, "pusher_messages_delivered_total"),
-            messages_dropped:     metric_sum(&families, "pusher_messages_dropped_total"),
-            auth_failures:        metric_sum(&families, "pusher_auth_failures_total"),
-            rate_limit_hits:      metric_sum(&families, "pusher_rate_limit_hits_total"),
+            messages_published: metric_sum(&families, "pusher_messages_published_total"),
+            messages_delivered: metric_sum(&families, "pusher_messages_delivered_total"),
+            messages_dropped: metric_sum(&families, "pusher_messages_dropped_total"),
+            auth_failures: metric_sum(&families, "pusher_auth_failures_total"),
+            rate_limit_hits: metric_sum(&families, "pusher_rate_limit_hits_total"),
             connections_rejected: metric_sum(&families, "pusher_connections_rejected_total"),
-            connections_shed:     metric_sum(&families, "pusher_connections_shed_total"),
-            webhook_success:      metric_sum_label(&families, "pusher_webhook_deliveries_total", "status", "success"),
-            webhook_failed:       metric_sum_label(&families, "pusher_webhook_deliveries_total", "status", "failed"),
-            webhook_overflows:    metric_sum(&families, "pusher_webhook_queue_overflows_total"),
+            connections_shed: metric_sum(&families, "pusher_connections_shed_total"),
+            webhook_success: metric_sum_label(
+                &families,
+                "pusher_webhook_deliveries_total",
+                "status",
+                "success",
+            ),
+            webhook_failed: metric_sum_label(
+                &families,
+                "pusher_webhook_deliveries_total",
+                "status",
+                "failed",
+            ),
+            webhook_overflows: metric_sum(&families, "pusher_webhook_queue_overflows_total"),
         },
     }
 }
@@ -688,7 +739,11 @@ fn metric_sum_label(families: &[MetricFamily], name: &str, label: &str, value: &
 }
 
 fn metric_value(m: &prometheus::proto::Metric) -> f64 {
-    if m.has_counter() { m.get_counter().get_value() }
-    else if m.has_gauge() { m.get_gauge().get_value() }
-    else { 0.0 }
+    if m.has_counter() {
+        m.get_counter().get_value()
+    } else if m.has_gauge() {
+        m.get_gauge().get_value()
+    } else {
+        0.0
+    }
 }

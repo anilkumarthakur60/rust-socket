@@ -9,19 +9,22 @@ use std::sync::Arc;
 /// with no lifetime coupling to the map.
 #[derive(Clone)]
 pub struct AppRegistry {
-    by_id:  Arc<DashMap<String, AppConfig>>,
+    by_id: Arc<DashMap<String, AppConfig>>,
     by_key: Arc<DashMap<String, AppConfig>>,
 }
 
 impl AppRegistry {
     pub fn new(apps: Vec<AppConfig>) -> Self {
-        let by_id  = DashMap::new();
+        let by_id = DashMap::new();
         let by_key = DashMap::new();
         for app in apps {
             by_id.insert(app.id.clone(), app.clone());
             by_key.insert(app.key.clone(), app);
         }
-        Self { by_id: Arc::new(by_id), by_key: Arc::new(by_key) }
+        Self {
+            by_id: Arc::new(by_id),
+            by_key: Arc::new(by_key),
+        }
     }
 
     pub fn get_by_id(&self, app_id: &str) -> Option<AppConfig> {
@@ -71,20 +74,36 @@ impl AppRegistry {
             return false;
         };
         let app = by_id_entry.value_mut();
-        if let Some(v) = patch.enabled                { app.enabled = v; }
-        if let Some(v) = patch.max_connections         { app.max_connections = v; }
-        if let Some(v) = patch.enable_client_messages  { app.enable_client_messages = v; }
-        if let Some(ref v) = patch.webhooks            { app.webhooks = v.clone(); }
+        if let Some(v) = patch.enabled {
+            app.enabled = v;
+        }
+        if let Some(v) = patch.max_connections {
+            app.max_connections = v;
+        }
+        if let Some(v) = patch.enable_client_messages {
+            app.enable_client_messages = v;
+        }
+        if let Some(ref v) = patch.webhooks {
+            app.webhooks = v.clone();
+        }
 
         // Mirror changes into the by_key index.
         let key = app.key.clone();
         drop(by_id_entry);
         if let Some(mut by_key_entry) = self.by_key.get_mut(&key) {
             let app = by_key_entry.value_mut();
-            if let Some(v) = patch.enabled                { app.enabled = v; }
-            if let Some(v) = patch.max_connections         { app.max_connections = v; }
-            if let Some(v) = patch.enable_client_messages  { app.enable_client_messages = v; }
-            if let Some(ref v) = patch.webhooks            { app.webhooks = v.clone(); }
+            if let Some(v) = patch.enabled {
+                app.enabled = v;
+            }
+            if let Some(v) = patch.max_connections {
+                app.max_connections = v;
+            }
+            if let Some(v) = patch.enable_client_messages {
+                app.enable_client_messages = v;
+            }
+            if let Some(ref v) = patch.webhooks {
+                app.webhooks = v.clone();
+            }
         }
         true
     }
@@ -94,8 +113,8 @@ impl AppRegistry {
 /// All fields are optional — only `Some` values are applied.
 #[derive(Debug, Clone, Default)]
 pub struct AppPatch {
-    pub enabled:               Option<bool>,
-    pub max_connections:       Option<usize>,
+    pub enabled: Option<bool>,
+    pub max_connections: Option<usize>,
     pub enable_client_messages: Option<bool>,
-    pub webhooks:              Option<Vec<crate::config::WebhookConfig>>,
+    pub webhooks: Option<Vec<crate::config::WebhookConfig>>,
 }
