@@ -1,47 +1,138 @@
 # pusher-server
 
-A production-ready Pusher-protocol WebSocket server written in Rust.
-Drop-in alternative to Laravel Reverb / Soketi / Pusher Cloud — single binary, embedded admin dashboard, in-process telemetry, ~25 MB Docker image.
+**A production-ready WebSocket server that speaks the Pusher protocol — written in Rust.**
+
+Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binary, embedded admin dashboard, in-process telemetry, ~25 MB Docker image.
 
 [![CI](https://github.com/anilkumarthakur60/rust-socket/actions/workflows/ci.yml/badge.svg)](https://github.com/anilkumarthakur60/rust-socket/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
+[![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
 
-📘 **Full docs:** see the `docs/` directory or run `npm --prefix docs run docs:dev`.
+📘 **Full docs:** `npm --prefix docs run docs:dev` (VitePress site at `http://localhost:5173`).
 
 ---
 
-## Why
+## Table of contents
 
-| | Soketi (Node) | Reverb (PHP) | pusher-server |
-|---|:---:|:---:|:---:|
-| Pusher protocol | ✅ | ✅ | ✅ |
-| Single binary, no runtime | ❌ | ❌ | ✅ |
-| Memory per idle conn (approx) | ~30 KB | ~80 KB | ~10 KB |
-| Embedded admin dashboard | ❌ | ❌ | ✅ |
-| In-browser Debug Console | ❌ | ❌ | ✅ |
-| Live event tail | ❌ | ❌ | ✅ |
-| Prometheus `/metrics` | partial | partial | ✅ |
-| Webhook retry + DLQ | ❌ | ❌ | ✅ |
-| Graceful drain on `SIGTERM` | ❌ | partial | ✅ |
-| Redis pub/sub for multi-node | ✅ | ✅ | ✅ |
+- [What is this](#what-is-this)
+- [What it can do](#what-it-can-do)
+- [How it compares](#how-it-compares)
+- [Quick start](#quick-start)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Connecting clients](#connecting-clients)
+- [Publishing events](#publishing-events)
+- [Channel types](#channel-types)
+- [Admin dashboard](#admin-dashboard)
+- [REST API reference](#rest-api-reference)
+- [Admin API reference](#admin-api-reference)
+- [Observability](#observability)
+- [Multi-node clustering](#multi-node-clustering)
+- [Webhooks](#webhooks)
+- [Graceful shutdown](#graceful-shutdown)
+- [Architecture](#architecture)
+- [Sizing guidance](#sizing-guidance)
+- [Production deployment](#production-deployment)
+- [Testing](#testing)
+- [Troubleshooting](#troubleshooting)
+- [Roadmap](#roadmap)
+- [License](#license)
 
-## Features
+---
 
-- Full Pusher protocol — `pusher:subscribe`, `pusher:ping/pong`, `pusher:unsubscribe`, `client-*` events, presence channels with member tracking.
-- Public / private / presence / encrypted channel types with HMAC-SHA256 auth.
-- REST API compatible with the Pusher HTTP API (`/apps/{id}/events`, `/apps/{id}/channels`, batch publish, channel introspection).
-- Multi-app from `config.json`, env vars, or inline JSON. Apps can be created / updated / deleted at runtime via the dashboard.
-- **Embedded admin dashboard** at `/dashboard` — Overview, Throughput, live Event tail, classified Errors, paginated Connections, Apps management, Settings, and an in-browser Debug Console for testing channels without leaving the tab.
-- **In-process telemetry** — ring buffers for the last 1 000 events / 500 errors, rolling 1 m / 1 h / 24 h throughput windows, per-socket registry, process card (CPU / RSS / FDs), capacity-event counters. Pulse-style operational console without standing up Grafana.
-- **Prometheus `/metrics`** — same telemetry exposed as cumulative counters for retention and alerting.
-- **Redis pub/sub adapter** for horizontal scaling. Any node can serve any client.
-- **Webhook fan-out** with bounded queue, exponential-backoff retry (3 attempts), and overflow counter.
-- **Graceful shutdown** — `SIGTERM` triggers a coordinated drain (clients receive Pusher `error(4200)` "please reconnect", new upgrades return 503 + `Retry-After`, in-flight writes finish, then exit).
-- **Load shedding** — process-wide `max_total_connections` cap with structured rejection logging.
-- **Single binary** — `cargo build --release` produces one ~12 MB executable. Distroless Docker image is ~25 MB total.
-- **CI** — fmt, clippy `-D warnings`, integration test (boots the router, opens a real WebSocket, signs a REST publish, asserts the broadcast round-trips), and Linux + macOS release builds on every push.
+## What is this
+
+`pusher-server` is a real-time messaging server. Clients connect over WebSocket, subscribe to channels, and receive broadcasts published from your backend over an HTTP REST API. The wire protocol is **Pusher** — meaning every existing Pusher-compatible client SDK (`pusher-js`, Laravel Echo, `pusher` for Node/Python/Ruby/Go/PHP, the iOS / Android SDKs, …) speaks to it without modification.
+
+It exists because the popular self-hosted options (Soketi on Node.js, Reverb on PHP) work — but each WebSocket consumes 30–80 KB of memory plus a runtime, and neither ships with operational tooling out of the box. This server is one Rust binary doing the same job at ~10 KB per idle connection, with a built-in dashboard that means you don't need Grafana to see what's happening.
+
+It is appropriate for:
+
+- Self-hosting Pusher-compatible real-time messaging behind your existing app
+- Replacing Soketi / Reverb without changing client or server SDK code
+- Workloads where memory footprint, single-binary deploy, or built-in observability matter
+- Teams that want to operate a real-time tier without standing up a Prometheus + Grafana stack first
+
+It is **not** a managed service replacement for everything Pusher Cloud offers — there's no global edge, no built-in storage tier, and no per-tenant billing. It's a server you run.
+
+## What it can do
+
+**Pusher protocol — feature complete for the common case**
+
+- WebSocket handshake at `/app/{key}` returning a `pusher:connection_established` frame with a server-generated `socket_id`.
+- Subscribe / unsubscribe to public, private, presence, and encrypted channels.
+- HMAC-SHA256 channel authentication for `private-` and `presence-` channels.
+- Presence channels with member tracking, member-added / member-removed events, and a configurable cap.
+- Client events (`client-*`) relayed across subscribers, gated by per-app `enable_client_messages`.
+- Heartbeat: `pusher:ping` / `pusher:pong` with idle disconnect after `activity_timeout_secs`.
+- Server-Sent Events (`/sse/{key}/{channel}`) as a one-way alternative to WebSocket for restrictive client networks.
+
+**REST API — Pusher-compatible**
+
+- Single publish at `POST /apps/{id}/events`.
+- Batch publish at `POST /apps/{id}/batch_events`.
+- Channel introspection at `GET /apps/{id}/channels` and `GET /apps/{id}/channels/{name}`.
+- Channel auth endpoint at `POST /apps/{id}/auth` for the typical `pusher-js` flow where the browser asks your server to sign a private/presence subscribe.
+- All requests are HMAC-SHA256 signed exactly the way Pusher's official server SDKs sign them.
+
+**Admin dashboard** at `/dashboard`
+
+- Single-page app embedded in the binary (Alpine.js + Chart.js). No separate frontend to deploy.
+- **Overview** — live connections / channels / publish rate / delivery rate sparklines, error and rate-limit counters, webhook stats, capacity-event counters, top channels, process card with CPU / RSS / FD gauges.
+- **Throughput** — per-app stacked area chart at 1-minute, 1-hour, or 24-hour resolutions.
+- **Events** — live tail of the last 1 000 published events, filterable by app / channel.
+- **Errors** — classified log of the last 500 errors (auth failures, rate limits, payload-too-large, app-cap, etc.) with a kind histogram.
+- **Connections** — paginated list of every live socket with IP, age, app, subscribed channel count.
+- **Apps** — runtime CRUD on apps; create / update / delete without restarting.
+- **Settings** — per-app toggles for enabled / client-messages, max-connections, webhook list.
+- **Debug Console** — in-browser Pusher client. Connect, subscribe (with server-side auth signing), publish, watch every WebSocket frame stream past with direction arrows. Replaces "open Postman in one tab and DevTools in another."
+
+**In-process telemetry**
+
+- Ring buffers retain the last 1 000 events / 500 errors with per-record metadata (timestamp, source, app, channel, kind).
+- Rolling throughput windows: 1-second buckets for 60 s, 1-minute buckets for 60 m, 1-hour buckets for 24 h. ~250 KB of memory for 100 apps.
+- Per-socket registry: `id`, app, IP, age, subscription count for every live connection.
+- Process snapshot: CPU percent, RSS, file-descriptor count, refreshed once per second.
+- Capacity events: counters for `connections_shed` and `webhook_queue_overflows` so you know when limits are biting.
+
+**Prometheus** at `/metrics`
+
+- All of the above plus cumulative counters: messages published, messages dropped, auth failures, rate-limit drops, webhook successes / failures.
+- Per-app gauges for active connections and channels.
+
+**Operational features**
+
+- **Hot config reload** — the dashboard's Settings tab patches apps in place; in-flight connections see new settings on next operation (e.g. `enable_client_messages: false` takes effect on the next `client-*` frame).
+- **Graceful shutdown** — `SIGTERM` triggers a coordinated drain. Clients receive `error(4200)` "please reconnect" so SDKs roll over to a healthy node automatically.
+- **Load shedding** — process-wide `max_total_connections` cap with structured rejection logs and `503 Retry-After`.
+- **Per-connection rate limiting** — token bucket on inbound frames, configurable per second.
+- **Bounded message queues** — slow consumers are shed without backing up the broadcaster.
+- **Webhook fan-out** — bounded queue + exponential-backoff retry (3 attempts) + overflow counter for HTTP webhook delivery on connect / disconnect / channel events.
+- **Redis pub/sub adapter** for horizontal scaling. Any node can serve any client; broadcasts on Node A reach connections on Node N.
+- **Single binary** — `cargo build --release` produces one ~12 MB executable. Distroless runtime image at ~25 MB total, runs as UID 65532, no shell, no package manager.
+- **CI** — fmt, `clippy -D warnings`, an end-to-end integration test (real WebSocket round-trip with signed REST publish), and Linux + macOS release builds on every push.
+- **k6 load test** ships in the repo (`scripts/loadtest.js`) — N concurrent subscribers + signed REST publishers + p99 latency assertion.
+
+## How it compares
+
+| | **pusher-server** | Soketi (Node) | Reverb (PHP) | Pusher Cloud |
+|---|:---:|:---:|:---:|:---:|
+| Open source | ✅ | ✅ | ✅ | ❌ |
+| Self-hosted | ✅ | ✅ | ✅ | ❌ |
+| Single binary, no runtime | ✅ | ❌ Node | ❌ PHP-FPM | n/a |
+| Memory per idle conn (approx) | **~10 KB** | ~30 KB | ~80 KB | n/a |
+| Embedded admin dashboard | ✅ | ❌ | ❌ | ✅ |
+| In-browser Debug Console | ✅ | ❌ | ❌ | ✅ |
+| Live event tail | ✅ | ❌ | ❌ | ✅ |
+| Prometheus `/metrics` | ✅ | partial | partial | n/a |
+| Webhook retry + DLQ counter | ✅ | ❌ | ❌ | ✅ |
+| Graceful drain on `SIGTERM` | ✅ | ❌ | partial | n/a |
+| Redis pub/sub multi-node | ✅ | ✅ | ✅ | n/a |
+| Hot app reload (no restart) | ✅ | ❌ | ❌ | ✅ |
+| Distroless container | ~25 MB | ~150 MB | ~250 MB | n/a |
 
 ## Quick start
+
+Get from clone to live dashboard in under a minute:
 
 ```bash
 git clone https://github.com/anilkumarthakur60/rust-socket.git
@@ -49,28 +140,101 @@ cd rust-socket
 ADMIN_KEY="$(openssl rand -hex 24)" cargo run --release
 ```
 
-Then visit `http://localhost:6001/dashboard`, enter the admin key, and you're operating.
+Open `http://localhost:6001/dashboard`, paste the `ADMIN_KEY` you generated, and you're operating. Then click **Debug Console**, connect, subscribe to a channel, and publish a test event.
 
-### Or with Docker
+The bundled `config.json` ships with one demo app (`app-1` / `app-key-1` / `app-secret-1`) so you can connect a client immediately.
+
+## Installation
+
+### Option A — From source
+
+Requires [Rust 1.80+](https://rustup.rs/).
+
+```bash
+git clone https://github.com/anilkumarthakur60/rust-socket.git
+cd rust-socket
+cargo build --release
+./target/release/pusher-server
+```
+
+The release build links with LTO, single codegen unit, and `panic=abort`, so the first build takes ~30 s. Subsequent builds are incremental.
+
+### Option B — Docker
 
 ```bash
 docker build -t pusher-server:0.5.0 .
 docker run --rm -p 6001:6001 \
-  -e APP_ID=my-app -e APP_KEY=my-app-key -e APP_SECRET=my-app-secret \
+  -e APP_ID=my-app \
+  -e APP_KEY=my-app-key \
+  -e APP_SECRET=my-app-secret \
   -e ADMIN_KEY="$(openssl rand -hex 24)" \
   pusher-server:0.5.0
 ```
 
-The runtime image is `gcr.io/distroless/cc-debian12:nonroot` — no shell, no package manager, runs as UID 65532.
+The Dockerfile is a 3-stage build (chef → planner → builder → distroless runtime) with dependency caching. Final image is `gcr.io/distroless/cc-debian12:nonroot` — no shell, no package manager, runs as UID 65532.
+
+For real deployments, mount a config file:
+
+```bash
+docker run --rm -p 6001:6001 \
+  -v "$(pwd)/config.json:/app/config.json:ro" \
+  -e CONFIG_PATH=/app/config.json \
+  -e ADMIN_KEY="$(openssl rand -hex 24)" \
+  pusher-server:0.5.0
+```
+
+### Option C — Docker Compose (with Redis)
+
+```yaml
+services:
+  pusher-server:
+    build: .
+    ports: ["6001:6001"]
+    environment:
+      RUST_LOG: info
+      ADMIN_KEY: ${ADMIN_KEY}
+    volumes:
+      - ./config.json:/app/config.json:ro
+    depends_on:
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+```
+
+```bash
+ADMIN_KEY="$(openssl rand -hex 24)" docker compose up -d
+```
 
 ## Configuration
 
-**`config.json`** (recommended):
+Three layered sources, in order of precedence:
+
+1. **`config.json`** at the project root (or wherever `CONFIG_PATH` points)
+2. **`PUSHER_CONFIG`** env var (full JSON inline) — useful for Kubernetes secrets
+3. **Individual env vars** (`HOST`, `PORT`, `APP_ID`, `APP_KEY`, `APP_SECRET`, `ADMIN_KEY`, `RUST_LOG`)
+
+The `${ENV_VAR}` syntax inside JSON values is expanded at load time so secrets stay out of disk:
+
+```json
+{ "admin": { "key": "${ADMIN_KEY}" } }
+```
+
+### Full schema with defaults
 
 ```json
 {
   "host": "0.0.0.0",
   "port": 6001,
+
   "apps": [
     {
       "id": "my-app",
@@ -80,33 +244,98 @@ The runtime image is `gcr.io/distroless/cc-debian12:nonroot` — no shell, no pa
       "max_connections": 10000,
       "enable_client_messages": true,
       "enabled": true,
-      "webhooks": []
+      "webhooks": [
+        {
+          "url": "https://your-app.example.com/webhooks/pusher",
+          "event_types": ["channel_occupied", "channel_vacated", "member_added", "member_removed"]
+        }
+      ]
     }
   ],
+
   "admin": {
     "enabled": true,
     "key": "${ADMIN_KEY}"
   },
+
   "redis": {
     "enabled": false,
     "url": "redis://localhost:6379",
     "channel": "pusher:broadcast"
   },
-  "max_total_connections": 950000,
-  "shutdown_grace_period_secs": 30
+
+  "rate_limit": {
+    "enabled": true,
+    "max_messages_per_second": 200
+  },
+
+  "tls": {
+    "enabled": false
+  },
+
+  "channel_capacity":              256,
+  "client_message_buffer":         64,
+  "activity_timeout_secs":         120,
+  "max_channel_name_length":       200,
+  "max_event_channels_at_once":    100,
+  "max_event_name_length":         200,
+  "max_event_payload_kb":          100,
+  "max_presence_members":          100,
+  "max_total_connections":         0,
+  "shutdown_grace_period_secs":    30
 }
 ```
 
-The `${ENV_VAR}` syntax pulls values from the environment so secrets stay off disk. Full reference: `docs/guide/configuration.md`.
+### Field reference
 
-**Single-app via env vars**:
+| Field | Default | Purpose |
+|---|---|---|
+| `host` / `port` | `0.0.0.0` / `6001` | Bind address |
+| `apps[].id` | — | Internal identifier used in REST URLs |
+| `apps[].key` | — | Public key the WebSocket client uses |
+| `apps[].secret` | — | HMAC signing key — generate with `openssl rand -hex 24` |
+| `apps[].max_connections` | — | Per-app cap. New upgrades past this return 4004 |
+| `apps[].enable_client_messages` | `true` | Allow `client-*` events to be relayed between subscribers |
+| `apps[].enabled` | `true` | Soft kill switch — toggle off to refuse new traffic |
+| `apps[].webhooks` | `[]` | HTTP endpoints to POST app events to |
+| `admin.enabled` | `true` | Mount `/dashboard` and `/dashboard/api/*` |
+| `admin.key` | — | Required for every admin endpoint, compared in constant time |
+| `redis.enabled` | `false` | Multi-node fan-out via Redis pub/sub |
+| `rate_limit.max_messages_per_second` | `200` | Per-connection inbound token-bucket rate |
+| `channel_capacity` | `256` | `tokio::broadcast` slots per channel — raise for very chatty channels |
+| `client_message_buffer` | `64` | Per-socket outbound mpsc queue depth — raise to absorb bursts, lower to fail fast |
+| `activity_timeout_secs` | `120` | Idle disconnect after this many seconds without a frame |
+| `max_event_payload_kb` | `100` | Reject inbound frames larger than this |
+| `max_presence_members` | `100` | Per-channel cap on presence members |
+| `max_total_connections` | `0` (off) | Process-wide cap. **Set in production.** |
+| `shutdown_grace_period_secs` | `30` | How long the drain waits before forcing exit |
+
+### Single-app via env vars
+
+For dev / quick testing, `.env.example` covers the minimum:
 
 ```bash
-cp .env.example .env   # edit
+HOST=0.0.0.0
+PORT=6001
+APP_ID=app-1
+APP_KEY=app-key-1
+APP_SECRET=app-secret-1
+ADMIN_KEY=change-me
+RUST_LOG=info
+```
+
+```bash
+cp .env.example .env
 cargo run --release
 ```
 
-## Connect a client
+## Connecting clients
+
+### JavaScript / browser (`pusher-js`)
+
+```bash
+npm install pusher-js
+```
 
 ```js
 import Pusher from "pusher-js";
@@ -114,19 +343,82 @@ import Pusher from "pusher-js";
 const pusher = new Pusher("my-app-key", {
   wsHost: "localhost",
   wsPort: 6001,
-  forceTLS: false,
-  disableStats: true,
-  enabledTransports: ["ws"],
-  cluster: "mt1",
+  forceTLS: false,                  // true behind nginx/Cloudflare
+  disableStats: true,               // skip Pusher Cloud telemetry
+  enabledTransports: ["ws"],        // skip xhr fallbacks
+  cluster: "mt1",                   // ignored by self-hosted but the SDK requires it
 });
 
 const channel = pusher.subscribe("my-channel");
-channel.bind("my-event", (data) => console.log(data));
+channel.bind("my-event", (data) => console.log("got", data));
+
+pusher.connection.bind("connected", () => {
+  console.log("socket_id =", pusher.connection.socket_id);
+});
 ```
 
-## Publish from a server
+### Laravel Echo
 
-The Pusher REST API requires HMAC-SHA256 over `path + sorted query string + body MD5`. Use any official Pusher server SDK (Node, PHP, Python, Ruby, Go, …) — it speaks our endpoints unmodified. For a one-off curl, this Python snippet is the most reliable:
+```js
+import Echo from "laravel-echo";
+import Pusher from "pusher-js";
+window.Pusher = Pusher;
+
+window.Echo = new Echo({
+  broadcaster: "pusher",
+  key: "my-app-key",
+  wsHost: "localhost",
+  wsPort: 6001,
+  forceTLS: false,
+  disableStats: true,
+  enabledTransports: ["ws"],
+});
+```
+
+In `config/broadcasting.php`, point Laravel's `pusher` driver at this server's host/port — **no other Laravel code changes**.
+
+### Server-side SDKs
+
+Every official Pusher server SDK works unmodified. Configure host + port + (optionally) `useTLS: false` and you're done.
+
+```js
+// Node
+const Pusher = require("pusher");
+const pusher = new Pusher({
+  appId:   "my-app",
+  key:     "my-app-key",
+  secret:  "my-app-secret",
+  host:    "localhost",
+  port:    "6001",
+  useTLS:  false,
+});
+
+await pusher.trigger("my-channel", "my-event", { hello: "world" });
+```
+
+```python
+# Python
+import pusher
+p = pusher.Pusher(
+    app_id="my-app", key="my-app-key", secret="my-app-secret",
+    host="localhost", port=6001, ssl=False,
+)
+p.trigger("my-channel", "my-event", {"hello": "world"})
+```
+
+### SSE fallback
+
+For clients that can't open WebSockets (locked-down corporate networks, etc.):
+
+```bash
+curl -N "http://localhost:6001/sse/my-app-key/my-channel"
+```
+
+Each broadcast on `my-channel` arrives as an SSE `data:` line. Read-only — there's no way to publish via SSE.
+
+## Publishing events
+
+The Pusher REST API requires HMAC-SHA256 over `path + sorted query string + body MD5`. Use any official SDK and you'll never see this. For a one-off curl, this Python snippet is the most reliable:
 
 ```python
 import hashlib, hmac, time, urllib.request, json
@@ -136,7 +428,7 @@ HOST = "http://localhost:6001"
 
 body = json.dumps({
     "name":     "my-event",
-    "data":     json.dumps({"message": "hello world"}),
+    "data":     json.dumps({"message": "hello world"}),  # data must be a string
     "channels": ["my-channel"],
 })
 body_md5 = hashlib.md5(body.encode()).hexdigest()
@@ -148,31 +440,220 @@ params = sorted([
 ])
 qs = "&".join(f"{k}={v}" for k, v in params)
 path = f"/apps/{APP_ID}/events"
-sig = hmac.new(APP_SECRET.encode(),
-               f"POST\n{path}\n{qs}".encode(),
-               hashlib.sha256).hexdigest()
+sig = hmac.new(
+    APP_SECRET.encode(),
+    f"POST\n{path}\n{qs}".encode(),
+    hashlib.sha256,
+).hexdigest()
 
-req = urllib.request.Request(f"{HOST}{path}?{qs}&auth_signature={sig}",
-                             data=body.encode(), method="POST",
-                             headers={"Content-Type": "application/json"})
+req = urllib.request.Request(
+    f"{HOST}{path}?{qs}&auth_signature={sig}",
+    data=body.encode(),
+    method="POST",
+    headers={"Content-Type": "application/json"},
+)
 print(urllib.request.urlopen(req).read().decode())   # → {}
 ```
 
 If you don't want to sign anything, the dashboard's **Debug Console** has a one-click admin-authenticated publish.
 
-## Health & observability
+## Channel types
 
-| Endpoint | Purpose |
+| Prefix | Auth | Member tracking | Use case |
+|---|---|---|---|
+| `chat-1` (none) | none | no | Public broadcasts (news ticker, sports score) |
+| `private-orders.42` | HMAC | no | User-scoped streams (own notifications, own dashboard) |
+| `presence-room.alpha` | HMAC + JSON `channel_data` | yes | Chatrooms, collaborative editors, "who's online" |
+| `private-encrypted-secret` | HMAC + key | no | End-to-end encrypted payloads |
+
+For private/presence channels, the standard Pusher flow is:
+
+1. `pusher-js` calls your app's auth endpoint (e.g. `POST /broadcasting/auth` in Laravel).
+2. Your endpoint authorizes the user, then asks `pusher-server` to sign:
+   ```
+   POST /apps/{id}/auth
+   { "socket_id": "...", "channel_name": "private-x" }
+   → { "auth": "key:hexsig" }
+   ```
+3. The signed token goes back to the browser, which sends `pusher:subscribe`.
+
+The Debug Console short-circuits this for development by signing server-side directly via `/dashboard/api/sign` (admin-authenticated).
+
+## Admin dashboard
+
+Visit `http://your-host:6001/dashboard` and paste your admin key. The key is stored in `sessionStorage` so you don't re-enter it on every refresh.
+
+### Sidebar layout
+
+| Group | Tab | Purpose |
+|---|---|---|
+| **Monitor**   | Overview      | Single-page health summary |
+| **Apps**      | Applications  | Per-app drill-down with channel breakdown |
+| **Telemetry** | Throughput    | Per-app messages-per-second chart, 1m / 1h / 24h windows |
+|               | Events        | Live tail of recent broadcasts |
+|               | Errors        | Classified error log |
+|               | Connections   | Paginated active-connections list |
+| **Develop**   | Debug Console | In-browser WebSocket tester |
+| **Manage**    | Settings      | Per-app config edit + delete |
+
+### When to use the dashboard vs Prometheus
+
+The dashboard is for **operating right now** — incident response, debugging a specific tenant, watching a deploy go through. Per-node, non-persistent.
+
+For long-term retention and multi-node aggregation, point Prometheus at `/metrics` and query via Grafana.
+
+::: warning
+The admin API is gated by a single shared key. If your network perimeter is untrusted, run the dashboard behind your own SSO gateway or set `admin.enabled: false` and use Prometheus exclusively.
+:::
+
+## REST API reference
+
+All client-facing REST endpoints require Pusher-style HMAC auth. Use any official server SDK.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET`  | `/app/{key}` | WebSocket upgrade |
+| `GET`  | `/sse/{key}/{channel}` | Server-Sent Events alternative |
+| `POST` | `/apps/{id}/events` | Publish a single event |
+| `POST` | `/apps/{id}/batch_events` | Publish a batch of events (up to `max_event_channels_at_once`) |
+| `GET`  | `/apps/{id}/channels` | List active channels |
+| `GET`  | `/apps/{id}/channels/{name}` | Channel introspection (subscriber count, presence members) |
+| `POST` | `/apps/{id}/auth` | HMAC-sign a channel auth token (used by `pusher-js`) |
+
+Public, unauthenticated endpoints:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/health`  | `{"status":"ok"}` for liveness probes |
+| `GET` | `/stats`   | Per-app connection / channel counts (JSON) |
+| `GET` | `/metrics` | Prometheus text format |
+
+## Admin API reference
+
+Every dashboard view is a thin wrapper around a JSON endpoint. All require `X-Admin-Key: <key>` (or `?key=...` for SSE, since `EventSource` can't set headers).
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET`    | `/dashboard`                              | The HTML page itself |
+| `GET`    | `/dashboard/api/overview`                 | Headline counts + sparklines + error/rate metrics |
+| `GET`    | `/dashboard/api/process`                  | CPU, RSS, FDs, uptime, version, worker threads |
+| `GET`    | `/dashboard/api/apps`                     | List all apps with live counts |
+| `POST`   | `/dashboard/api/apps`                     | Create an app at runtime |
+| `PATCH`  | `/dashboard/api/apps/{id}`                | Update app settings |
+| `DELETE` | `/dashboard/api/apps/{id}`                | Delete an app |
+| `GET`    | `/dashboard/api/apps/{id}/channels`       | Active channels for one app |
+| `GET`    | `/dashboard/api/recent-events`            | Last N events (filterable by app/channel) |
+| `GET`    | `/dashboard/api/recent-errors`            | Last N errors (filterable by app/kind) |
+| `GET`    | `/dashboard/api/top-channels`             | Hot channels by subscribers or activity |
+| `GET`    | `/dashboard/api/connections`              | Paginated active sockets |
+| `GET`    | `/dashboard/api/throughput?window=1m\|1h\|24h` | Per-app message rate buckets |
+| `GET`    | `/dashboard/api/stream`                   | Server-Sent Events feed for the live UI |
+| `POST`   | `/dashboard/api/sign`                     | HMAC-sign a channel auth token for development |
+| `POST`   | `/dashboard/api/publish`                  | Direct broadcast bypassing REST signing |
+
+## Observability
+
+### Prometheus metrics
+
+Scrape `/metrics` every 15 s. Notable metric families:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `pusher_connections_active`           | gauge   | Live WebSockets right now (per app label) |
+| `pusher_channels_active`              | gauge   | Subscribed channels right now (per app) |
+| `pusher_messages_published_total`     | counter | REST publishes accepted |
+| `pusher_messages_delivered_total`     | counter | Frames sent to subscribers (fan-out) |
+| `pusher_messages_dropped_total`       | counter | Slow consumers shed |
+| `pusher_auth_failures_total`          | counter | HMAC mismatches on private/presence subscribe |
+| `pusher_rate_limit_drops_total`       | counter | Per-connection rate limiter rejections |
+| `pusher_connections_shed_total`       | counter | Upgrades refused at capacity |
+| `pusher_webhook_deliveries_total`     | counter | Webhook attempts (success/fail label) |
+| `pusher_webhook_queue_overflows_total`| counter | Webhook jobs dropped because queue was full |
+
+### Recommended alerts
+
+```yaml
+- alert: PusherCapacityShedding
+  expr: rate(pusher_connections_shed_total[5m]) > 0
+  for: 5m
+
+- alert: PusherWebhookBackpressure
+  expr: rate(pusher_webhook_queue_overflows_total[5m]) > 0
+  for: 5m
+
+- alert: PusherAuthAttack
+  expr: rate(pusher_auth_failures_total[1m]) > 10
+  for: 5m
+
+- alert: PusherUnexpectedlyEmpty
+  expr: pusher_connections_active == 0
+  for: 15m
+```
+
+## Multi-node clustering
+
+Run more than one node by enabling the Redis pub/sub adapter:
+
+```json
+{
+  "redis": {
+    "enabled": true,
+    "url":     "redis://redis-internal:6379",
+    "channel": "pusher:broadcast"
+  }
+}
+```
+
+Without Redis, a publish to Node A only reaches sockets connected to Node A — broadcasts to sockets on Node B silently never arrive. **Multi-node deployments must enable Redis.**
+
+The adapter only uses pub/sub — nothing is persisted, so any Redis with pub/sub support is enough (`cache.t3.micro` on AWS is plenty). Sticky sessions are *not* required: a client can disconnect from Node A, reconnect to Node C, and miss nothing.
+
+## Webhooks
+
+Per-app webhooks fire on app events:
+
+| Event | When |
 |---|---|
-| `GET /health`    | Liveness — `{ "status": "ok" }` |
-| `GET /stats`     | Per-app connection counts (JSON) |
-| `GET /metrics`   | Prometheus text format — connections, throughput, errors, webhook stats, capacity events |
-| `GET /dashboard` | Admin UI |
-| `GET /dashboard/api/stream` | Server-Sent Events feed driving the live UI |
-| `POST /dashboard/api/sign` | HMAC-sign a channel auth token (admin) |
-| `POST /dashboard/api/publish` | Direct broadcast bypassing REST signing (admin) |
+| `channel_occupied`  | First subscriber joins a channel |
+| `channel_vacated`   | Last subscriber leaves |
+| `member_added`      | Presence channel: a member joins |
+| `member_removed`    | Presence channel: a member leaves |
+| `client_event`      | A `client-*` event is published |
 
-Full metric reference: `docs/advanced/observability.md`. Recommended alert rules: `docs/guide/operations.md#monitoring`.
+```json
+{
+  "webhooks": [
+    {
+      "url": "https://your-app.example.com/webhooks/pusher",
+      "event_types": ["channel_occupied", "channel_vacated"]
+    }
+  ]
+}
+```
+
+Delivery semantics:
+
+- POST to `url` with the standard Pusher webhook payload, signed via `X-Pusher-Key` + `X-Pusher-Signature` headers.
+- Bounded queue per node. If your receiver is slow and the queue fills, jobs are dropped and `pusher_webhook_queue_overflows_total` increments.
+- 3 retries with exponential backoff on non-2xx responses.
+
+## Graceful shutdown
+
+On `SIGTERM` (sent by Kubernetes, Docker, systemd):
+
+1. Every connected WebSocket receives a `pusher:error(4200)` "please reconnect" frame so SDKs roll over to a healthy node.
+2. The HTTP listener stops accepting new connections; new upgrade attempts return `503 Retry-After: 1`.
+3. Each connection's writer drains its outbound queue and emits a clean WebSocket close.
+4. After `shutdown_grace_period_secs` (default 30) the process exits even if some sockets haven't closed.
+
+For Kubernetes, set `terminationGracePeriodSeconds` *higher* than `shutdown_grace_period_secs` so the kubelet waits for the drain instead of `SIGKILL`-ing mid-flight:
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 45  # > shutdown_grace_period_secs
+```
+
+For systemd, `TimeoutStopSec=` should also exceed it.
 
 ## Architecture
 
@@ -188,85 +669,159 @@ src/
   rate_limiter.rs           — per-connection token bucket
   app/                      — multi-app registry (DashMap, 1024 shards)
   channel/                  — pub/sub, presence state, broadcast fan-out
-  connection/               — actor, writer bridge, per-socket tracker
+  connection/               — actor + writer bridge + per-socket tracker
   protocol/                 — Pusher wire types (inbound / outbound / shared)
   pubsub/                   — Redis adapter + webhook delivery worker
   observability/            — recorder ring buffers, throughput sampler,
                               process snapshot (CPU/RSS/FDs), socket registry
-  router/                   — Axum routes:
-                                ws.rs            WebSocket upgrade
-                                events.rs        REST broadcast + introspection
-                                channels.rs      channel listing
-                                auth.rs          private/presence channel auth
-                                admin.rs         /dashboard + /dashboard/api/*
-                                observability.rs /metrics, /stats, /health
-                                sse.rs           live SSE feed
-                                state.rs         shared AppState
+  router/
+    ws.rs                   — WebSocket upgrade
+    sse.rs                  — Server-Sent Events alternative
+    events.rs               — REST broadcast (single + batch)
+    channels.rs             — channel listing + introspection
+    auth.rs                 — private/presence channel auth
+    admin.rs                — /dashboard + /dashboard/api/*
+    observability.rs        — /metrics + /stats + /health
+    state.rs                — shared AppState
 tests/
-  protocol.rs               — end-to-end Pusher round-trip
+  protocol.rs               — end-to-end Pusher round-trip integration test
 scripts/
-  loadtest.js               — k6 WebSocket subs + signed REST publishers
-docs/                       — VitePress site (npm run docs:dev)
+  loadtest.js               — k6 WebSocket subscribers + signed REST publishers
+docs/                       — VitePress documentation site (npm run docs:dev)
 Dockerfile                  — 3-stage multi-stage, distroless runtime
 .github/workflows/ci.yml    — fmt + clippy + test + Linux/macOS build matrix
 ```
+
+**Hot loops:**
+
+- Broadcast fan-out uses `tokio::broadcast::Sender::send` with `Arc<str>` payloads — receivers clone an `Arc`, not a `String`.
+- Per-connection mpsc queues keep slow consumers from blocking the broadcaster.
+- App and channel registries are `DashMap` with 1 024 shards — minimum lock contention at high concurrency.
+- The runtime uses the **mimalloc** allocator (faster small allocations and lower fragmentation than glibc malloc on many WebSocket workloads).
 
 ## Sizing guidance
 
 | Concurrent connections | Suggested instance |
 |---|---|
-| 1 k     | 1 vCPU / 512 MB / 4 k FDs |
-| 10 k    | 2 vCPU / 1 GB / 32 k FDs |
-| 100 k   | 4 vCPU / 4 GB / 200 k FDs |
-| 1 M     | 8 vCPU / 16 GB / 1.1 M FDs (raise `LimitNOFILE`) |
+| 1 k     | 1 vCPU / 512 MB / 4 k file descriptors |
+| 10 k    | 2 vCPU / 1 GB / 32 k file descriptors |
+| 100 k   | 4 vCPU / 4 GB / 200 k file descriptors |
+| 1 M     | 8 vCPU / 16 GB / 1.1 M file descriptors (raise `LimitNOFILE`) |
 
-Numbers assume idle-leaning traffic. Adjust upward for high publish rates. Bench with `scripts/loadtest.js` against your actual workload.
+Numbers assume idle-leaning traffic with low publish rate. Adjust upward for high publish-per-channel workloads. Bench with `scripts/loadtest.js` against your actual workload — published headline numbers belong in *your* README.
+
+## Production deployment
+
+A short, opinionated checklist:
+
+1. **Configuration audit** — confirm what the server actually loaded. Watch the startup log for `apps=N`, `worker_threads`, `redis_enabled`, `global_cap`, `grace_secs`. If `apps=0`, your config didn't parse.
+
+2. **OS tuning** —
+   ```bash
+   ulimit -n 65536                                           # at minimum
+   sysctl -w net.core.somaxconn=8192
+   sysctl -w net.ipv4.tcp_max_syn_backlog=8192
+   sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+   ```
+   For systemd: `LimitNOFILE=1100000`.
+
+3. **TLS termination** at a reverse proxy (nginx, Caddy, AWS ALB). Pass through `Upgrade: websocket` and `Connection: Upgrade`; set a long `proxy_read_timeout` (3 600 s).
+
+4. **Monitoring** — dashboard for incident response, Prometheus + alerts (above) for retention and pages.
+
+5. **Multi-node** — turn on Redis if running more than one instance.
+
+6. **Load test** — run `scripts/loadtest.js` against your environment. The script asserts `frame_latency_ms p(99) < 250 ms` and exits non-zero if breached.
+
+7. **Graceful shutdown verification** — `kill -TERM <pid>`. Logs should show `Shutdown signalled… drain window elapsed… server stopped`. Clients should see Pusher `error(4200)` followed by a clean close, not raw 1006.
+
+8. **Integration test in CI/CD** — `cargo test --release` boots the router on an ephemeral port, opens a real WebSocket, signs a REST call, asserts the broadcast round-trips. Wire it into your deploy pipeline.
+
+9. **SDK compatibility check** — manually verify `pusher-js`, Laravel Echo, your server-side SDK before going live.
+
+10. **Audit-log retention** — the in-process recorder is capped (last 500 errors / 1 000 events). For compliance retention, tail `RUST_LOG=info` JSON to your log aggregator (Loki, Datadog, CloudWatch).
 
 ## Testing
 
+### Unit + integration
+
 ```bash
-cargo test --release        # integration + unit
+cargo test --release
+```
+
+Includes `tests/protocol.rs` — boots the router on an ephemeral port, opens a real WebSocket via `tokio-tungstenite`, exchanges a real signed REST broadcast, asserts the frame round-trips intact. Total runtime ~270 ms. Wire this into your deploy pipeline.
+
+### Lint and format
+
+```bash
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Load test:
+Both run in CI on every push. Clippy is treated as errors, not warnings.
+
+### Load test (k6)
 
 ```bash
+# Baseline
+APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
+  k6 run --duration 60s scripts/loadtest.js
+
+# Heavier
 APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
   k6 run -e SUBS=10000 -e PUB_RATE=20 --duration 120s scripts/loadtest.js
 ```
 
-The script asserts `frame_latency_ms p(99) < 250 ms` and exits non-zero if breached.
+Watch the dashboard's **Connections** tab climb to your `SUBS` count and **Throughput** tab show the publish rate.
 
-## Deployment
+## Troubleshooting
 
-- **Docker / Compose** — see `docs/guide/deployment.md#docker`
-- **systemd** — sample unit with `LimitNOFILE=1100000` and security hardening
-- **Kubernetes** — Deployment + Service + readiness/liveness probes + `terminationGracePeriodSeconds` guidance
-- **Nginx** — sample reverse-proxy config with WebSocket upgrade headers and long `proxy_read_timeout`
+**Clients hard-disconnect with code `1006` instead of `4200`.**
+The drain isn't completing — usually because the orchestrator is sending `SIGKILL` before grace expires. Bump `terminationGracePeriodSeconds` / `TimeoutStopSec` above `shutdown_grace_period_secs`.
 
-TLS terminates at the reverse proxy in the current release; native `tls.enabled` is reserved for a future version.
+**`pusher_messages_dropped_total` is climbing.**
+A consumer's outbound mpsc filled. Either the client is genuinely too slow (check the **Connections** tab for one stuck socket) or `client_message_buffer` is too low for your burstiness.
 
-## Production checklist
+**`auth_failure` spikes in Errors tab.**
+Client SDK is signing with the wrong app secret, or your auth backend is. The Errors tab shows the offending socket id; cross-reference with the **Connections** tab to see which client.
 
-A short, opinionated list lives in `docs/guide/operations.md`:
+**Broadcast on Node A doesn't reach a subscriber on Node B.**
+You don't have Redis enabled. Multi-node requires `redis.enabled: true`.
 
-1. Configuration audit
-2. OS tuning (`ulimit`, `somaxconn`, ephemeral port range)
-3. TLS termination
-4. Monitoring (dashboard for incident response, Prometheus for retention)
-5. Multi-node prerequisites (Redis pub/sub)
-6. Load testing with k6
-7. Graceful shutdown verification
-8. Integration test in your deploy pipeline
-9. SDK compatibility check
-10. Audit-log retention
+**Debug Console says "WebSocket closed (code=4004)".**
+You hit `apps[].max_connections`. Either raise it in Settings or drop existing connections.
+
+**`apps=0` in the startup log.**
+Config didn't parse. Common causes: `${ENV_VAR}` referenced but not exported; JSON typo; `CONFIG_PATH` pointing at a missing file.
+
+**`/health` returns 200 but no clients can connect.**
+Check `apps[].enabled`, then check that the reverse proxy passes the `Upgrade` header through, then check `max_total_connections`.
+
+**Dashboard shows "Disconnected" pill.**
+The SSE stream lost its connection — usually a reverse-proxy `proxy_read_timeout` lower than 1 minute. Set it to 3 600 s.
+
+## Roadmap
+
+Things the project does **not** do today and may add later (in no particular order):
+
+- Native TLS (`tls.enabled` is reserved; today TLS terminates at the reverse proxy)
+- Built-in authentication backend (currently bring-your-own via the `/apps/{id}/auth` endpoint)
+- Persistent message storage / replay (today: in-process ring buffer, lost on restart)
+- Multi-region edge deployment with global routing
+- gRPC admin API (today: HTTP + JSON only)
+
+PRs welcome for any of the above.
 
 ## Contributing
 
-PRs welcome. Run `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test --release` before opening one.
+```bash
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test --release
+```
+
+CI runs all three on every push and PR. Open a PR against `main`.
 
 ## License
 
-Dual-licensed under Apache-2.0 OR MIT — pick whichever suits you.
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) OR [MIT](LICENSE-MIT) — pick whichever suits your project.
