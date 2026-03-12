@@ -31,6 +31,7 @@ Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binar
 - [Graceful shutdown](#graceful-shutdown)
 - [Architecture](#architecture)
 - [Sizing guidance](#sizing-guidance)
+- [Deploying on a Linux server](#deploying-on-a-linux-server)
 - [Production deployment](#production-deployment)
 - [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
@@ -709,6 +710,294 @@ Dockerfile                  — 3-stage multi-stage, distroless runtime
 | 1 M     | 8 vCPU / 16 GB / 1.1 M file descriptors (raise `LimitNOFILE`) |
 
 Numbers assume idle-leaning traffic with low publish rate. Adjust upward for high publish-per-channel workloads. Bench with `scripts/loadtest.js` against your actual workload — published headline numbers belong in *your* README.
+
+## Deploying on a Linux server
+
+Step-by-step guide for Ubuntu / Debian VPS. Covers binary install, systemd service, and Nginx reverse proxy with TLS.
+
+### 1. Build the binary (on your local machine)
+
+```bash
+# Install Rust if you haven't
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source ~/.cargo/env
+
+cd /path/to/pusher-server
+cargo build --release
+# Binary is at: target/release/pusher-server
+```
+
+If your server runs Linux x86-64 and your local machine is macOS, cross-compile:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+brew install filosottile/musl-cross/musl-cross   # macOS cross-linker
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc \
+  cargo build --release --target x86_64-unknown-linux-musl
+# Binary: target/x86_64-unknown-linux-musl/release/pusher-server
+```
+
+### 2. Upload the binary and config to the server
+
+```bash
+# Copy binary
+scp target/release/pusher-server user@your-server:/tmp/pusher-server
+
+# On the server: install it
+ssh user@your-server
+sudo mv /tmp/pusher-server /usr/local/bin/pusher-server
+sudo chmod +x /usr/local/bin/pusher-server
+```
+
+### 3. Create a dedicated system user
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin pusher
+```
+
+### 4. Create the config directory and config file
+
+```bash
+sudo mkdir -p /etc/pusher-server
+sudo nano /etc/pusher-server/config.json
+```
+
+Paste your config (replace values with your own):
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 6001,
+  "apps": [
+    {
+      "id": "e-learning",
+      "key": "e-learning-key",
+      "secret": "e-learning-secret",
+      "name": "E-Learning",
+      "max_connections": 10000,
+      "enable_client_messages": true,
+      "enabled": true,
+      "webhooks": []
+    }
+  ],
+  "admin": {
+    "enabled": true,
+    "key": "${ADMIN_KEY}"
+  },
+  "redis": {
+    "enabled": false
+  },
+  "rate_limit": {
+    "enabled": true,
+    "max_messages_per_second": 200
+  },
+  "tls": {
+    "enabled": false
+  },
+  "max_total_connections": 10000,
+  "shutdown_grace_period_secs": 30
+}
+```
+
+> **Note:** Bind to `127.0.0.1` (not `0.0.0.0`) so only Nginx can reach port 6001 — never expose it directly to the internet.
+
+Set permissions:
+
+```bash
+sudo chown -R pusher:pusher /etc/pusher-server
+sudo chmod 750 /etc/pusher-server
+sudo chmod 640 /etc/pusher-server/config.json
+```
+
+### 5. Create the systemd service
+
+```bash
+sudo nano /etc/systemd/system/pusher-server.service
+```
+
+```ini
+[Unit]
+Description=Pusher-compatible WebSocket server
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=pusher
+Group=pusher
+ExecStart=/usr/local/bin/pusher-server
+Restart=always
+RestartSec=5
+
+# Config
+Environment=CONFIG_PATH=/etc/pusher-server/config.json
+Environment=RUST_LOG=info
+
+# Secrets — set your own values here (never commit these)
+Environment=ADMIN_KEY=change-me-use-openssl-rand-hex-32
+
+# File descriptor limit for many concurrent WebSocket connections
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pusher-server
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable pusher-server
+sudo systemctl start pusher-server
+
+# Check it's running
+sudo systemctl status pusher-server
+sudo journalctl -u pusher-server -f   # live logs
+```
+
+### 6. OS tuning (required for > 1 000 connections)
+
+```bash
+# Increase open file limit system-wide
+echo "pusher  soft  nofile  65536" | sudo tee -a /etc/security/limits.conf
+echo "pusher  hard  nofile  65536" | sudo tee -a /etc/security/limits.conf
+
+# TCP tuning
+sudo sysctl -w net.core.somaxconn=8192
+sudo sysctl -w net.ipv4.tcp_max_syn_backlog=8192
+sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+
+# Persist across reboots
+echo "net.core.somaxconn=8192" | sudo tee -a /etc/sysctl.conf
+echo "net.ipv4.tcp_max_syn_backlog=8192" | sudo tee -a /etc/sysctl.conf
+```
+
+### 7. Nginx reverse proxy
+
+Install Nginx if not already installed:
+
+```bash
+sudo apt update && sudo apt install -y nginx
+```
+
+Create the site config:
+
+```bash
+sudo nano /etc/nginx/sites-available/pusher-server
+```
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name ws.your-domain.com;
+
+    # Redirect HTTP → HTTPS (uncomment after adding TLS below)
+    # return 301 https://$host$request_uri;
+
+    location / {
+        proxy_pass         http://127.0.0.1:6001;
+        proxy_http_version 1.1;
+
+        # WebSocket upgrade headers
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Keep WebSocket connections alive (3 600 s = 1 hour)
+        proxy_read_timeout  3600s;
+        proxy_send_timeout  3600s;
+        proxy_connect_timeout 10s;
+    }
+}
+```
+
+Enable and reload:
+
+```bash
+sudo ln -s /etc/nginx/sites-available/pusher-server /etc/nginx/sites-enabled/
+sudo nginx -t      # test config
+sudo systemctl reload nginx
+```
+
+### 8. TLS with Let's Encrypt (HTTPS / WSS)
+
+```bash
+sudo apt install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d ws.your-domain.com
+```
+
+Certbot will auto-edit your Nginx config to add TLS. After that, update your Nginx config to have a long `proxy_read_timeout` under the `listen 443 ssl` block — Certbot doesn't add it automatically.
+
+Then update your app credentials to use `wss://`:
+
+- **Laravel `.env`**: `PUSHER_SCHEME=https`, `PUSHER_PORT=443`, `PUSHER_HOST=ws.your-domain.com`
+- **Quasar `.env`**: `VITE_PUSHER_SCHEME=https`, `VITE_PUSHER_PORT=443`, `VITE_PUSHER_HOST=ws.your-domain.com`
+- **`echo.ts`**: `forceTLS` will automatically be `true` when scheme is `https`
+
+### 9. Manage the service
+
+```bash
+# Start / stop / restart
+sudo systemctl start   pusher-server
+sudo systemctl stop    pusher-server
+sudo systemctl restart pusher-server
+
+# View live logs
+sudo journalctl -u pusher-server -f
+
+# View last 100 lines
+sudo journalctl -u pusher-server -n 100
+
+# Check health
+curl http://127.0.0.1:6001/health
+# → {"status":"ok"}
+
+# Admin dashboard (via SSH tunnel if port not exposed)
+ssh -L 6001:127.0.0.1:6001 user@your-server
+# Then open http://localhost:6001/dashboard in your browser
+```
+
+### 10. Updating the binary
+
+```bash
+# Build new binary locally
+cargo build --release
+
+# Upload
+scp target/release/pusher-server user@your-server:/tmp/pusher-server
+
+# On server: swap binary with zero-downtime restart
+ssh user@your-server
+sudo systemctl stop pusher-server
+sudo mv /tmp/pusher-server /usr/local/bin/pusher-server
+sudo chmod +x /usr/local/bin/pusher-server
+sudo systemctl start pusher-server
+sudo systemctl status pusher-server
+```
+
+Clients receive a `pusher:error(4200)` reconnect signal during the stop, so SDKs reconnect automatically within seconds.
+
+---
 
 ## Production deployment
 
