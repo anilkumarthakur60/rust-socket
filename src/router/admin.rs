@@ -1,11 +1,10 @@
 use crate::{
-    app::AppPatch,
     channel::TopBy,
-    config::{AppConfig, WebhookConfig},
-    crypto::{constant_time_eq, sign_channel_auth},
+    config::WebhookConfig,
+    crypto::constant_time_eq,
     metrics,
     observability::{ErrorKind, ThroughputWindow},
-    protocol::{ChannelMessage, ChannelType},
+    protocol::ChannelType,
     router::state::AppState,
 };
 use axum::{
@@ -39,14 +38,106 @@ pub fn init() {
 // ── Dashboard HTML (embedded at compile time) ─────────────────────────────────
 
 static DASHBOARD_HTML: &str = include_str!("dashboard.html");
+static DASHBOARD_APP_HTML: &str = include_str!("dashboard_app.html");
 
 pub async fn dashboard_page() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
 }
 
+/// `GET /dashboard/apps/{id}` — dedicated single-tenant view. Self-contained
+/// HTML that calls only `/dashboard/api/apps/{id}/*` endpoints, so it works
+/// equally well with the global `admin.key` or just that app's `viewer_key`.
+///
+/// The id is injected into the page as `window.APP_ID = "..."`. We unicode-
+/// escape `<`, `>`, `&`, and `/` on top of the standard JSON escape so a
+/// malicious id like `</script><img onerror=...>` cannot break out of the
+/// `<script>` block — `serde_json` alone doesn't escape `<`/`>` because they
+/// aren't JSON metacharacters, but `</script>` inside the value would
+/// terminate the parent script tag in the HTML parser.
+///
+/// Whether the app actually exists is *not* checked here — the per-app HTML
+/// itself handles 401/404 cleanly. That keeps this handler stateless and lets
+/// an app owner bookmark their URL even before the operator has merged the
+/// `apps.d/` file (they'll see a graceful auth gate, not a server error).
+pub async fn dashboard_app_page(Path(app_id): Path<String>) -> Html<String> {
+    let id_json = js_string_literal(&app_id);
+    let html = DASHBOARD_APP_HTML.replacen(
+        "<script>",
+        &format!("<script>window.APP_ID = {id_json};</script>\n<script>"),
+        1,
+    );
+    Html(html)
+}
+
+/// Render `s` as a safe JavaScript string literal (including the surrounding
+/// quotes) suitable for embedding inside an HTML `<script>` block. On top of
+/// JSON escaping, also escape `<`, `>`, `&`, and `/` as `\uXXXX` so the HTML
+/// parser cannot find `</script>` inside the value.
+fn js_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' | '>' | '&' | '/' | '\u{2028}' | '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod js_literal_tests {
+    use super::js_string_literal;
+    #[test]
+    fn plain() {
+        assert_eq!(js_string_literal("github-app"), r#""github-app""#);
+    }
+    #[test]
+    fn breakout_attempt() {
+        // Most important case: a literal `</script>` must not survive into
+        // the output as raw HTML — otherwise injection escapes the script tag.
+        let out = js_string_literal("</script><img onerror=alert(1)>");
+        assert!(
+            !out.contains("</script>"),
+            "raw </script> leaked into output: {out}"
+        );
+        assert!(!out.contains("<img"));
+    }
+    #[test]
+    fn quote_and_backslash() {
+        assert_eq!(js_string_literal(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+    #[test]
+    fn line_separators() {
+        // U+2028 / U+2029 are valid JSON but terminate JS string literals,
+        // so they must be \u-escaped on the wire as the literal 6 chars
+        // `\`, `u`, `2`, `0`, `2`, `8` — NOT the raw character.
+        let out = js_string_literal("a\u{2028}b");
+        assert_eq!(out, "\"a\\u2028b\"");
+        assert!(!out.contains('\u{2028}'));
+    }
+}
+
 // ── Auth middleware ───────────────────────────────────────────────────────────
 
-/// Tower middleware that enforces the admin key on all `/dashboard/api/*` routes.
+/// Tower middleware that enforces auth on `/dashboard/api/*` routes.
+///
+/// Two credentials are accepted:
+///   1. The global `admin.key` — full read access to every endpoint.
+///   2. A per-app `viewer_key` (declared inside an app's config file) — read
+///      access scoped to `/dashboard/api/apps/{id}/*` for *that* app's id.
+///
 /// The key may be passed via:
 ///   - `X-Admin-Key: <key>` header  (API calls)
 ///   - `?key=<key>` query parameter  (SSE stream — EventSource can't set headers)
@@ -55,40 +146,74 @@ pub async fn require_admin_key(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(ref required) = state.config.admin.key {
-        let from_header = req
-            .headers()
-            .get("x-admin-key")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+    let Some(ref required) = state.config.admin.key else {
+        // Admin key unset → no auth (dev mode). Same posture as before.
+        return next.run(req).await;
+    };
 
-        let from_query = req
-            .uri()
-            .query()
-            .and_then(|q| {
-                q.split('&').find_map(|p| {
-                    let mut kv = p.splitn(2, '=');
-                    (kv.next() == Some("key")).then(|| kv.next().unwrap_or(""))
-                })
-            })
-            .unwrap_or("");
+    let provided = extract_provided_key(&req);
+    if constant_time_eq(provided.as_bytes(), required.as_bytes()) {
+        return next.run(req).await;
+    }
 
-        let provided = if !from_header.is_empty() {
-            from_header
-        } else {
-            from_query
-        };
-
-        if !constant_time_eq(provided.as_bytes(), required.as_bytes()) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [("content-type", "application/json")],
-                r#"{"error":"Invalid or missing admin key"}"#,
-            )
-                .into_response();
+    // Fall back to per-app viewer_key if the path scopes to one app.
+    if let Some(app_id) = extract_path_app_id(&req) {
+        if let Some(app) = state.apps.get_by_id(&app_id) {
+            if let Some(ref vk) = app.viewer_key {
+                if !vk.is_empty() && constant_time_eq(provided.as_bytes(), vk.as_bytes()) {
+                    return next.run(req).await;
+                }
+            }
         }
     }
-    next.run(req).await
+
+    (
+        StatusCode::UNAUTHORIZED,
+        [("content-type", "application/json")],
+        r#"{"error":"Invalid or missing admin key"}"#,
+    )
+        .into_response()
+}
+
+fn extract_provided_key(req: &Request) -> String {
+    let from_header = req
+        .headers()
+        .get("x-admin-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !from_header.is_empty() {
+        return from_header.to_string();
+    }
+    req.uri()
+        .query()
+        .and_then(|q| {
+            q.split('&').find_map(|p| {
+                let mut kv = p.splitn(2, '=');
+                (kv.next() == Some("key")).then(|| kv.next().unwrap_or(""))
+            })
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Pull the `{id}` segment from a per-app dashboard URL. Returns None for any
+/// global path so a per-app viewer_key cannot reach endpoints like `/overview`
+/// or `/apps` (the bare collection).
+///
+/// Accepts both forms because middleware can fire before or after axum's
+/// nest-prefix rewrite depending on where it sits in the layer stack:
+///   `/dashboard/api/apps/{id}` (pre-strip) or `/apps/{id}` (post-strip).
+fn extract_path_app_id(req: &Request) -> Option<String> {
+    let path = req.uri().path();
+    let rest = path
+        .strip_prefix("/dashboard/api/apps/")
+        .or_else(|| path.strip_prefix("/apps/"))?;
+    let id = rest.split('/').next()?;
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
 }
 
 // ── Response types ────────────────────────────────────────────────────────────
@@ -175,6 +300,43 @@ pub async fn list_apps(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "apps": apps }))
 }
 
+// ── GET /dashboard/api/apps/{id} ──────────────────────────────────────────────
+//
+// Per-app summary: header info, live counts, and the *redacted* config that
+// loaded for this app. Operators use this to confirm what's actually live
+// (e.g. "did the new apps.d/ file pick up after SIGHUP?") without ever seeing
+// the secret.
+
+pub async fn app_detail(
+    Path(app_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(app) = state.apps.get_by_id(&app_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response();
+    };
+    // Build the redacted view from the live registry so SIGHUP-added apps
+    // surface correctly. `state.config.apps` is a boot-time snapshot.
+    let config = crate::config::redact_app(&app);
+    Json(json!({
+        "id":                     app.id,
+        "name":                   app.name,
+        "key":                    app.key,
+        "enabled":                app.enabled,
+        "enable_client_messages": app.enable_client_messages,
+        "max_connections":        app.max_connections,
+        "connections":            state.connections.count(&app.id),
+        "channels":               state.channels.app_channels(&app.id).len(),
+        "webhooks":               app.webhooks.len(),
+        "viewer_key_set":         app.viewer_key.is_some(),
+        "config":                 config,
+    }))
+    .into_response()
+}
+
 // ── GET /dashboard/api/apps/{id}/channels ─────────────────────────────────────
 
 pub async fn list_channels(
@@ -212,233 +374,194 @@ pub async fn list_channels(
     Json(json!({ "channels": channels })).into_response()
 }
 
-// ── PATCH /dashboard/api/apps/{id} ────────────────────────────────────────────
+// ── GET /dashboard/api/apps/{id}/connections ──────────────────────────────────
 
 #[derive(Deserialize)]
-pub struct AppUpdateRequest {
-    pub enabled: Option<bool>,
-    pub max_connections: Option<usize>,
-    pub enable_client_messages: Option<bool>,
-    pub webhooks: Option<Vec<WebhookConfig>>,
+pub struct AppConnQuery {
+    #[serde(default = "default_conn_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
 }
 
-pub async fn update_app(
+pub async fn app_connections(
     Path(app_id): Path<String>,
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<AppUpdateRequest>,
-) -> impl IntoResponse {
-    let patch = AppPatch {
-        enabled: body.enabled,
-        max_connections: body.max_connections,
-        enable_client_messages: body.enable_client_messages,
-        webhooks: body.webhooks,
-    };
-
-    if state.apps.update_app(&app_id, patch) {
-        let updated = state.apps.get_by_id(&app_id).unwrap();
-        Json(json!({
-            "id":                     updated.id,
-            "enabled":                updated.enabled,
-            "max_connections":        updated.max_connections,
-            "enable_client_messages": updated.enable_client_messages,
-            "webhooks":               updated.webhooks,
-        }))
-        .into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "App not found"})),
-        )
-            .into_response()
-    }
-}
-
-// ── POST /dashboard/api/apps ──────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-pub struct CreateAppRequest {
-    pub id: String,
-    pub key: String,
-    pub secret: String,
-    pub name: String,
-    #[serde(default)]
-    pub max_connections: Option<usize>,
-    #[serde(default)]
-    pub enable_client_messages: Option<bool>,
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub webhooks: Option<Vec<WebhookConfig>>,
-}
-
-pub async fn create_app(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<CreateAppRequest>,
-) -> impl IntoResponse {
-    if body.id.is_empty() || body.key.is_empty() || body.secret.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "id, key, and secret are required"})),
-        )
-            .into_response();
-    }
-
-    let app = AppConfig {
-        id: body.id,
-        key: body.key,
-        secret: body.secret,
-        name: body.name,
-        max_connections: body.max_connections.unwrap_or(10_000),
-        enable_client_messages: body.enable_client_messages.unwrap_or(true),
-        enabled: body.enabled.unwrap_or(true),
-        webhooks: body.webhooks.unwrap_or_default(),
-    };
-
-    if state.apps.insert_app(app.clone()) {
-        Json(json!({
-            "id":  app.id,
-            "key": app.key,
-            "name": app.name,
-        }))
-        .into_response()
-    } else {
-        (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "App id or key already exists"})),
-        )
-            .into_response()
-    }
-}
-
-// ── DELETE /dashboard/api/apps/{id} ──────────────────────────────────────────
-
-pub async fn delete_app(
-    Path(app_id): Path<String>,
+    Query(q): Query<AppConnQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if state.apps.remove_app(&app_id) {
-        // Existing connections for this app keep running until they
-        // disconnect naturally — new upgrades and REST publishes return 404
-        // immediately because the app is no longer in the registry.
-        Json(json!({
-            "removed":   app_id,
-            "remaining_connections": state.connections.count(&app_id),
-            "note":      "existing connections continue until they close",
-        }))
-        .into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "App not found"})),
-        )
-            .into_response()
-    }
-}
-
-// ── POST /dashboard/api/sign ──────────────────────────────────────────────────
-//
-// Server-side helper used by the in-dashboard Debug Console. Signs a
-// private/presence channel auth token using the app's secret without ever
-// exposing the secret to the browser. The endpoint sits behind admin auth.
-
-#[derive(Deserialize)]
-pub struct SignRequest {
-    pub app_id: String,
-    pub socket_id: String,
-    pub channel: String,
-    #[serde(default)]
-    pub channel_data: Option<String>,
-}
-
-pub async fn sign_handler(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<SignRequest>,
-) -> impl IntoResponse {
-    let Some(app) = state.apps.get_by_id(&body.app_id) else {
+    if state.apps.get_by_id(&app_id).is_none() {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "App not found"})),
         )
             .into_response();
-    };
-
-    if !ChannelType::from_name(&body.channel).requires_auth() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Channel does not require auth"})),
-        )
-            .into_response();
     }
-
-    let sig = sign_channel_auth(
-        &app.secret,
-        &body.socket_id,
-        &body.channel,
-        body.channel_data.as_deref(),
-    );
-
+    let limit = q.limit.min(500);
+    let rows = state.conn_registry.list(Some(&app_id), limit, q.offset);
     Json(json!({
-        "auth": format!("{}:{}", app.key, sig),
-        "channel_data": body.channel_data,
+        "connections": rows,
+        "total":       state.connections.count(&app_id),
     }))
     .into_response()
 }
 
-// ── POST /dashboard/api/publish ──────────────────────────────────────────────
-//
-// Direct broadcast that bypasses the public REST API's HMAC signing dance —
-// this endpoint is already gated by the admin key, so we trust the caller.
-// Useful for the Debug Console; equivalent to a server-side library call.
+// ── GET /dashboard/api/apps/{id}/events ───────────────────────────────────────
 
 #[derive(Deserialize)]
-pub struct PublishRequest {
-    pub app_id: String,
-    pub channel: String,
-    pub event: String,
-    pub data: Value,
-    #[serde(default)]
-    pub socket_id: Option<String>,
+pub struct AppEventsQuery {
+    #[serde(default = "default_event_limit")]
+    pub limit: usize,
+    pub channel: Option<String>,
 }
 
-pub async fn publish_handler(
+pub async fn app_events(
+    Path(app_id): Path<String>,
+    Query(q): Query<AppEventsQuery>,
     State(state): State<Arc<AppState>>,
-    Json(body): Json<PublishRequest>,
 ) -> impl IntoResponse {
-    if state.apps.get_by_id(&body.app_id).is_none() {
+    if state.apps.get_by_id(&app_id).is_none() {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "App not found"})),
         )
             .into_response();
     }
+    let limit = q.limit.min(1000);
+    let mut events = state.recorder.recent_events(limit * 4);
+    events.retain(|e| e.app_id == app_id);
+    if let Some(ch) = &q.channel {
+        events.retain(|e| &e.channel == ch);
+    }
+    events.truncate(limit);
+    Json(json!({ "events": events })).into_response()
+}
 
-    // Pusher event payload always uses the `data` field as a *string* — that's
-    // a long-standing protocol quirk preserved for SDK compatibility.
-    let data_str = match &body.data {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+// ── GET /dashboard/api/apps/{id}/errors ───────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct AppErrorsQuery {
+    #[serde(default = "default_error_limit")]
+    pub limit: usize,
+    pub kind: Option<String>,
+}
+
+pub async fn app_errors(
+    Path(app_id): Path<String>,
+    Query(q): Query<AppErrorsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if state.apps.get_by_id(&app_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response();
+    }
+    let limit = q.limit.min(500);
+    let kind_filter = q.kind.as_deref().and_then(parse_error_kind);
+    let mut errors = state.recorder.recent_errors(limit * 4, kind_filter);
+    errors.retain(|e| e.app_id == app_id);
+    errors.truncate(limit);
+    Json(json!({ "errors": errors })).into_response()
+}
+
+// ── GET /dashboard/api/apps/{id}/throughput ───────────────────────────────────
+
+pub async fn app_throughput(
+    Path(app_id): Path<String>,
+    Query(q): Query<ThroughputQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if state.apps.get_by_id(&app_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response();
+    }
+    let window: ThroughputWindow = q.window.parse().unwrap_or(ThroughputWindow::Sec);
+    // Project the global buckets onto just this app's row so the per-app page
+    // doesn't have to filter client-side.
+    let buckets: Vec<_> = state
+        .throughput
+        .snapshot(window)
+        .into_iter()
+        .map(|b| {
+            let v = b.apps.get(&app_id).copied().unwrap_or(0);
+            json!({ "t_ms": b.t_ms, "count": v })
+        })
+        .collect();
+    Json(json!({
+        "window":  q.window,
+        "buckets": buckets,
+    }))
+    .into_response()
+}
+
+// ── GET /dashboard/api/apps/{id}/health ───────────────────────────────────────
+//
+// One-shot health summary tuned for an at-a-glance "is this app okay?" view.
+// We compute simple ratios from the recorder ring buffer so the answer is
+// useful even with no Prometheus/Grafana attached.
+
+pub async fn app_health(
+    Path(app_id): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(app) = state.apps.get_by_id(&app_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "App not found"})),
+        )
+            .into_response();
+    };
+    let recent_errors = state.recorder.recent_errors(500, None);
+    let app_errors: Vec<_> = recent_errors
+        .iter()
+        .filter(|e| e.app_id == app_id)
+        .collect();
+    let auth_failures = app_errors
+        .iter()
+        .filter(|e| e.kind == ErrorKind::AuthFailure)
+        .count();
+    let rate_limit_hits = app_errors
+        .iter()
+        .filter(|e| e.kind == ErrorKind::RateLimit)
+        .count();
+    let dropped = app_errors
+        .iter()
+        .filter(|e| e.kind == ErrorKind::MessageDropped)
+        .count();
+
+    let conns = state.connections.count(&app_id);
+    let cap_pct = if app.max_connections > 0 {
+        (conns as f64 / app.max_connections as f64) * 100.0
+    } else {
+        0.0
     };
 
-    let payload_str = json!({
-        "event":   body.event,
-        "channel": body.channel,
-        "data":    data_str,
-    })
-    .to_string();
-    let payload: Arc<str> = Arc::from(payload_str.as_str());
-
-    let ch_type = ChannelType::from_name(&body.channel);
-    let msg = match body.socket_id.as_deref() {
-        Some(sid) => ChannelMessage::excluding(payload, Arc::from(sid)),
-        None => ChannelMessage::new(payload),
+    let status = if !app.enabled {
+        "disabled"
+    } else if cap_pct >= 95.0 {
+        "saturated"
+    } else if auth_failures > 50 || dropped > 50 {
+        "degraded"
+    } else {
+        "ok"
     };
-    let delivered = state.channels.publish(&body.app_id, &body.channel, msg);
 
-    metrics::MESSAGES_PUBLISHED
-        .with_label_values(&[&body.app_id, ch_type.label()])
-        .inc();
-
-    Json(json!({ "ok": true, "delivered": delivered })).into_response()
+    Json(json!({
+        "status":            status,
+        "enabled":           app.enabled,
+        "connections":       conns,
+        "max_connections":   app.max_connections,
+        "capacity_percent":  cap_pct,
+        "auth_failures":     auth_failures,
+        "rate_limit_hits":   rate_limit_hits,
+        "messages_dropped":  dropped,
+        "channels":          state.channels.app_channels(&app_id).len(),
+    }))
+    .into_response()
 }
 
 // ── GET /dashboard/api/process ───────────────────────────────────────────────
@@ -635,6 +758,17 @@ pub async fn throughput(
     }))
 }
 
+// ── GET /dashboard/api/config (redacted) ─────────────────────────────────────
+//
+// The whole loaded config with every secret replaced by `***`. Useful for
+// confirming what actually loaded vs what's checked into git — without ever
+// exposing the secret. Platform-admin only (per-app viewer_key is rejected by
+// the middleware because the path doesn't contain `/apps/{id}/`).
+
+pub async fn config_redacted(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(state.config.redacted())
+}
+
 fn humanize_secs(s: u64) -> String {
     let d = s / 86_400;
     let h = (s % 86_400) / 3_600;
@@ -713,6 +847,13 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
             webhook_overflows: metric_sum(&families, "pusher_webhook_queue_overflows_total"),
         },
     }
+}
+
+// Unused — kept here to satisfy `metrics::MESSAGES_PUBLISHED` cross-reference
+// callers may have. Drop if rustc reports it dead.
+#[allow(dead_code)]
+fn _bind_metrics() {
+    let _ = &metrics::MESSAGES_PUBLISHED;
 }
 
 fn metric_sum(families: &[MetricFamily], name: &str) -> f64 {

@@ -12,6 +12,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use pusher_server::{
+    app::AppRegistry,
     config::{AppConfig, Config, LogFormat},
     crypto::hmac_sha256,
     server,
@@ -62,6 +63,11 @@ async fn pusher_protocol_round_trip() {
         max_connections: 100,
         enable_client_messages: true,
         enabled: true,
+        viewer_key: None,
+        rate_limit: None,
+        max_channels: 0,
+        max_presence_members: None,
+        channel_allow: vec![],
         webhooks: vec![],
     };
 
@@ -78,7 +84,10 @@ async fn pusher_protocol_round_trip() {
 
     // ── Start the server on an ephemeral port ────────────────────────────────
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let router = server::build(config.clone(), shutdown_rx).await.unwrap();
+    let registry = Arc::new(AppRegistry::new(config.apps.clone()));
+    let router = server::build(config.clone(), registry, shutdown_rx)
+        .await
+        .unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -174,4 +183,82 @@ async fn pusher_protocol_round_trip() {
     let inner: Value =
         serde_json::from_str(evt["data"].as_str().unwrap_or("{}")).unwrap_or(evt["data"].clone());
     assert_eq!(inner["hello"], "world");
+}
+
+/// Per-app drain test: remove an app from the registry via `replace_apps`
+/// (the same path SIGHUP uses) and assert that the open WebSocket for that
+/// app receives a Pusher 4200 reconnect frame and closes — *without* the
+/// global shutdown channel being touched.
+#[tokio::test]
+async fn per_app_drain_on_removal_sends_4200() {
+    let app = AppConfig {
+        id: "drain-app".to_string(),
+        key: "drain-key".to_string(),
+        secret: "drain-secret".to_string(),
+        name: "Drain".to_string(),
+        max_connections: 100,
+        enable_client_messages: true,
+        enabled: true,
+        viewer_key: None,
+        rate_limit: None,
+        max_channels: 0,
+        max_presence_members: None,
+        channel_allow: vec![],
+        webhooks: vec![],
+    };
+
+    let json = format!(
+        r#"{{ "apps": [{}] }}"#,
+        serde_json::to_string(&app).unwrap()
+    );
+    let mut config: Config = serde_json::from_str(&json).unwrap();
+    config.log_format = LogFormat::Pretty;
+    let config = Arc::new(config);
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let registry = Arc::new(AppRegistry::new(config.apps.clone()));
+    let router = server::build(config.clone(), registry.clone(), shutdown_rx)
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        axum::serve(listener, make_service).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/app/{}", app.key))
+        .await
+        .expect("ws connect");
+    let (_tx, mut rx) = ws_stream.split();
+
+    // Drain the connection_established frame before triggering removal.
+    let est = read_until(&mut rx, "pusher:connection_established").await;
+    assert_eq!(est["event"], "pusher:connection_established");
+
+    // Tiny gap so the actor's reader loop is parked on its select! when we
+    // fire the per-app watch. Without this the watch can race the actor's
+    // initial setup and the test becomes order-sensitive.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Remove the only app from the registry. This is the exact path SIGHUP
+    // takes after `Config::load()` returns a config with the app missing.
+    let diff = registry.replace_apps(vec![]);
+    assert_eq!(diff.removed, vec!["drain-app"]);
+    assert!(diff.added.is_empty() && diff.updated.is_empty());
+
+    // The actor should now emit the shared 4200 reconnect frame and close.
+    // Pusher's `pusher:error.data` arrives either as a JSON string (older
+    // SDK contract) or a JSON object, so we handle both.
+    let err = read_until(&mut rx, "pusher:error").await;
+    let data: Value = match err["data"].as_str() {
+        Some(s) => serde_json::from_str(s).unwrap_or_else(|_| err["data"].clone()),
+        None => err["data"].clone(),
+    };
+    assert_eq!(
+        data["code"], 4200,
+        "expected Pusher 4200 reconnect, got: {data}"
+    );
 }

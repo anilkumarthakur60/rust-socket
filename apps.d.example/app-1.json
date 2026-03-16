@@ -1,0 +1,28 @@
+{
+  "id": "app-1",
+  "key": "app-key-1",
+  "secret": "${APP_1_SECRET}",
+  "name": "My Application",
+
+  "max_connections": 10000,
+  "enable_client_messages": true,
+  "enabled": true,
+
+  "viewer_key": "${APP_1_VIEWER_KEY}",
+
+  "rate_limit": {
+    "enabled": true,
+    "max_messages_per_second": 200
+  },
+  "max_channels": 0,
+  "max_presence_members": null,
+  "channel_allow": [],
+
+  "webhooks": [
+    {
+      "url": "https://your-app.example.com/webhooks/pusher",
+      "event_types": ["channel_occupied", "channel_vacated", "member_added", "member_removed"],
+      "secret": "${APP_1_WEBHOOK_SECRET}"
+    }
+  ]
+}

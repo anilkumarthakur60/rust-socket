@@ -61,6 +61,7 @@ pub async fn run(
     webhook_tx: mpsc::Sender<WebhookJob>,
     config: Arc<Config>,
     mut shutdown: watch::Receiver<bool>,
+    mut app_drain: Option<watch::Receiver<bool>>,
     recorder: Arc<Recorder>,
     conn_registry: Arc<ConnectionRegistry>,
     remote_ip: Option<IpAddr>,
@@ -157,10 +158,13 @@ pub async fn run(
         )
         .await;
 
-    let limiter = config
-        .rate_limit
+    // Per-app `rate_limit` override wins over the global one. Falling back to
+    // the global means quiet apps don't have to declare anything; chatty apps
+    // get their own budget without affecting neighbors.
+    let effective_rate = app.rate_limit.as_ref().unwrap_or(&config.rate_limit);
+    let limiter = effective_rate
         .enabled
-        .then(|| new_limiter(config.rate_limit.max_messages_per_second));
+        .then(|| new_limiter(effective_rate.max_messages_per_second));
 
     let mut actor = ConnectionActor {
         socket_id: socket_id.clone(),
@@ -186,6 +190,22 @@ pub async fn run(
     // reader's `personal_tx` causes the writer task to drain its queue,
     // send a Close frame, and exit.
     loop {
+        // The per-app drain branch sits between the global shutdown and the
+        // socket reader so that an app removed from `apps.d/` cleanly closes
+        // its sockets without waiting for global shutdown or an idle timeout.
+        // We use `async {}` to inline the "no drain channel" case as an
+        // infinitely-pending future — keeps the select! shape uniform.
+        let app_drain_fired = async {
+            match app_drain.as_mut() {
+                Some(rx) => {
+                    let _ = rx.changed().await;
+                    *rx.borrow()
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(app_drain_fired);
+
         tokio::select! {
             biased;
 
@@ -193,6 +213,17 @@ pub async fn run(
                 debug!("shutdown signalled, closing socket={}", actor.socket_id);
                 let _ = actor.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
                 break;
+            }
+
+            drain = &mut app_drain_fired => {
+                if drain {
+                    info!(
+                        "per-app drain signalled (app removed from config), closing socket={}",
+                        actor.socket_id
+                    );
+                    let _ = actor.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
+                    break;
+                }
             }
 
             frame = ws_source.next() => match frame {
@@ -274,13 +305,15 @@ impl ConnectionActor {
                 metrics::RATE_LIMIT_HITS
                     .with_label_values(&[&self.app.id])
                     .inc();
+                let effective = self
+                    .app
+                    .rate_limit
+                    .as_ref()
+                    .unwrap_or(&self.config.rate_limit);
                 self.recorder.record_error(
                     ErrorKind::RateLimit,
                     &self.app.id,
-                    format!(
-                        "limit = {}/s",
-                        self.config.rate_limit.max_messages_per_second
-                    ),
+                    format!("limit = {}/s", effective.max_messages_per_second),
                     None,
                     Some(&self.socket_id),
                 );
@@ -405,9 +438,65 @@ impl ConnectionActor {
             return;
         }
 
+        // ── Per-app channel-name allowlist ────────────────────────────────────
+        if !self.app.channel_allowed(&channel) {
+            self.recorder.record_error(
+                ErrorKind::SubscribeFailed,
+                &self.app.id,
+                "channel name not in this app's allowlist",
+                Some(&channel),
+                Some(&self.socket_id),
+            );
+            let _ = self
+                .personal_tx
+                .send(
+                    ServerEvent::subscription_error(&channel, "Channel not allowed for this app")
+                        .to_arc_str(),
+                )
+                .await;
+            return;
+        }
+
         // Idempotent — already subscribed
         if self.subscribed.contains(&channel) {
             return;
+        }
+
+        // ── Per-app channel cap ───────────────────────────────────────────────
+        //
+        // Only counts NEW channels: if another connection already holds this
+        // channel name we let the subscribe through (just adding a subscriber,
+        // not a channel). Racy under concurrent first-subscribes, but the worst
+        // case is going slightly over cap, not a crash.
+        if self.app.max_channels > 0 {
+            let already_live = self
+                .channel_manager
+                .channel_info(&self.app.id, &channel)
+                .subscriber_count
+                > 0;
+            if !already_live {
+                let current = self.channel_manager.app_channels(&self.app.id).len();
+                if current >= self.app.max_channels {
+                    self.recorder.record_error(
+                        ErrorKind::SubscribeFailed,
+                        &self.app.id,
+                        format!(
+                            "app channel cap reached ({}/{})",
+                            current, self.app.max_channels
+                        ),
+                        Some(&channel),
+                        Some(&self.socket_id),
+                    );
+                    let _ = self
+                        .personal_tx
+                        .send(
+                            ServerEvent::subscription_error(&channel, "App channel cap reached")
+                                .to_arc_str(),
+                        )
+                        .await;
+                    return;
+                }
+            }
         }
 
         let ch_type = ChannelType::from_name(&channel);
@@ -466,14 +555,15 @@ impl ConnectionActor {
                 .presence
                 .map(|p| p.len())
                 .unwrap_or(0);
-            if count >= self.config.max_presence_members {
+            let cap = self
+                .app
+                .max_presence_members
+                .unwrap_or(self.config.max_presence_members);
+            if count >= cap {
                 self.recorder.record_error(
                     ErrorKind::SubscribeFailed,
                     &self.app.id,
-                    format!(
-                        "presence channel full ({}/{})",
-                        count, self.config.max_presence_members
-                    ),
+                    format!("presence channel full ({count}/{cap})"),
                     Some(&channel),
                     Some(&self.socket_id),
                 );
@@ -611,10 +701,17 @@ impl ConnectionActor {
     fn fire_lifecycle_webhook(&self, event_name: &str, channel: &str) {
         for hook in &self.app.webhooks {
             if hook.event_types.iter().any(|e| e == event_name) {
+                // Per-hook signing secret wins; otherwise fall back to the
+                // app's main secret (Pusher default). Lets operators rotate
+                // a webhook receiver's signing key without rotating the app.
+                let signing_secret = hook
+                    .secret
+                    .clone()
+                    .unwrap_or_else(|| self.app.secret.clone());
                 let job = WebhookJob {
                     url: hook.url.clone(),
                     app_key: self.app.key.clone(),
-                    app_secret: self.app.secret.clone(),
+                    app_secret: signing_secret,
                     events: vec![WebhookEvent {
                         name: event_name.into(),
                         channel: channel.to_string(),

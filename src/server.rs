@@ -21,7 +21,7 @@ use anyhow::Result;
 use axum::{
     http::HeaderName,
     middleware,
-    routing::{get, patch, post},
+    routing::{get, post},
     Router,
 };
 use rand::Rng;
@@ -37,11 +37,17 @@ use tower_http::{
 use tracing::{info, warn};
 
 /// Assemble shared application state and return a fully-configured Axum router.
-pub async fn build(config: Arc<Config>, shutdown: watch::Receiver<bool>) -> Result<Router> {
+///
+/// The caller owns the `AppRegistry` so that a separate task (SIGHUP reloader)
+/// can mutate it in place without going through the router.
+pub async fn build(
+    config: Arc<Config>,
+    app_registry: Arc<AppRegistry>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Router> {
     metrics::init();
     admin::init();
 
-    let app_registry = Arc::new(AppRegistry::new(config.apps.clone()));
     let channel_manager = Arc::new(ChannelManager::new(config.channel_capacity));
     let connection_tracker = Arc::new(ConnectionTracker::new(config.max_total_connections));
 
@@ -104,22 +110,25 @@ pub async fn build(config: Arc<Config>, shutdown: watch::Receiver<bool>) -> Resu
             config.admin.key.is_some()
         );
         let api = Router::new()
+            // ── Platform-admin (global) read-only views ───────────────────
             .route("/overview", get(admin::overview))
             .route("/process", get(admin::process_info))
-            .route("/apps", get(admin::list_apps).post(admin::create_app))
-            .route("/apps/{id}/channels", get(admin::list_channels))
-            .route(
-                "/apps/{id}",
-                patch(admin::update_app).delete(admin::delete_app),
-            )
-            .route("/sign", post(admin::sign_handler))
-            .route("/publish", post(admin::publish_handler))
+            .route("/config", get(admin::config_redacted))
+            .route("/apps", get(admin::list_apps))
             .route("/recent-events", get(admin::recent_events))
             .route("/recent-errors", get(admin::recent_errors))
             .route("/top-channels", get(admin::top_channels))
             .route("/connections", get(admin::connections))
             .route("/throughput", get(admin::throughput))
             .route("/stream", get(admin::metrics_stream))
+            // ── Per-app read-only views (accept admin key OR app viewer_key)
+            .route("/apps/{id}", get(admin::app_detail))
+            .route("/apps/{id}/channels", get(admin::list_channels))
+            .route("/apps/{id}/connections", get(admin::app_connections))
+            .route("/apps/{id}/events", get(admin::app_events))
+            .route("/apps/{id}/errors", get(admin::app_errors))
+            .route("/apps/{id}/throughput", get(admin::app_throughput))
+            .route("/apps/{id}/health", get(admin::app_health))
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 admin::require_admin_key,
@@ -127,6 +136,7 @@ pub async fn build(config: Arc<Config>, shutdown: watch::Receiver<bool>) -> Resu
 
         Router::new()
             .route("/dashboard", get(admin::dashboard_page))
+            .route("/dashboard/apps/{id}", get(admin::dashboard_app_page))
             .nest("/dashboard/api", api)
     } else {
         Router::new()

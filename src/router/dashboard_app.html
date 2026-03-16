@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>pusher-server · per-app</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #07080f; --surface: #0d0e1a; --card: rgba(255,255,255,0.03);
+    --border: rgba(255,255,255,0.06); --orange: #f97316; --indigo: #6366f1;
+    --green: #22c55e; --red: #ef4444; --yellow: #eab308; --cyan: #06b6d4;
+    --text: #e2e8f0; --muted: #64748b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text);
+    font-family: 'Inter', system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.08); border-radius: 99px; }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .card h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); margin-bottom: 12px; font-weight: 600; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 99px; font-size: 11px;
+    font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+  .pill-ok        { background: rgba(34,197,94,0.15);  color: var(--green); }
+  .pill-degraded  { background: rgba(234,179,8,0.15);  color: var(--yellow); }
+  .pill-saturated { background: rgba(239,68,68,0.15);  color: var(--red); }
+  .pill-disabled  { background: rgba(100,116,139,0.18); color: var(--muted); }
+  .stat-num { font-size: 28px; font-weight: 700; color: var(--text); line-height: 1.1; }
+  .stat-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); margin-bottom: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; font-weight: 600; color: var(--muted); padding: 8px 12px;
+    border-bottom: 1px solid var(--border); font-size: 11px;
+    text-transform: uppercase; letter-spacing: 0.06em; }
+  td { padding: 8px 12px; border-bottom: 1px solid var(--border); color: var(--text); }
+  tr:last-child td { border-bottom: none; }
+  .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  pre { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px;
+    color: #cbd5e1; white-space: pre-wrap; word-break: break-all; max-height: 360px;
+    overflow: auto; }
+  button { background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 12px; font-size: 12px; cursor: pointer; }
+  button.active { background: var(--orange); border-color: var(--orange); color: #fff; }
+  button:hover:not(.active) { background: rgba(255,255,255,0.05); }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body x-data="dashboardApp()" x-init="init()" class="p-6">
+
+  <!-- ── Auth gate ───────────────────────────────────────────────────────── -->
+  <template x-if="!authed">
+    <div class="max-w-md mx-auto mt-24 card">
+      <h2>Per-app dashboard · <span x-text="appId" class="mono"></span></h2>
+      <p class="muted text-sm mb-4">Enter the admin key or this app's viewer_key.</p>
+      <input x-model="keyInput" type="password" autofocus
+        placeholder="X-Admin-Key"
+        @keydown.enter="login()"
+        class="w-full bg-transparent border border-white/10 rounded px-3 py-2 mono text-sm mb-3" />
+      <button @click="login()">Authenticate</button>
+      <p class="text-red-400 text-xs mt-2" x-show="authError" x-text="authError"></p>
+    </div>
+  </template>
+
+  <!-- ── Main view ───────────────────────────────────────────────────────── -->
+  <template x-if="authed">
+    <div class="max-w-7xl mx-auto space-y-6">
+
+      <!-- Header strip -->
+      <div class="card flex items-center justify-between flex-wrap gap-4">
+        <div>
+          <div class="text-xs muted mb-1">
+            <a href="/dashboard">← fleet</a> · <span class="mono" x-text="appId"></span>
+          </div>
+          <h1 class="text-2xl font-bold" x-text="detail?.name || appId"></h1>
+          <div class="text-xs mono muted mt-1">
+            key=<span x-text="detail?.key"></span>
+            · max=<span x-text="detail?.max_connections"></span>
+            · client_events=<span x-text="detail?.enable_client_messages ? 'on' : 'off'"></span>
+            · enabled=<span x-text="detail?.enabled ? 'yes' : 'no'"></span>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="pill"
+            :class="{
+              'pill-ok': health?.status === 'ok',
+              'pill-degraded': health?.status === 'degraded',
+              'pill-saturated': health?.status === 'saturated',
+              'pill-disabled': health?.status === 'disabled',
+            }"
+            x-text="health?.status || 'loading'"></span>
+          <span class="text-xs muted">refreshed <span x-text="lastTick"></span></span>
+        </div>
+      </div>
+
+      <!-- Stat tiles -->
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div class="card">
+          <div class="stat-label">connections</div>
+          <div class="stat-num" x-text="detail?.connections ?? 0"></div>
+          <div class="text-xs muted mt-1">
+            of <span x-text="detail?.max_connections"></span>
+            (<span x-text="(health?.capacity_percent || 0).toFixed(1)"></span>%)
+          </div>
+        </div>
+        <div class="card">
+          <div class="stat-label">channels</div>
+          <div class="stat-num" x-text="detail?.channels ?? 0"></div>
+          <div class="text-xs muted mt-1">live now</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">auth failures (window)</div>
+          <div class="stat-num" x-text="health?.auth_failures ?? 0"></div>
+          <div class="text-xs muted mt-1">recent</div>
+        </div>
+        <div class="card">
+          <div class="stat-label">messages dropped</div>
+          <div class="stat-num" x-text="health?.messages_dropped ?? 0"></div>
+          <div class="text-xs muted mt-1">slow consumers</div>
+        </div>
+      </div>
+
+      <!-- Throughput chart -->
+      <div class="card">
+        <div class="flex items-center justify-between mb-3">
+          <h2 style="margin-bottom:0">Throughput · this app</h2>
+          <div class="flex gap-1">
+            <template x-for="w in ['1m','1h','24h']" :key="w">
+              <button @click="setWindow(w)" :class="{ active: window === w }" x-text="w"></button>
+            </template>
+          </div>
+        </div>
+        <canvas id="throughputChart" height="80"></canvas>
+      </div>
+
+      <div class="grid md:grid-cols-2 gap-6">
+        <!-- Config -->
+        <div class="card">
+          <h2>Loaded config (secrets redacted)</h2>
+          <pre x-text="JSON.stringify(detail?.config, null, 2)"></pre>
+        </div>
+
+        <!-- Top channels -->
+        <div class="card">
+          <h2>Top channels</h2>
+          <table>
+            <thead><tr><th>Channel</th><th>Type</th><th class="text-right">Subs</th></tr></thead>
+            <tbody>
+              <template x-for="c in channels.slice(0, 12)" :key="c.name">
+                <tr>
+                  <td class="mono" x-text="c.name"></td>
+                  <td x-text="c.channel_type"></td>
+                  <td class="text-right" x-text="c.subscribers"></td>
+                </tr>
+              </template>
+              <tr x-show="channels.length === 0"><td colspan="3" class="muted text-center">no channels</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid md:grid-cols-2 gap-6">
+        <!-- Events tail -->
+        <div class="card">
+          <h2>Recent events</h2>
+          <table>
+            <thead><tr><th>Time</th><th>Channel</th><th>Event</th><th class="text-right">Size</th></tr></thead>
+            <tbody>
+              <template x-for="e in events.slice(0, 15)" :key="e.time_ms + e.channel + e.event">
+                <tr>
+                  <td class="mono muted" x-text="fmtTime(e.time_ms)"></td>
+                  <td class="mono" x-text="e.channel"></td>
+                  <td x-text="e.event"></td>
+                  <td class="text-right mono muted" x-text="e.size + 'b'"></td>
+                </tr>
+              </template>
+              <tr x-show="events.length === 0"><td colspan="4" class="muted text-center">no events yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Errors -->
+        <div class="card">
+          <h2>Recent errors</h2>
+          <table>
+            <thead><tr><th>Time</th><th>Kind</th><th>Detail</th></tr></thead>
+            <tbody>
+              <template x-for="e in errors.slice(0, 15)" :key="e.time_ms + e.detail">
+                <tr>
+                  <td class="mono muted" x-text="fmtTime(e.time_ms)"></td>
+                  <td><span class="pill pill-degraded" x-text="e.kind"></span></td>
+                  <td class="text-xs" x-text="e.detail"></td>
+                </tr>
+              </template>
+              <tr x-show="errors.length === 0"><td colspan="3" class="muted text-center">no errors</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Connections -->
+      <div class="card">
+        <h2>Active connections (this app)</h2>
+        <table>
+          <thead><tr><th>Socket</th><th>IP</th><th class="text-right">Age</th><th class="text-right">Subs</th></tr></thead>
+          <tbody>
+            <template x-for="c in connections.slice(0, 30)" :key="c.socket_id">
+              <tr>
+                <td class="mono" x-text="(c.socket_id || '').slice(0,16)"></td>
+                <td class="mono" x-text="c.remote_ip || '—'"></td>
+                <td class="text-right mono" x-text="fmtAge(c.connected_at_ms)"></td>
+                <td class="text-right mono" x-text="c.subscription_count ?? 0"></td>
+              </tr>
+            </template>
+            <tr x-show="connections.length === 0"><td colspan="4" class="muted text-center">no live connections</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+    </div>
+  </template>
+
+<script>
+// The server-rendered handler injects window.APP_ID and window.AUTH_ENABLED
+// before this script runs. Both are JSON-escaped — never raw HTML.
+function dashboardApp() {
+  return {
+    appId: window.APP_ID || '',
+    authed: false,
+    keyInput: '',
+    key: '',
+    authError: '',
+    detail: null,
+    health: null,
+    channels: [],
+    events: [],
+    errors: [],
+    connections: [],
+    window: '1m',
+    chart: null,
+    lastTick: '—',
+
+    async init() {
+      const saved = sessionStorage.getItem('pusher_admin_key');
+      if (saved) {
+        this.key = saved;
+        // Probe the per-app endpoint; if it 401s, fall back to login.
+        if (await this.tryAuth()) {
+          this.authed = true;
+          this.startRefresh();
+        } else {
+          sessionStorage.removeItem('pusher_admin_key');
+        }
+      }
+    },
+
+    async login() {
+      this.key = this.keyInput.trim();
+      if (!this.key) { this.authError = 'key required'; return; }
+      if (await this.tryAuth()) {
+        sessionStorage.setItem('pusher_admin_key', this.key);
+        this.authed = true;
+        this.authError = '';
+        this.startRefresh();
+      } else {
+        this.authError = 'invalid key or app not found';
+      }
+    },
+
+    async tryAuth() {
+      try {
+        const r = await fetch(`/dashboard/api/apps/${encodeURIComponent(this.appId)}`,
+          { headers: { 'X-Admin-Key': this.key } });
+        if (!r.ok) return false;
+        this.detail = await r.json();
+        return true;
+      } catch (e) { return false; }
+    },
+
+    startRefresh() {
+      this.refresh();
+      // Per-app refresh: 2 s is plenty for an at-a-glance tenant view.
+      setInterval(() => this.refresh(), 2000);
+    },
+
+    async refresh() {
+      const id = encodeURIComponent(this.appId);
+      const auth = { headers: { 'X-Admin-Key': this.key } };
+      const [d, h, c, e, er, cn, t] = await Promise.all([
+        fetch(`/dashboard/api/apps/${id}`,             auth).then(r => r.ok ? r.json() : null),
+        fetch(`/dashboard/api/apps/${id}/health`,      auth).then(r => r.ok ? r.json() : null),
+        fetch(`/dashboard/api/apps/${id}/channels`,    auth).then(r => r.ok ? r.json() : null),
+        fetch(`/dashboard/api/apps/${id}/events`,      auth).then(r => r.ok ? r.json() : null),
+        fetch(`/dashboard/api/apps/${id}/errors`,      auth).then(r => r.ok ? r.json() : null),
+        fetch(`/dashboard/api/apps/${id}/connections`, auth).then(r => r.ok ? r.json() : null),
+        fetch(`/dashboard/api/apps/${id}/throughput?window=${this.window}`, auth).then(r => r.ok ? r.json() : null),
+      ]);
+      if (d)  this.detail = d;
+      if (h)  this.health = h;
+      if (c)  this.channels = (c.channels || []).sort((a,b) => b.subscribers - a.subscribers);
+      if (e)  this.events = e.events || [];
+      if (er) this.errors = er.errors || [];
+      if (cn) this.connections = cn.connections || [];
+      if (t)  this.renderChart(t);
+      this.lastTick = new Date().toLocaleTimeString();
+    },
+
+    setWindow(w) { this.window = w; this.refresh(); },
+
+    renderChart(t) {
+      const buckets = t.buckets || [];
+      const labels = buckets.map(b => new Date(b.t_ms).toLocaleTimeString());
+      const data = buckets.map(b => b.count);
+      const ctx = document.getElementById('throughputChart');
+      if (!ctx) return;
+      if (!this.chart) {
+        this.chart = new Chart(ctx, {
+          type: 'line',
+          data: { labels, datasets: [{
+            label: 'msg/bucket', data, borderColor: '#f97316',
+            backgroundColor: 'rgba(249,115,22,0.15)', tension: 0.3, fill: true,
+            pointRadius: 0,
+          }]},
+          options: { responsive: true, maintainAspectRatio: false,
+            plugins: { legend: { display: false } },
+            scales: {
+              x: { grid: { display: false }, ticks: { color: '#64748b', maxTicksLimit: 8 } },
+              y: { beginAtZero: true, grid: { color: 'rgba(255,255,255,0.04)' },
+                ticks: { color: '#64748b' } },
+            },
+          },
+        });
+      } else {
+        this.chart.data.labels = labels;
+        this.chart.data.datasets[0].data = data;
+        this.chart.update('none');
+      }
+    },
+
+    fmtTime(ms) {
+      if (!ms) return '';
+      const d = new Date(ms);
+      return d.toLocaleTimeString();
+    },
+
+    fmtAge(connectedAtMs) {
+      if (!connectedAtMs) return '';
+      const s = Math.floor((Date.now() - connectedAtMs) / 1000);
+      if (s < 60) return `${s}s`;
+      if (s < 3600) return `${Math.floor(s/60)}m`;
+      return `${Math.floor(s/3600)}h${Math.floor((s%3600)/60)}m`;
+    },
+  };
+}
+</script>
+</body>
+</html>

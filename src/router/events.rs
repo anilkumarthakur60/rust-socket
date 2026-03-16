@@ -178,6 +178,22 @@ async fn do_broadcast(
         return Err(AppError::TooManyChannels);
     }
 
+    // Per-app channel-name allowlist applies to publish too. We reject the
+    // whole batch if any channel is outside the allowlist so partial-publish
+    // semantics stay simple.
+    if let Some(app) = state.apps.get_by_id(app_id) {
+        if let Some(bad) = channels.iter().find(|c| !app.channel_allowed(c)) {
+            state.recorder.record_error(
+                crate::observability::ErrorKind::SubscribeFailed,
+                app_id,
+                "publish channel not in this app's allowlist",
+                Some(bad),
+                None,
+            );
+            return Err(AppError::Unauthorized);
+        }
+    }
+
     for channel in &channels {
         let payload_str = build_payload(&req.name, &req.data, channel);
         let size = payload_str.len();
@@ -236,10 +252,11 @@ fn fire_webhooks(state: &AppState, app_id: &str, req: &BroadcastRequest, channel
     for hook in &app.webhooks {
         if hook.event_types.iter().any(|e| e == "client_event") {
             for ch in channels {
+                let signing_secret = hook.secret.clone().unwrap_or_else(|| app.secret.clone());
                 let job = WebhookJob {
                     url: hook.url.clone(),
                     app_key: app.key.clone(),
-                    app_secret: app.secret.clone(),
+                    app_secret: signing_secret,
                     events: vec![WebhookEvent {
                         name: req.name.clone(),
                         channel: ch.clone(),

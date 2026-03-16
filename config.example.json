@@ -1,30 +1,29 @@
 {
   "host": "0.0.0.0",
   "port": 6001,
-  "apps": [
-    {
-      "id": "app-1",
-      "key": "app-key-1",
-      "secret": "app-secret-1",
-      "name": "My App",
-      "max_connections": 10000,
-      "enable_client_messages": true,
-      "enabled": true,
-      "webhooks": []
-    }
-  ],
+
+  "_comment_apps": "Apps live in apps.d/*.json — one file per application. See apps.d.example/.",
+
+  "admin": {
+    "enabled": true,
+    "key": "${ADMIN_KEY}"
+  },
+
   "redis": {
     "enabled": false,
     "url": "redis://127.0.0.1:6379",
     "channel": "pusher:broadcast"
   },
+
   "rate_limit": {
     "enabled": true,
     "max_messages_per_second": 200
   },
+
   "tls": {
     "enabled": false
   },
+
   "channel_capacity": 256,
   "client_message_buffer": 64,
   "activity_timeout_secs": 120,
@@ -34,9 +33,5 @@
   "max_event_payload_kb": 100,
   "max_presence_members": 100,
   "max_total_connections": 0,
-  "shutdown_grace_period_secs": 30,
-  "admin": {
-    "enabled": true,
-    "key": "${ADMIN_KEY}"
-  }
+  "shutdown_grace_period_secs": 30
 }

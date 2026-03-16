@@ -55,6 +55,7 @@ pub async fn ws_handler(
     let webhook_tx = state.webhook_tx.clone();
     let config = state.config.clone();
     let shutdown = state.shutdown.clone();
+    let app_drain = state.apps.drain_watch(&app.id);
     let recorder = state.recorder.clone();
     let conn_registry = state.conn_registry.clone();
     let remote_ip = remote.ip();
@@ -68,6 +69,7 @@ pub async fn ws_handler(
             webhook_tx,
             config,
             shutdown,
+            app_drain,
             recorder,
             conn_registry,
             Some(remote_ip),

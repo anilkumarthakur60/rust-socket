@@ -4,6 +4,8 @@
 
 Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binary, embedded admin dashboard, in-process telemetry, ~25 MB Docker image.
 
+**Multi-tenant by design.** Each application lives in its own `apps.d/*.json` file with its own credentials, limits, webhooks, and an optional per-app `viewer_key` that lets the owning team see only their app's dashboard. There is **no runtime mutation API** — apps are added, changed, or removed only by editing files (GitOps), never via the dashboard or any HTTP call.
+
 [![CI](https://github.com/anilkumarthakur60/rust-socket/actions/workflows/ci.yml/badge.svg)](https://github.com/anilkumarthakur60/rust-socket/actions/workflows/ci.yml)
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
 
@@ -16,9 +18,12 @@ Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binar
 - [What is this](#what-is-this)
 - [What it can do](#what-it-can-do)
 - [How it compares](#how-it-compares)
+- [Security model](#security-model)
 - [Quick start](#quick-start)
 - [Installation](#installation)
 - [Configuration](#configuration)
+- [Per-application configuration](#per-application-configuration)
+- [CLI subcommands](#cli-subcommands)
 - [Connecting clients](#connecting-clients)
 - [Publishing events](#publishing-events)
 - [Channel types](#channel-types)
@@ -83,9 +88,8 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 - **Events** — live tail of the last 1 000 published events, filterable by app / channel.
 - **Errors** — classified log of the last 500 errors (auth failures, rate limits, payload-too-large, app-cap, etc.) with a kind histogram.
 - **Connections** — paginated list of every live socket with IP, age, app, subscribed channel count.
-- **Apps** — runtime CRUD on apps; create / update / delete without restarting.
-- **Settings** — per-app toggles for enabled / client-messages, max-connections, webhook list.
-- **Debug Console** — in-browser Pusher client. Connect, subscribe (with server-side auth signing), publish, watch every WebSocket frame stream past with direction arrows. Replaces "open Postman in one tab and DevTools in another."
+- **Apps** — fleet view of every configured application with live counts. Click an app to land on `/dashboard/apps/{id}`, a per-app page that scopes every panel (events, errors, channels, throughput, connections) to that one tenant. Read-only — apps are managed via `apps.d/`, not the dashboard.
+- **Per-app viewer keys** — each app may declare a `viewer_key` in its config. Holders of that key can view *only* their app's dashboard (`/dashboard/apps/{id}/*`), never the fleet, other apps, or global config. Lets the team owning an app see their tenant without granting platform-admin access.
 
 **In-process telemetry**
 
@@ -102,7 +106,10 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 
 **Operational features**
 
-- **Hot config reload** — the dashboard's Settings tab patches apps in place; in-flight connections see new settings on next operation (e.g. `enable_client_messages: false` takes effect on the next `client-*` frame).
+- **Declarative apps (`apps.d/`)** — one JSON file per application. The directory is the source of truth; no HTTP endpoint can create, update, or delete an app.
+- **`SIGHUP` hot reload** — re-reads `config.json` + `apps.d/` and applies the diff. Added apps come live; removed apps disappear from the registry (new traffic rejected, existing sockets keep running); changed apps update in place. Global settings (port, rate-limit default, redis, total cap) still need a restart; the reloader logs a warning if any of those drifted.
+- **`pusher-server check`** — pre-deploy validator. Loads the same config the server would load, expands `${VAR}` references, runs duplicate-id / duplicate-key / empty-secret checks, prints the redacted effective config, exits non-zero on any error. Wire into CI so a broken config can't reach prod.
+- **Per-app rate limits, channel caps, allowlists** — every app file can override the global rate-limit, cap distinct channels, and pin which channel names this app is allowed to publish or subscribe to (glob patterns). One noisy tenant can't starve quieter ones, and a stolen app secret can't be used to subscribe outside its agreed channel namespace.
 - **Graceful shutdown** — `SIGTERM` triggers a coordinated drain. Clients receive `error(4200)` "please reconnect" so SDKs roll over to a healthy node automatically.
 - **Load shedding** — process-wide `max_total_connections` cap with structured rejection logs and `503 Retry-After`.
 - **Per-connection rate limiting** — token bucket on inbound frames, configurable per second.
@@ -128,8 +135,29 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 | Webhook retry + DLQ counter | ✅ | ❌ | ❌ | ✅ |
 | Graceful drain on `SIGTERM` | ✅ | ❌ | partial | n/a |
 | Redis pub/sub multi-node | ✅ | ✅ | ✅ | n/a |
-| Hot app reload (no restart) | ✅ | ❌ | ❌ | ✅ |
+| Declarative apps (GitOps, no runtime mutation) | ✅ | ❌ | ❌ | ❌ |
+| Per-app dashboard URL + viewer key | ✅ | ❌ | ❌ | partial |
 | Distroless container | ~25 MB | ~150 MB | ~250 MB | n/a |
+
+## Security model
+
+Three personas, three trust levels — declarative, all the way down.
+
+| Persona | Manages via | Can see |
+|---|---|---|
+| **Platform operator** (you) | GitOps: `config.json` + `apps.d/*.json`, env vars, secret backends | Every app, global config (redacted), every metric |
+| **App owner** (team using one app) | Files a PR — never the dashboard | Only their own app's dashboard (`/dashboard/apps/{id}`) via the per-app `viewer_key` |
+| **End client** (browser / server SDK) | The Pusher protocol | Only channels they're HMAC-authorized for |
+
+What this means in practice:
+
+- **No runtime mutation.** There is no `POST/PATCH/DELETE` on apps, no `/sign`, no `/publish` admin shortcut. Apps come from files; changes need a deploy. This is intentional — a leaked admin key can read, but cannot reshape the system.
+- **Two key tiers.** `admin.key` (full read) and per-app `viewer_key` (single-tenant read). Both compared in constant time. The middleware refuses a `viewer_key` on any path that isn't `/dashboard/api/apps/{its own id}/*`.
+- **Secrets stay out of disk.** Every secret-bearing field accepts `${VAR}` indirection: `admin.key`, `apps[].secret`, `apps[].viewer_key`, `webhooks[].secret`. The validator resolves these and the dashboard never returns the raw value — `GET /dashboard/api/config` and `GET /dashboard/api/apps/{id}` return a redacted view with `"***"` in their place.
+- **Pre-deploy validation.** `pusher-server check` exits non-zero on any error (duplicate id, duplicate key, empty secret, missing env var). Wire it into CI; a broken config never starts a real server.
+- **Audit trail = git history.** Every app change is one commit. There is no "drift" between what's running and what's checked in, because the only way to change what's running is to change what's checked in.
+
+What this does **not** cover (yet): scoped tokens per consumer (one CI key vs one browser key with different patterns), automatic config reload on file change (today: process restart), mTLS between nodes, structured audit log to an external sink. See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -217,42 +245,27 @@ ADMIN_KEY="$(openssl rand -hex 24)" docker compose up -d
 
 ## Configuration
 
-Three layered sources, in order of precedence:
+The server reads two layers:
 
-1. **`config.json`** at the project root (or wherever `CONFIG_PATH` points)
-2. **`PUSHER_CONFIG`** env var (full JSON inline) — useful for Kubernetes secrets
-3. **Individual env vars** (`HOST`, `PORT`, `APP_ID`, `APP_KEY`, `APP_SECRET`, `ADMIN_KEY`, `RUST_LOG`)
+1. **`config.json`** — global settings only (host, port, redis, rate limits, admin key, etc.). Path comes from `CONFIG_PATH` or defaults to `./config.json`. Alternative: set the whole thing as inline JSON in `PUSHER_CONFIG`.
+2. **`apps.d/*.json`** — one file per application, sitting next to `config.json` (or at the path named by `apps_dir` in the root config). Each file is a self-contained app definition. See [Per-application configuration](#per-application-configuration).
 
-The `${ENV_VAR}` syntax inside JSON values is expanded at load time so secrets stay out of disk:
+You can also inline an `apps[]` array inside `config.json` for the simplest setups; `apps.d/` entries win on id conflict.
+
+For dev without any config file at all, the server falls back to env vars (`HOST`, `PORT`, `APP_ID`, `APP_KEY`, `APP_SECRET`, `ADMIN_KEY`, `RUST_LOG`) and synthesizes a one-app config.
+
+The `${ENV_VAR}` syntax inside JSON values is expanded at load time so secrets stay out of disk. It's honored in: `admin.key`, `apps[].secret`, `apps[].viewer_key`, `webhooks[].secret`. A missing env var is a hard error (the server refuses to boot rather than running with a silent-empty secret).
 
 ```json
 { "admin": { "key": "${ADMIN_KEY}" } }
 ```
 
-### Full schema with defaults
+### Global schema (`config.json`)
 
 ```json
 {
   "host": "0.0.0.0",
   "port": 6001,
-
-  "apps": [
-    {
-      "id": "my-app",
-      "key": "my-app-key",
-      "secret": "my-app-secret",
-      "name": "My Application",
-      "max_connections": 10000,
-      "enable_client_messages": true,
-      "enabled": true,
-      "webhooks": [
-        {
-          "url": "https://your-app.example.com/webhooks/pusher",
-          "event_types": ["channel_occupied", "channel_vacated", "member_added", "member_removed"]
-        }
-      ]
-    }
-  ],
 
   "admin": {
     "enabled": true,
@@ -287,18 +300,27 @@ The `${ENV_VAR}` syntax inside JSON values is expanded at load time so secrets s
 }
 ```
 
+Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the recommended layout is one app per file in `apps.d/`.
+
 ### Field reference
 
 | Field | Default | Purpose |
 |---|---|---|
 | `host` / `port` | `0.0.0.0` / `6001` | Bind address |
+| `apps_dir` | `./apps.d/` next to config.json | Override the per-app directory location |
 | `apps[].id` | — | Internal identifier used in REST URLs |
 | `apps[].key` | — | Public key the WebSocket client uses |
-| `apps[].secret` | — | HMAC signing key — generate with `openssl rand -hex 24` |
-| `apps[].max_connections` | — | Per-app cap. New upgrades past this return 4004 |
+| `apps[].secret` | — | HMAC signing key — generate with `openssl rand -hex 24`. Supports `${ENV_VAR}`. |
+| `apps[].name` | — | Human-readable label shown in the dashboard |
+| `apps[].max_connections` | `10000` | Per-app cap. New upgrades past this return 4004 |
 | `apps[].enable_client_messages` | `true` | Allow `client-*` events to be relayed between subscribers |
 | `apps[].enabled` | `true` | Soft kill switch — toggle off to refuse new traffic |
-| `apps[].webhooks` | `[]` | HTTP endpoints to POST app events to |
+| `apps[].viewer_key` | `null` | Optional read-only dashboard key, scoped to `/dashboard/apps/{id}`. Supports `${ENV_VAR}`. |
+| `apps[].rate_limit` | inherits global | Per-app override of inbound msg/s budget |
+| `apps[].max_channels` | `0` (unlimited) | Per-app cap on distinct live channels |
+| `apps[].channel_allow` | `[]` (any) | Glob allowlist of channel names this app may publish/subscribe |
+| `apps[].max_presence_members` | inherits global | Per-app presence-channel member cap |
+| `apps[].webhooks` | `[]` | HTTP endpoints to POST app events to. `webhooks[].secret` overrides `app.secret` for HMAC signing this hook (lets you rotate a receiver's signing key without rotating the whole app). Supports `${ENV_VAR}`. |
 | `admin.enabled` | `true` | Mount `/dashboard` and `/dashboard/api/*` |
 | `admin.key` | — | Required for every admin endpoint, compared in constant time |
 | `redis.enabled` | `false` | Multi-node fan-out via Redis pub/sub |
@@ -310,6 +332,111 @@ The `${ENV_VAR}` syntax inside JSON values is expanded at load time so secrets s
 | `max_presence_members` | `100` | Per-channel cap on presence members |
 | `max_total_connections` | `0` (off) | Process-wide cap. **Set in production.** |
 | `shutdown_grace_period_secs` | `30` | How long the drain waits before forcing exit |
+
+## Per-application configuration
+
+Each application lives in its own JSON file under `apps.d/` (next to `config.json`, or wherever `apps_dir` points). One file per app means one PR per change, CODEOWNERS-routable reviews, and isolated parse-error blast radius.
+
+```
+/etc/pusher-server/
+  config.json              # global settings only
+  apps.d/
+    github-app.json        # per-app credentials + settings
+    chat-app.json
+    e-learning.json
+```
+
+### Per-app file schema
+
+```json
+{
+  "id": "github-app",
+  "key": "gh-pub-key",
+  "secret": "${GH_APP_SECRET}",
+  "name": "GitHub App",
+
+  "max_connections": 10000,
+  "enable_client_messages": false,
+  "enabled": true,
+
+  "viewer_key": "${GH_DASHBOARD_VIEWER}",
+
+  "rate_limit": {
+    "enabled": true,
+    "max_messages_per_second": 500
+  },
+  "max_channels": 5000,
+  "channel_allow": ["build.*", "deploy.*", "private-org.*", "presence-team.*"],
+
+  "webhooks": [
+    {
+      "url": "https://github.example.com/hooks/pusher",
+      "event_types": ["channel_occupied", "channel_vacated"],
+      "secret": "${GH_WEBHOOK_SECRET}"
+    }
+  ]
+}
+```
+
+| Per-app field | Default | Purpose |
+|---|---|---|
+| `rate_limit` | `null` (inherit global) | Override the global inbound-frame token bucket for *this* app's connections. Quiet apps inherit; chatty apps raise their own ceiling without affecting neighbors. |
+| `max_channels` | `0` (unlimited) | Cap on the number of distinct channels this app may have live at once. Prevents a tenant from cardinality-bombing RAM or metric labels with unbounded dynamically-named channels. Enforced on subscribe; only new channels (no existing subscribers) count toward the cap. |
+| `channel_allow` | `[]` (allow any) | Glob allowlist (`*` matches any substring) for channel names. Applies to **both** subscribe and publish. Pin an app to `["private-user.*", "presence-team.*"]` and any other channel name is refused — even with a valid signature. |
+| `viewer_key` | `null` | Read-only dashboard key, scoped to `/dashboard/apps/{id}` (see [Security model](#security-model)). |
+
+### Hot reload (`SIGHUP`)
+
+```bash
+sudo systemctl reload pusher-server   # or: kill -HUP $(pidof pusher-server)
+```
+
+The reloader re-reads `config.json` + `apps.d/` and applies a diff:
+
+```
+INFO SIGHUP reload applied added=["new-app"] removed=["old-app"] updated=["github-app"]
+```
+
+- **Added** apps come live on the next connection / publish.
+- **Removed** apps disappear from the registry — new traffic gets `AppNotFound`, and every live socket for that tenant receives a Pusher 4200 reconnect frame and closes cleanly. Other apps' sockets are untouched (per-app drain channel; see `tests/protocol.rs::per_app_drain_on_removal_sends_4200`).
+- **Updated** apps take effect on the next operation — a `max_connections` raise lets the next upgrade through, an `enable_client_messages: false` denies the next `client-*` frame.
+- Global settings (`port`, `rate_limit` defaults, `max_total_connections`, `shutdown_grace_period_secs`, redis settings) **do not** hot-reload; the reloader logs a loud `WARN` when those drift on disk so you know a restart is required.
+
+### Per-app dashboard
+
+- `https://dashboard.example.com/dashboard/apps/github-app` — single page for one application. Header counts, redacted config card, throughput, top channels, connections, events tail, errors, webhooks, health.
+- Accepts either the global `admin.key` or that app's `viewer_key`. The middleware rejects a `viewer_key` on any path that isn't `/dashboard/api/apps/{its own id}/*`, so giving an app's team their `viewer_key` does not leak any other tenant's data.
+- All endpoints under `/dashboard/api/apps/{id}/*` are listed in the [Admin API reference](#admin-api-reference).
+
+### Constraints and validation
+
+The loader enforces these at startup (and inside `pusher-server check`):
+
+- `id`, `key`, `secret` must be non-empty.
+- `id` must be unique across all files (and any inline `apps[]`).
+- `key` must be unique across all apps — duplicate keys would silently route the wrong tenant.
+- `${VAR}` references must resolve to a set env var; missing env is a hard error.
+- Files in `apps.d/` must be valid JSON. A parse error in one file fails the whole load (loud failure beats partial silence).
+
+When the same `id` appears both inline in `config.json` and in `apps.d/`, the file wins. Apps inside `apps.d/` cannot duplicate each other.
+
+## CLI subcommands
+
+```bash
+pusher-server [serve]    # default — run the WebSocket server
+pusher-server check      # load + validate config and apps.d/, print redacted effective config, exit
+pusher-server version    # print version
+pusher-server help       # this help
+```
+
+`check` is the one to wire into CI. It runs the same loader the server uses, expands env, runs every validation, prints the effective redacted config to stdout, and exits non-zero on any error. A bad config never reaches a running process.
+
+```bash
+$ ADMIN_KEY=$(openssl rand -hex 24) CONFIG_PATH=/etc/pusher-server/config.json \
+    pusher-server check
+{ "host": "0.0.0.0", "admin": { "key": "***" }, "apps": [ ... "secret": "***" ... ] }
+ok — 3 app(s) loaded, admin key set
+```
 
 ### Single-app via env vars
 
@@ -484,18 +611,16 @@ The Debug Console short-circuits this for development by signing server-side dir
 
 Visit `http://your-host:6001/dashboard` and paste your admin key. The key is stored in `sessionStorage` so you don't re-enter it on every refresh.
 
-### Sidebar layout
+### Layout
 
-| Group | Tab | Purpose |
-|---|---|---|
-| **Monitor**   | Overview      | Single-page health summary |
-| **Apps**      | Applications  | Per-app drill-down with channel breakdown |
-| **Telemetry** | Throughput    | Per-app messages-per-second chart, 1m / 1h / 24h windows |
-|               | Events        | Live tail of recent broadcasts |
-|               | Errors        | Classified error log |
-|               | Connections   | Paginated active-connections list |
-| **Develop**   | Debug Console | In-browser WebSocket tester |
-| **Manage**    | Settings      | Per-app config edit + delete |
+| URL | Purpose |
+|---|---|
+| `/dashboard`                  | Fleet view — Overview, Applications, Throughput, Events, Errors, Connections (all read-only). Filterable globally or by app. |
+| `/dashboard/apps/{id}`        | Per-app view — same panels scoped to one application. Accepts the app's `viewer_key` *or* the global admin key. |
+
+Both serve the same embedded SPA; the per-app URL pre-applies a tenant filter so app-owning teams can be given a deep link to only their data.
+
+There is no Settings tab and no mutation UI. Apps are managed by editing `apps.d/` and reloading — never by clicking buttons.
 
 ### When to use the dashboard vs Prometheus
 
@@ -504,7 +629,7 @@ The dashboard is for **operating right now** — incident response, debugging a 
 For long-term retention and multi-node aggregation, point Prometheus at `/metrics` and query via Grafana.
 
 ::: warning
-The admin API is gated by a single shared key. If your network perimeter is untrusted, run the dashboard behind your own SSO gateway or set `admin.enabled: false` and use Prometheus exclusively.
+The admin API is gated by `admin.key` (global) and optional per-app `viewer_key`s (single-tenant). Both are constant-time compared. If your network perimeter is untrusted, run the dashboard behind your own SSO gateway or set `admin.enabled: false` and use Prometheus exclusively. Even so, the API is read-only — there is no mutation endpoint a stolen key could use to reshape the system.
 :::
 
 ## REST API reference
@@ -531,26 +656,43 @@ Public, unauthenticated endpoints:
 
 ## Admin API reference
 
-Every dashboard view is a thin wrapper around a JSON endpoint. All require `X-Admin-Key: <key>` (or `?key=...` for SSE, since `EventSource` can't set headers).
+Every dashboard view is a thin wrapper around a JSON endpoint. **All endpoints are `GET` and read-only — there is no runtime mutation API.** Authentication via `X-Admin-Key: <key>` (or `?key=...` for SSE, since `EventSource` can't set headers).
+
+**Pages (HTML):**
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET`    | `/dashboard`                              | The HTML page itself |
-| `GET`    | `/dashboard/api/overview`                 | Headline counts + sparklines + error/rate metrics |
-| `GET`    | `/dashboard/api/process`                  | CPU, RSS, FDs, uptime, version, worker threads |
-| `GET`    | `/dashboard/api/apps`                     | List all apps with live counts |
-| `POST`   | `/dashboard/api/apps`                     | Create an app at runtime |
-| `PATCH`  | `/dashboard/api/apps/{id}`                | Update app settings |
-| `DELETE` | `/dashboard/api/apps/{id}`                | Delete an app |
-| `GET`    | `/dashboard/api/apps/{id}/channels`       | Active channels for one app |
-| `GET`    | `/dashboard/api/recent-events`            | Last N events (filterable by app/channel) |
-| `GET`    | `/dashboard/api/recent-errors`            | Last N errors (filterable by app/kind) |
-| `GET`    | `/dashboard/api/top-channels`             | Hot channels by subscribers or activity |
-| `GET`    | `/dashboard/api/connections`              | Paginated active sockets |
-| `GET`    | `/dashboard/api/throughput?window=1m\|1h\|24h` | Per-app message rate buckets |
-| `GET`    | `/dashboard/api/stream`                   | Server-Sent Events feed for the live UI |
-| `POST`   | `/dashboard/api/sign`                     | HMAC-sign a channel auth token for development |
-| `POST`   | `/dashboard/api/publish`                  | Direct broadcast bypassing REST signing |
+| `GET`  | `/dashboard`                  | Fleet SPA — all apps, with optional filters |
+| `GET`  | `/dashboard/apps/{id}`        | Per-app SPA — purpose-built single-tenant view (header card, redacted config, throughput chart, top channels, events tail, errors, connections). Accepts the app's `viewer_key` *or* the platform `admin.key`. |
+
+**Platform-admin endpoints (require `admin.key`):**
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET`  | `/dashboard/api/overview`             | Headline counts + sparklines + error/rate metrics |
+| `GET`  | `/dashboard/api/process`              | CPU, RSS, FDs, uptime, version, worker threads |
+| `GET`  | `/dashboard/api/config`               | Effective loaded config with every secret redacted to `"***"` |
+| `GET`  | `/dashboard/api/apps`                 | List all apps with live counts |
+| `GET`  | `/dashboard/api/recent-events`        | Last N events (filterable by app/channel) |
+| `GET`  | `/dashboard/api/recent-errors`        | Last N errors (filterable by app/kind) |
+| `GET`  | `/dashboard/api/top-channels`         | Hot channels by subscribers or activity |
+| `GET`  | `/dashboard/api/connections`          | Paginated active sockets |
+| `GET`  | `/dashboard/api/throughput?window=1m\|1h\|24h` | Per-app message rate buckets |
+| `GET`  | `/dashboard/api/stream`               | Server-Sent Events feed for the live UI |
+
+**Per-app endpoints (accept `admin.key` OR the app's `viewer_key`):**
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET`  | `/dashboard/api/apps/{id}`              | Header + live counts + redacted per-app config |
+| `GET`  | `/dashboard/api/apps/{id}/channels`     | Active channels for this app |
+| `GET`  | `/dashboard/api/apps/{id}/connections`  | Paginated sockets for this app |
+| `GET`  | `/dashboard/api/apps/{id}/events`       | Recent events for this app |
+| `GET`  | `/dashboard/api/apps/{id}/errors`       | Recent errors for this app |
+| `GET`  | `/dashboard/api/apps/{id}/throughput?window=1m\|1h\|24h` | Per-app message-rate buckets, projected to one row |
+| `GET`  | `/dashboard/api/apps/{id}/health`       | Computed status (`ok` / `degraded` / `saturated` / `disabled`) with the inputs |
+
+A `viewer_key` is rejected by the middleware on every endpoint outside that app's namespace — including the bare `/dashboard/api/apps` collection. There is no way for an app-team key to enumerate other apps or read global metrics.
 
 ## Observability
 
@@ -762,41 +904,54 @@ sudo mkdir -p /etc/pusher-server
 sudo nano /etc/pusher-server/config.json
 ```
 
-Paste your config (replace values with your own):
+Paste your global config (replace values with your own):
 
 ```json
 {
   "host": "127.0.0.1",
   "port": 6001,
-  "apps": [
-    {
-      "id": "e-learning",
-      "key": "e-learning-key",
-      "secret": "e-learning-secret",
-      "name": "E-Learning",
-      "max_connections": 10000,
-      "enable_client_messages": true,
-      "enabled": true,
-      "webhooks": []
-    }
-  ],
   "admin": {
     "enabled": true,
     "key": "${ADMIN_KEY}"
   },
-  "redis": {
-    "enabled": false
-  },
+  "redis": { "enabled": false },
   "rate_limit": {
     "enabled": true,
     "max_messages_per_second": 200
   },
-  "tls": {
-    "enabled": false
-  },
+  "tls": { "enabled": false },
   "max_total_connections": 10000,
   "shutdown_grace_period_secs": 30
 }
+```
+
+Then create one file per application under `apps.d/`:
+
+```bash
+sudo mkdir -p /etc/pusher-server/apps.d
+sudo nano /etc/pusher-server/apps.d/e-learning.json
+```
+
+```json
+{
+  "id": "e-learning",
+  "key": "e-learning-key",
+  "secret": "${E_LEARNING_SECRET}",
+  "name": "E-Learning",
+  "max_connections": 10000,
+  "enable_client_messages": true,
+  "enabled": true,
+  "viewer_key": "${E_LEARNING_VIEWER_KEY}",
+  "webhooks": []
+}
+```
+
+Validate before running:
+
+```bash
+ADMIN_KEY=... E_LEARNING_SECRET=... E_LEARNING_VIEWER_KEY=... \
+  CONFIG_PATH=/etc/pusher-server/config.json \
+  /usr/local/bin/pusher-server check
 ```
 
 > **Note:** Bind to `127.0.0.1` (not `0.0.0.0`) so only Nginx can reach port 6001 — never expose it directly to the internet.
@@ -1081,7 +1236,22 @@ You don't have Redis enabled. Multi-node requires `redis.enabled: true`.
 You hit `apps[].max_connections`. Either raise it in Settings or drop existing connections.
 
 **`apps=0` in the startup log.**
-Config didn't parse. Common causes: `${ENV_VAR}` referenced but not exported; JSON typo; `CONFIG_PATH` pointing at a missing file.
+Config didn't parse, or `apps.d/` is empty. Run `pusher-server check` to see the exact error. Common causes: `${ENV_VAR}` referenced but not exported; JSON typo in one `apps.d/*.json`; `CONFIG_PATH` pointing at a missing file; `apps.d/` next to the wrong config file.
+
+**Admin endpoint returns `401` even though I set `X-Admin-Key`.**
+Two cases. (1) You're using the global `admin.key` — check it matches `config.json` exactly. (2) You're using a per-app `viewer_key` — these only authorize `/dashboard/api/apps/{their own id}/*`, never `/overview`, `/config`, `/apps` (collection), or another app's namespace. That's by design.
+
+**Old client code calls `POST/PATCH/DELETE /dashboard/api/apps` and gets `405`.**
+The runtime mutation API has been removed. Apps are now declared in `apps.d/*.json` and changes are applied with `SIGHUP` (added/updated/removed are diffed and logged). Migrate any scripts that called `/sign` or `/publish` to the public Pusher REST endpoints (`POST /apps/{id}/auth`, `POST /apps/{id}/events`).
+
+**Changed a port / global rate-limit / Redis URL in `config.json` and `SIGHUP` didn't pick it up.**
+By design. Only `apps.d/` (and inline `apps[]`) hot-reload. Global settings need a full restart. The reloader logs a `WARN` line when it detects a drifted global field — grep for `SIGHUP reload: global settings changed`.
+
+**Publish to a valid channel returns `401 Unauthorized`.**
+The app has a non-empty `channel_allow` and the channel name doesn't match any pattern. Either add the pattern or relax the allowlist. Check `/dashboard/api/apps/{id}` — the `channel_allow` value is in the redacted config card.
+
+**Subscribe returns `"App channel cap reached"`.**
+The app's `max_channels` is set and there are already that many distinct live channels. Either raise the cap or wait for an existing channel to go idle (vacated channels free a slot).
 
 **`/health` returns 200 but no clients can connect.**
 Check `apps[].enabled`, then check that the reverse proxy passes the `Upgrade` header through, then check `max_total_connections`.
@@ -1093,11 +1263,16 @@ The SSE stream lost its connection — usually a reverse-proxy `proxy_read_timeo
 
 Things the project does **not** do today and may add later (in no particular order):
 
-- Native TLS (`tls.enabled` is reserved; today TLS terminates at the reverse proxy)
-- Built-in authentication backend (currently bring-your-own via the `/apps/{id}/auth` endpoint)
-- Persistent message storage / replay (today: in-process ring buffer, lost on restart)
-- Multi-region edge deployment with global routing
-- gRPC admin API (today: HTTP + JSON only)
+- **Scoped tokens per app** — replace `apps[].secret` with multiple `tokens[]`, each with its own scopes (`publish` / `subscribe` / `presence`), channel-pattern allowlist, expiry, and last-used timestamp. Today's `channel_allow` is a per-app allowlist; tokens would let one CI publisher and one browser subscriber on the same app each have a credential that can't impersonate the other.
+- **`inotify` watch on `apps.d/`** — pick up file changes without an explicit `SIGHUP`. Today: `kill -HUP <pid>` (or `systemctl reload`).
+- **NATS adapter** alongside Redis — subject-filtered fan-out so each node only receives messages for channels it has subscribers on; no SPOF.
+- **Per-app egress / bandwidth quotas** — today there's per-app inbound rate (`rate_limit`), connection cap (`max_connections`), and channel cap (`max_channels`); missing is per-app outbound bytes/s and presence-member cap.
+- **Presence checkpoint** to NATS KV / Redis — restart-safe "who's online".
+- **Audit log to structured JSON** — every connect / subscribe / publish / disconnect / admin-read with `app_id`, `socket_id`, IP — for ingestion into Loki / Datadog / CloudWatch.
+- **Native TLS** (`tls.enabled` is reserved; today TLS terminates at the reverse proxy)
+- **Persistent message storage / replay** with `last-event-id` resume on reconnect
+- **Kubernetes Operator + `PusherApp` CRD** — `kubectl apply -f myapp.yaml` materializes into the data plane's ConfigMap
+- **Built-in authentication backend** (currently bring-your-own via the `/apps/{id}/auth` endpoint)
 
 PRs welcome for any of the above.
 
