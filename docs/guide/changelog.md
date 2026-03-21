@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+**Single-instance focus and security hardening.** pusher-server now targets one instance on a VPS; the multi-node Redis adapter is gone.
+
+### Breaking
+- **Redis adapter removed.** The `redis` config block (and `REDIS_ENABLED` / `REDIS_URL`) is ignored. Run a single instance.
+- **`POST /apps/{id}/auth` must be signed** like any other REST call. Unsigned requests get `403`.
+- **REST signature checks are stricter:** `auth_timestamp` is required, `auth_key` must match the app key, and `body_md5` is required for non-empty bodies.
+- **Admin dashboard requires a key.** The server refuses to start with `admin.enabled = true` and no `admin.key`. Without a config file, the dashboard is on only when `ADMIN_KEY` is set.
+- **Debug Console publish/sign are opt-in** via `admin.debug_console` (default `false`), admin key only.
+- **Dashboard Settings page removed**, along with the "New app" / "Delete app" controls. They called the app-mutation API that no longer exists; manage apps in `apps.d/`.
+
+### Fixed
+- REST signatures now cover every query parameter, so `GET /apps/{id}/channels?filter_by_prefix=…&info=…` from the official Pusher libraries verifies.
+- `batch_events` is no longer capped at the single-event body size; it accepts up to 10 events, each with its own `max_event_payload_kb` limit, and validates the whole batch before publishing any of it.
+- Event `data` larger than `max_event_payload_kb` is rejected with `413`.
+- SSE streams now count toward the global, per-app and per-IP connection caps, and respect the app's `channel_allow`.
+- **Security:** `client-*` events are only relayed on channels the sender has subscribed to. Before, any connected client could inject events into any private/presence channel.
+- `pusher:unsubscribe` sent the pusher-js way (`data.channel`) now works. Before, it was ignored until the socket disconnected.
+- Presence: integer `user_id`s (Laravel's default) are accepted instead of collapsing to `""`. `member_added` / `member_removed` fire once per user, not per tab, and member counts/lists are per user.
+- `member_added`, `member_removed` and `client_event` webhooks now actually fire. REST publishes no longer (wrongly) fire `client_event`.
+- Channel auth signatures on subscribe are compared in constant time.
+- The Debug Console's sign/publish work again (they called endpoints that had been removed).
+
+### Added
+- `deploy/`: a single-VPS kit (Docker Compose + Caddy with automatic HTTPS, or systemd + nginx), hardened config, and a [Connect your app](/guide/connect-your-app) guide.
+- `trusted_proxies` — resolve the real client IP from `X-Forwarded-For` / `X-Real-IP` when behind nginx / Caddy, so `max_connections_per_ip` and the dashboard see real IPs.
+
 ## v0.5.0
 
 **Pulse-style operational telemetry.** A full Horizon/Pulse-equivalent observability layer is now built into the dashboard. Everything is in-memory, bounded, and zero new external dependencies (besides `sysinfo` for cross-platform CPU/RSS readings).

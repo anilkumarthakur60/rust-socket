@@ -1,19 +1,23 @@
 use crate::{
     channel::ChannelManager,
+    connection::{ConnectionTracker, RejectReason},
     error::{ApiResult, AppError},
+    metrics,
     protocol::ChannelType,
     router::state::AppState,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
+    http::{HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse,
+        IntoResponse, Response,
     },
 };
 use futures_util::Stream;
 use rand::Rng;
 use std::{
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -24,19 +28,64 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 ///
 /// Only public channels are supported (no auth). Each connection gets a unique
 /// socket_id so subscriber counts and exclusion logic are correct across
-/// concurrent SSE connections.
+/// concurrent SSE connections. SSE streams count toward the same global,
+/// per-app and per-IP connection caps as WebSockets.
 pub async fn sse_handler(
     Path((app_key, channel_name)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
-) -> ApiResult<impl IntoResponse> {
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
     let app = state
         .apps
         .get_by_key(&app_key)
         .filter(|a| a.enabled)
         .ok_or_else(|| AppError::AppNotFound(app_key))?;
 
-    if ChannelType::from_name(&channel_name).requires_auth() {
+    if ChannelType::from_name(&channel_name).requires_auth() || !app.channel_allowed(&channel_name)
+    {
         return Err(AppError::Unauthorized);
+    }
+    if channel_name.is_empty() || channel_name.len() > state.config.max_channel_name_length {
+        return Err(AppError::InvalidChannelName(channel_name));
+    }
+
+    if *state.shutdown.borrow() {
+        metrics::CONNECTIONS_SHED
+            .with_label_values(&["shutting_down"])
+            .inc();
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "1")],
+            "server shutting down",
+        )
+            .into_response());
+    }
+
+    let remote_ip = state.trusted_proxies.client_ip(remote.ip(), &headers);
+    if let Err(reason) =
+        state
+            .connections
+            .try_register(&app.id, app.max_connections, Some(remote_ip))
+    {
+        // Same metrics as the WebSocket path in `connection::run`.
+        match reason {
+            RejectReason::AppLimit => metrics::CONNECTIONS_REJECTED
+                .with_label_values(&[&app.id])
+                .inc(),
+            RejectReason::GlobalLimit => metrics::CONNECTIONS_SHED
+                .with_label_values(&["global_cap"])
+                .inc(),
+            RejectReason::PerIpLimit => metrics::CONNECTIONS_SHED
+                .with_label_values(&["per_ip_cap"])
+                .inc(),
+        }
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "5")],
+            "connection limit reached",
+        )
+            .into_response());
     }
 
     let socket_id = {
@@ -44,11 +93,13 @@ pub async fn sse_handler(
         format!("sse-{}.{}", rng.gen::<u32>(), rng.gen::<u32>())
     };
 
-    let rx = state
+    let (rx, _) = state
         .channels
         .subscribe(&app.id, &channel_name, &socket_id, None);
 
     let guard = SseCleanup {
+        connections: state.connections.clone(),
+        remote_ip,
         channel_manager: state.channels.clone(),
         app_id: app.id.clone(),
         channel_name: channel_name.clone(),
@@ -66,14 +117,17 @@ pub async fn sse_handler(
         inner,
         _guard: guard,
     })
-    .keep_alive(KeepAlive::default()))
+    .keep_alive(KeepAlive::default())
+    .into_response())
 }
 
 // ── SSE cleanup guard ─────────────────────────────────────────────────────────
 
-/// Calls `channel_manager.unsubscribe` when the SSE connection is dropped,
-/// keeping `subscriber_count` accurate.
+/// Unsubscribes and releases the connection slot when the SSE connection is
+/// dropped, keeping `subscriber_count` and the connection caps accurate.
 struct SseCleanup {
+    connections: Arc<ConnectionTracker>,
+    remote_ip: IpAddr,
     channel_manager: Arc<ChannelManager>,
     app_id: String,
     channel_name: String,
@@ -85,6 +139,8 @@ impl Drop for SseCleanup {
         let _ = self
             .channel_manager
             .unsubscribe(&self.app_id, &self.channel_name, &self.socket_id);
+        self.connections
+            .unregister(&self.app_id, Some(self.remote_ip));
     }
 }
 

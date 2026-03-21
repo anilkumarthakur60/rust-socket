@@ -1,10 +1,11 @@
 use crate::{
     app::AppRegistry,
     channel::ChannelManager,
+    client_ip::TrustedProxies,
     config::Config,
     connection::ConnectionTracker,
     observability::{ConnectionRegistry, ProcessSampler, Recorder, ThroughputHistory},
-    pubsub::{redis::RedisAdapter, webhook::WebhookJob},
+    pubsub::webhook::WebhookJob,
 };
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
@@ -16,10 +17,11 @@ pub struct AppState {
     pub connections: Arc<ConnectionTracker>,
     pub webhook_tx: mpsc::Sender<WebhookJob>,
     pub config: Arc<Config>,
-    pub redis: Option<Arc<RedisAdapter>>,
     /// Cloned into every connection actor. Set to `true` on SIGTERM/Ctrl-C
     /// so each socket can send a goodbye frame and close cleanly.
     pub shutdown: watch::Receiver<bool>,
+    /// Resolves the real client IP from forwarded headers set by these peers.
+    pub trusted_proxies: TrustedProxies,
 
     // ── Pulse-style operational telemetry ─────────────────────────────────────
     /// Recent events / errors ring buffers powering the dashboard's tail and

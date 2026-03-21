@@ -30,6 +30,23 @@ pub async fn health_handler() -> Json<Value> {
     Json(json!({ "status": "ok", "timestamp": Utc::now().to_rfc3339() }))
 }
 
+// ── GET /version ──────────────────────────────────────────────────────────────
+//
+// Public, unauthenticated — exactly the same posture as /health. Lets external
+// tooling diff "which version is this node running?" across a cluster without
+// scraping logs.
+
+pub async fn version_handler() -> Json<Value> {
+    Json(json!({
+        "version":    env!("CARGO_PKG_VERSION"),
+        "name":       env!("CARGO_PKG_NAME"),
+        // option_env! returns None when the variable isn't set at build time —
+        // build.rs (if added later) can populate GIT_SHA and BUILD_TIME.
+        "git_sha":    option_env!("GIT_SHA"),
+        "build_time": option_env!("BUILD_TIME"),
+    }))
+}
+
 // ── GET /stats ────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]

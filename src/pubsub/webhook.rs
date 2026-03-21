@@ -24,6 +24,24 @@ pub struct WebhookEvent {
     pub data: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socket_id: Option<String>,
+    /// For `member_added` / `member_removed`, and `client_event` on presence
+    /// channels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
+impl WebhookEvent {
+    /// An event with just `name` and `channel` set.
+    pub fn new(name: &str, channel: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            channel: channel.to_string(),
+            event: None,
+            data: None,
+            socket_id: None,
+            user_id: None,
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -1,4 +1,5 @@
 use dashmap::DashMap;
+use std::net::IpAddr;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -6,45 +7,61 @@ use std::sync::{
 
 /// Reason a connection was refused at registration time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Each variant genuinely is a "limit"; the shared suffix is the right name.
+#[allow(clippy::enum_variant_names)]
 pub enum RejectReason {
     AppLimit,
     GlobalLimit,
+    PerIpLimit,
 }
 
-/// Tracks live WebSocket connection counts per app and globally.
+/// Tracks live WebSocket connection counts per app, per source IP, and globally.
 ///
-/// Used to enforce per-app `max_connections` and a process-wide hard cap
-/// without a mutex on the hot accept path — all operations are CAS atomics.
+/// Used to enforce per-app `max_connections`, per-IP `max_connections_per_ip`,
+/// and a process-wide hard cap without a mutex on the hot accept path — all
+/// operations are CAS atomics. The per-IP table prevents a single noisy client
+/// (misconfigured loop, abuse) from exhausting an app's slot budget.
 #[derive(Clone)]
 pub struct ConnectionTracker {
     counts: Arc<DashMap<String, Arc<AtomicUsize>>>,
+    per_ip: Arc<DashMap<IpAddr, Arc<AtomicUsize>>>,
     total: Arc<AtomicUsize>,
     /// Process-wide cap. `0` means unlimited.
     global_max: usize,
+    /// Per-IP cap. `0` means unlimited.
+    per_ip_max: usize,
 }
 
 impl Default for ConnectionTracker {
     fn default() -> Self {
-        Self::new(0)
+        Self::new(0, 0)
     }
 }
 
 impl ConnectionTracker {
-    pub fn new(global_max: usize) -> Self {
+    pub fn new(global_max: usize, per_ip_max: usize) -> Self {
         Self {
             counts: Arc::new(DashMap::new()),
+            per_ip: Arc::new(DashMap::new()),
             total: Arc::new(AtomicUsize::new(0)),
             global_max,
+            per_ip_max,
         }
     }
 
-    /// Atomically check and increment the connection count for `app_id`.
+    /// Atomically check and increment the connection counts for `app_id` (and
+    /// `remote_ip`, if a per-IP cap is set).
     ///
     /// Returns `Ok(())` on success. Returns `Err(reason)` so the caller can
     /// respond with the right Pusher error code and metric label.
-    pub fn try_register(&self, app_id: &str, max_connections: usize) -> Result<(), RejectReason> {
-        // Reserve a global slot first so a CAS race on the per-app counter
-        // can't oversubscribe the process limit.
+    pub fn try_register(
+        &self,
+        app_id: &str,
+        max_connections: usize,
+        remote_ip: Option<IpAddr>,
+    ) -> Result<(), RejectReason> {
+        // 1. Global slot — reserve first so a CAS race on the per-app counter
+        //    can't oversubscribe the process limit.
         if self.global_max > 0 {
             loop {
                 let cur = self.total.load(Ordering::Relaxed);
@@ -63,6 +80,40 @@ impl ConnectionTracker {
             self.total.fetch_add(1, Ordering::Relaxed);
         }
 
+        // 2. Per-IP slot, if enabled. Done before app slot so a per-IP
+        //    rejection doesn't have to roll back two counters.
+        let ip_counter = if self.per_ip_max > 0 {
+            if let Some(ip) = remote_ip {
+                let counter = self
+                    .per_ip
+                    .entry(ip)
+                    .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                    .clone();
+                loop {
+                    let current = counter.load(Ordering::Relaxed);
+                    if current >= self.per_ip_max {
+                        self.total.fetch_sub(1, Ordering::Relaxed);
+                        return Err(RejectReason::PerIpLimit);
+                    }
+                    if counter
+                        .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                Some(counter)
+            } else {
+                // No IP available (proxy headers off, ConnectInfo unset). Skip
+                // the per-IP check rather than rejecting silently — log
+                // upstream so the operator knows to fix their proxy.
+                None
+            }
+        } else {
+            None
+        };
+
+        // 3. Per-app slot.
         let counter = self
             .counts
             .entry(app_id.to_string())
@@ -72,8 +123,11 @@ impl ConnectionTracker {
         loop {
             let current = counter.load(Ordering::Relaxed);
             if current >= max_connections {
-                // Roll back the global reservation.
+                // Roll back global and per-IP reservations.
                 self.total.fetch_sub(1, Ordering::Relaxed);
+                if let Some(c) = ip_counter {
+                    c.fetch_sub(1, Ordering::Relaxed);
+                }
                 return Err(RejectReason::AppLimit);
             }
             if counter
@@ -85,10 +139,15 @@ impl ConnectionTracker {
         }
     }
 
-    pub fn unregister(&self, app_id: &str) {
+    pub fn unregister(&self, app_id: &str, remote_ip: Option<IpAddr>) {
         if let Some(counter) = self.counts.get(app_id) {
             counter.fetch_sub(1, Ordering::Relaxed);
             self.total.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(ip) = remote_ip {
+            if let Some(c) = self.per_ip.get(&ip) {
+                c.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -105,5 +164,18 @@ impl ConnectionTracker {
 
     pub fn global_max(&self) -> usize {
         self.global_max
+    }
+
+    pub fn per_ip_max(&self) -> usize {
+        self.per_ip_max
+    }
+
+    /// Count of live connections from one specific IP — useful for the
+    /// dashboard's "abusive IP" debug view (not yet implemented).
+    pub fn per_ip_count(&self, ip: &IpAddr) -> usize {
+        self.per_ip
+            .get(ip)
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 }

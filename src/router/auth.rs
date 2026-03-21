@@ -2,10 +2,10 @@ use crate::{
     crypto::sign_channel_auth,
     error::{ApiResult, AppError},
     protocol::ChannelType,
-    router::state::AppState,
+    router::{signature::verify_signed, state::AppState},
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, RawQuery, State},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -26,15 +26,38 @@ pub struct AuthResponse {
 }
 
 /// `POST /apps/{app_id}/auth` — sign a channel auth token.
+///
+/// Server-to-server only: the request must carry a Pusher REST signature
+/// (same as `/events`). Your backend authorizes the user first, then calls
+/// this; a browser must never reach it directly, otherwise anyone could
+/// subscribe to any private/presence channel.
 pub async fn auth_handler(
     Path(app_id): Path<String>,
+    RawQuery(query): RawQuery,
     State(state): State<Arc<AppState>>,
-    Json(body): Json<AuthRequest>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Json<AuthResponse>> {
-    let app = state
-        .apps
-        .get_by_id(&app_id)
-        .ok_or_else(|| AppError::AppNotFound(app_id.clone()))?;
+    let app = verify_signed(
+        &state,
+        &app_id,
+        "POST",
+        &format!("/apps/{app_id}/auth"),
+        query.as_deref(),
+        &body,
+    )?;
+    let body: AuthRequest = serde_json::from_slice(&body)?;
+
+    // Pusher socket ids are `<digits>.<digits>`; anything else can't belong
+    // to a live connection.
+    let valid_socket_id = body.socket_id.split_once('.').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+    });
+    if !valid_socket_id {
+        return Err(AppError::Unauthorized);
+    }
 
     if !ChannelType::from_name(&body.channel_name).requires_auth() {
         return Err(AppError::Unauthorized);

@@ -1,10 +1,10 @@
 use crate::{
     error::{ApiResult, AppError},
     protocol::ChannelType,
-    router::{events::SignedQuery, state::AppState},
+    router::{signature::verify_signed, state::AppState},
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     Json,
 };
 use serde::Deserialize;
@@ -16,8 +16,6 @@ use std::{collections::HashMap, sync::Arc};
 /// `filter_by_prefix` and `info` extend the standard signed-query params.
 #[derive(Deserialize)]
 pub struct ChannelsQuery {
-    #[serde(flatten)]
-    pub auth: SignedQuery,
     pub filter_by_prefix: Option<String>,
     pub info: Option<String>,
 }
@@ -25,15 +23,16 @@ pub struct ChannelsQuery {
 pub async fn get_channels(
     Path(app_id): Path<String>,
     Query(q): Query<ChannelsQuery>,
+    RawQuery(query): RawQuery,
     State(state): State<Arc<AppState>>,
-    _body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    super::events::verify_signed(
+    verify_signed(
         &state,
         &app_id,
         "GET",
         &format!("/apps/{app_id}/channels"),
-        &q.auth,
+        query.as_deref(),
+        &[],
     )?;
 
     let prefix = q.filter_by_prefix.as_deref().unwrap_or("");
@@ -72,16 +71,16 @@ pub async fn get_channels(
 
 pub async fn get_channel(
     Path((app_id, channel_name)): Path<(String, String)>,
-    Query(q): Query<SignedQuery>,
+    RawQuery(query): RawQuery,
     State(state): State<Arc<AppState>>,
-    _body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    super::events::verify_signed(
+    verify_signed(
         &state,
         &app_id,
         "GET",
         &format!("/apps/{app_id}/channels/{channel_name}"),
-        &q,
+        query.as_deref(),
+        &[],
     )?;
 
     let info = state.channels.channel_info(&app_id, &channel_name);
@@ -105,16 +104,16 @@ pub async fn get_channel(
 
 pub async fn get_channel_users(
     Path((app_id, channel_name)): Path<(String, String)>,
-    Query(q): Query<SignedQuery>,
+    RawQuery(query): RawQuery,
     State(state): State<Arc<AppState>>,
-    _body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    super::events::verify_signed(
+    verify_signed(
         &state,
         &app_id,
         "GET",
         &format!("/apps/{app_id}/channels/{channel_name}/users"),
-        &q,
+        query.as_deref(),
+        &[],
     )?;
 
     if ChannelType::from_name(&channel_name) != ChannelType::Presence {

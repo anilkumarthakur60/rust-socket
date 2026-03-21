@@ -1,0 +1,45 @@
+# systemd unit for running the binary directly (no Docker), behind nginx or
+# Caddy on the same host. See deploy/README.md, "Option B".
+#
+#   sudo cp pusher-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pusher-server
+#   sudo systemctl reload pusher-server     # re-read apps.d/ (SIGHUP)
+
+[Unit]
+Description=pusher-server (Pusher-compatible WebSocket server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pusher
+Group=pusher
+WorkingDirectory=/etc/pusher-server
+Environment=CONFIG_PATH=/etc/pusher-server/config.json
+Environment=RUST_LOG=info
+# ADMIN_KEY and app secrets live here (chmod 600, owned by root).
+EnvironmentFile=/etc/pusher-server/env
+ExecStart=/usr/local/bin/pusher-server serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+
+# One fd per socket.
+LimitNOFILE=1048576
+# Must exceed shutdown_grace_period_secs.
+TimeoutStopSec=20
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=/etc/pusher-server
+
+[Install]
+WantedBy=multi-user.target

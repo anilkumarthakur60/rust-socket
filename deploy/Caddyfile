@@ -1,0 +1,17 @@
+# TLS certificates are obtained and renewed automatically for PUSHER_DOMAIN.
+# The domain's DNS A/AAAA record must point at this VPS and ports 80/443
+# must be open.
+{$PUSHER_DOMAIN} {
+	# Prometheus metrics and per-app stats are unauthenticated: keep them off
+	# the public internet. Scrape them from the host instead
+	# (`docker compose exec`, an SSH tunnel, or a private network).
+	@internal path /metrics /stats
+	respond @internal 404
+
+	# WebSockets, SSE, REST and the dashboard. Caddy upgrades WebSockets,
+	# streams SSE unbuffered, and sets X-Forwarded-For automatically.
+	reverse_proxy pusher-server:6001 {
+		# Keep open sockets alive across `caddy reload`.
+		stream_close_delay 5m
+	}
+}

@@ -11,10 +11,12 @@ Every REST request must carry these query parameters:
 | `auth_key` | The app `key` |
 | `auth_timestamp` | Unix timestamp (seconds). Must be within ±600 s of server time |
 | `auth_version` | Always `"1.0"` |
-| `body_md5` | MD5 hex digest of the raw request body (POST only) |
+| `body_md5` | MD5 hex digest of the raw request body. Required whenever the body is non-empty |
 | `auth_signature` | HMAC-SHA256 of `METHOD\nPATH\nQUERY_STRING` |
 
-The query string is built by sorting all auth params alphabetically and joining with `&`.
+`auth_key` must equal the app's key and `auth_timestamp` is required. The signed query string contains **every** query parameter except `auth_signature` (including e.g. `filter_by_prefix` and `info`), keys lowercased, sorted alphabetically, joined as `key=value` with `&`. This matches the official Pusher server libraries.
+
+The same rules apply to `POST /apps/{id}/auth`.
 
 ### Signing example (bash)
 
@@ -60,7 +62,7 @@ Broadcast a single event to one or more channels.
 | Field | Type | Required | Description |
 |---|---|:---:|---|
 | `name` | string | ✅ | Event name. Must not start with `pusher:` |
-| `data` | string | ✅ | Event payload. Must be a JSON string |
+| `data` | string | ✅ | Event payload. Must be a JSON string, at most `max_event_payload_kb` (default 100 KB) |
 | `channel` | string | one of | Target channel name |
 | `channels` | string[] | one of | Target multiple channels (max `max_event_channels_at_once`) |
 | `socket_id` | string | No | Exclude this socket from receiving the event |
@@ -78,6 +80,7 @@ Broadcast a single event to one or more channels.
 |---|---|---|
 | `400` | `Invalid event name` | Event name too long |
 | `400` | `Too many channels` | `channels` array exceeds `max_event_channels_at_once` |
+| `413` | `Event data exceeds N KB` | `data` is larger than `max_event_payload_kb` |
 | `403` | `Invalid signature` | HMAC mismatch or `body_md5` mismatch |
 | `401` | `Unauthorized` | `auth_timestamp` outside ±600 s window |
 | `404` | `App not found` | Unknown `app_id` |
@@ -108,7 +111,9 @@ Broadcast multiple events in a single HTTP call.
 }
 ```
 
-Events are broadcast sequentially in the order given.
+At most **10 events** per batch (`400` otherwise). Each event's `data` has the same `max_event_payload_kb` cap as `/events`, so a batch body can be up to ~10× larger than a single-event body.
+
+Every event is validated before any is published: if one event is invalid, the whole batch is rejected and nothing is delivered. Otherwise events are broadcast in the order given.
 
 ### Response
 
@@ -282,6 +287,8 @@ Server-Sent Events fallback for environments that cannot use WebSockets (e.g. HT
 - Public channels only (no auth)
 - Receive-only (cannot send `client-*` events)
 - Each SSE connection counts as one subscriber
+- Each SSE connection counts toward `max_total_connections`, the app's `max_connections`, and `max_connections_per_ip`. Over a cap → `503` with `Retry-After`
+- The app's `channel_allow` list applies (`401` if the channel isn't allowed)
 
 ```js
 const source = new EventSource('http://localhost:6001/sse/my-app-key/my-channel')

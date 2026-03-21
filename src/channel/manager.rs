@@ -78,42 +78,56 @@ impl ChannelManager {
 
     // ── Subscribe ─────────────────────────────────────────────────────────────
 
+    /// Subscribe a socket. Returns the receiver and, for presence channels,
+    /// the `user_id` if this is that user's first socket in the channel
+    /// (Pusher only announces `member_added` once per user, not per tab).
     pub fn subscribe(
         &self,
         app_id: &str,
         channel: &str,
         socket_id: &str,
         presence_member: Option<PresenceMember>,
-    ) -> broadcast::Receiver<ChannelMessage> {
+    ) -> (broadcast::Receiver<ChannelMessage>, Option<String>) {
         let ch = self.get_or_create(app_id, channel);
         ch.subscriber_count.fetch_add(1, Ordering::Relaxed);
 
+        let mut member_added = None;
         if let Some(member) = presence_member {
+            let is_new_user = !ch.presence.iter().any(|m| m.user_id == member.user_id);
             ch.presence.insert(socket_id.to_string(), member.clone());
-            let event = ServerEvent::member_added(channel, &member.user_id, member.user_info);
-            let _ = ch.tx.send(ChannelMessage::excluding(
-                event.to_arc_str(),
-                Arc::from(socket_id),
-            ));
+            if is_new_user {
+                let event = ServerEvent::member_added(channel, &member.user_id, member.user_info);
+                let _ = ch.tx.send(ChannelMessage::excluding(
+                    event.to_arc_str(),
+                    Arc::from(socket_id),
+                ));
+                member_added = Some(member.user_id);
+            }
         }
 
         debug!("subscribed socket={socket_id} channel={app_id}/{channel}");
-        ch.tx.subscribe()
+        (ch.tx.subscribe(), member_added)
     }
 
     // ── Unsubscribe ───────────────────────────────────────────────────────────
 
-    /// Unsubscribe a socket from a channel. Returns `true` if the channel is
-    /// now vacant (last subscriber left), so callers can fire `channel_vacated`
-    /// webhooks without coupling the manager to the webhook system.
-    pub fn unsubscribe(&self, app_id: &str, channel: &str, socket_id: &str) -> bool {
+    /// Unsubscribe a socket from a channel. Reports whether the channel is now
+    /// vacant and which presence user left (if it was their last socket), so
+    /// callers can fire `channel_vacated` / `member_removed` webhooks without
+    /// coupling the manager to the webhook system.
+    pub fn unsubscribe(&self, app_id: &str, channel: &str, socket_id: &str) -> Unsubscribed {
         let key = Self::key(app_id, channel);
+        let mut member_removed = None;
         let should_drop = if let Some(ch) = self.channels.get(&key) {
             // Fire member_removed BEFORE decrementing so remaining subscribers
-            // still receive the event through their bridge tasks.
+            // still receive the event through their bridge tasks. Only when
+            // the user has no other socket left in the channel.
             if let Some((_, member)) = ch.presence.remove(socket_id) {
-                let evt = ServerEvent::member_removed(channel, &member.user_id);
-                let _ = ch.tx.send(ChannelMessage::new(evt.to_arc_str()));
+                if !ch.presence.iter().any(|m| m.user_id == member.user_id) {
+                    let evt = ServerEvent::member_removed(channel, &member.user_id);
+                    let _ = ch.tx.send(ChannelMessage::new(evt.to_arc_str()));
+                    member_removed = Some(member.user_id);
+                }
             }
             let prev = ch.subscriber_count.fetch_sub(1, Ordering::AcqRel);
             debug!(
@@ -130,7 +144,10 @@ impl ChannelManager {
             metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).dec();
         }
 
-        should_drop
+        Unsubscribed {
+            vacant: should_drop,
+            member_removed,
+        }
     }
 
     // ── Publish ───────────────────────────────────────────────────────────────
@@ -164,6 +181,14 @@ impl ChannelManager {
 
     // ── Introspection ─────────────────────────────────────────────────────────
 
+    /// The presence `user_id` this socket joined `channel` with, if any.
+    pub fn presence_user_id(&self, app_id: &str, channel: &str, socket_id: &str) -> Option<String> {
+        self.get(app_id, channel)?
+            .presence
+            .get(socket_id)
+            .map(|m| m.user_id.clone())
+    }
+
     pub fn channel_info(&self, app_id: &str, channel: &str) -> ChannelInfo {
         match self.get(app_id, channel) {
             None => ChannelInfo {
@@ -173,8 +198,15 @@ impl ChannelManager {
             },
             Some(ch) => {
                 let is_presence = ChannelType::from_name(channel) == ChannelType::Presence;
-                let presence =
-                    is_presence.then(|| ch.presence.iter().map(|r| r.value().clone()).collect());
+                // One entry per user, even if they have several sockets open.
+                let presence = is_presence.then(|| {
+                    let mut seen = std::collections::HashSet::new();
+                    ch.presence
+                        .iter()
+                        .filter(|r| seen.insert(r.user_id.clone()))
+                        .map(|r| r.value().clone())
+                        .collect()
+                });
                 ChannelInfo {
                     occupied: true,
                     subscriber_count: ch.subscriber_count.load(Ordering::Relaxed),
@@ -247,6 +279,15 @@ pub struct ChannelStats {
     pub channel_type: &'static str,
     pub subscribers: usize,
     pub messages_published: u64,
+}
+
+/// Result of `ChannelManager::unsubscribe`.
+#[derive(Debug)]
+pub struct Unsubscribed {
+    /// The last subscriber left; the channel was dropped.
+    pub vacant: bool,
+    /// Presence user whose last socket just left the channel.
+    pub member_removed: Option<String>,
 }
 
 // ── ChannelInfo ───────────────────────────────────────────────────────────────

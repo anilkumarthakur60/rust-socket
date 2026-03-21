@@ -37,8 +37,8 @@ features:
     details: Connect, subscribe, and publish without leaving the dashboard. Auth signing happens server-side so app secrets never reach the browser. The kind of console Pusher charges $99/month for, included.
 
   - icon: 🌐
-    title: Horizontal scaling
-    details: Redis pub/sub adapter for cross-node broadcast with exponential-backoff reconnect. Run as many nodes as you need behind a round-robin LB — no sticky sessions required.
+    title: One binary, no dependencies
+    details: Runs as a single instance on any VPS — no Redis, no database, no broker. All channel and presence state lives in memory; scale up the box when you need more.
 
   - icon: ♻️
     title: Hot-reload of tenants
@@ -85,6 +85,5 @@ docker run -p 6001:6001 ghcr.io/anilkumarthakur60/pusher-server:0.5.0
 | Hot-reload of tenants    | ✅ | partial | ❌ | n/a |
 | Prometheus metrics       | ✅ | ✅ | partial | ❌ |
 | Memory per idle conn     | ~10 KB | ~25 KB | ~50 KB | n/a |
-| Horizontal scaling       | ✅ Redis | ✅ Redis | ✅ Redis | ✅ |
 
 </div>

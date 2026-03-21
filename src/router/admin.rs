@@ -146,14 +146,13 @@ pub async fn require_admin_key(
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(ref required) = state.config.admin.key else {
-        // Admin key unset → no auth (dev mode). Same posture as before.
-        return next.run(req).await;
-    };
-
+    // Config validation guarantees a key when the dashboard is enabled; if it
+    // is somehow missing, fail closed rather than serving unauthenticated.
     let provided = extract_provided_key(&req);
-    if constant_time_eq(provided.as_bytes(), required.as_bytes()) {
-        return next.run(req).await;
+    if let Some(ref required) = state.config.admin.key {
+        if !required.is_empty() && constant_time_eq(provided.as_bytes(), required.as_bytes()) {
+            return next.run(req).await;
+        }
     }
 
     // Fall back to per-app viewer_key if the path scopes to one app.
@@ -574,11 +573,11 @@ pub async fn process_info(State(state): State<Arc<AppState>>) -> Json<Value> {
         "uptime_secs":           uptime_secs,
         "uptime_human":          humanize_secs(uptime_secs),
         "worker_threads":        state.config.worker_threads(),
-        "redis_enabled":         state.config.redis.enabled,
         "max_total_connections": state.config.max_total_connections,
         "shutdown_grace_secs":   state.config.shutdown_grace_period_secs,
         "global_max":            state.connections.global_max(),
         "shutting_down":         *state.shutdown.borrow(),
+        "debug_console":         state.config.admin.debug_console,
         "pid":                   snap.pid,
         "cpu_percent":           snap.cpu_percent,
         "rss_mb":                snap.rss_mb,

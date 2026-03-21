@@ -22,7 +22,6 @@ It is written entirely in Rust on Tokio + Axum and ships as a single 4.9 MB stri
 | Hot-reload of tenants          | ✅      | partial | ❌     |
 | Prometheus metrics             | ✅      | ✅      | partial |
 | Structured JSON logs           | ✅      | partial | ❌     |
-| Redis horizontal-scale adapter | ✅      | ✅      | ✅     |
 | Zero-copy `Arc<str>` broadcast | ✅      | ❌      | ❌     |
 | WebSocket-aware graceful shutdown | ✅   | ❌      | ❌     |
 
@@ -106,7 +105,6 @@ src/
 │   └── throughput.rs     Three-tier rolling throughput history
 │
 ├── pubsub/
-│   ├── redis.rs          RedisAdapter — pub + listener with backoff
 │   └── webhook.rs        WebhookWorker — concurrent delivery, recorder hooks
 │
 └── router/

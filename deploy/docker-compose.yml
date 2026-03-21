@@ -1,0 +1,60 @@
+# Single-instance VPS deployment: pusher-server behind Caddy (automatic
+# HTTPS via Let's Encrypt). Only Caddy is exposed to the internet.
+#
+#   cp .env.example .env            # set PUSHER_DOMAIN, ADMIN_KEY, app secrets
+#   cp apps.d/my-app.json.example apps.d/my-app.json
+#   docker compose up -d --build
+#
+# See deploy/README.md for the full walkthrough.
+
+services:
+  pusher-server:
+    build: ..
+    image: pusher-server:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      RUST_LOG: info
+      CONFIG_PATH: /app/config.json
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./apps.d:/app/apps.d:ro
+    # Not published on the host: Caddy reaches it over the compose network.
+    expose:
+      - "6001"
+    ulimits:
+      nofile: { soft: 1048576, hard: 1048576 }
+    # Must exceed `shutdown_grace_period_secs` in config.json so clients get
+    # the 4200 "reconnect" frame instead of a hard kill.
+    stop_grace_period: 20s
+    networks:
+      pusher:
+        ipv4_address: 172.30.0.10
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [pusher-server]
+    env_file: .env
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      pusher:
+        ipv4_address: 172.30.0.2
+
+networks:
+  pusher:
+    ipam:
+      config:
+        # Fixed subnet so config.json can list it in `trusted_proxies`.
+        - subnet: 172.30.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:

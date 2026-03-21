@@ -21,6 +21,10 @@ pub enum AppError {
     InvalidChannelName(String),
     #[error("Too many channels")]
     TooManyChannels,
+    #[error("Event data exceeds {0} KB")]
+    PayloadTooLarge(usize),
+    #[error("Batch exceeds {0} events")]
+    BatchTooLarge(usize),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Internal error: {0}")]
@@ -36,6 +40,8 @@ impl IntoResponse for AppError {
             AppError::InvalidEventName(_) => StatusCode::BAD_REQUEST,
             AppError::InvalidChannelName(_) => StatusCode::BAD_REQUEST,
             AppError::TooManyChannels => StatusCode::BAD_REQUEST,
+            AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::BatchTooLarge(_) => StatusCode::BAD_REQUEST,
             AppError::Json(_) => StatusCode::BAD_REQUEST,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };

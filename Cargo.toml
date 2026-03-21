@@ -55,8 +55,6 @@ governor = "0.6"
 prometheus = { version = "0.13", features = ["process"] }
 once_cell = "1"
 
-# Redis pub/sub (horizontal scaling)
-redis = { version = "0.25", features = ["tokio-comp", "connection-manager"] }
 
 # HTTP client for webhooks
 reqwest = { version = "0.12", features = ["json"] }
@@ -76,6 +74,15 @@ rand = "0.8"
 
 # MD5 for Pusher body_md5 request verification
 md5 = "0.7"
+
+# Decodes the query string for Pusher REST signature verification (already
+# in the tree via axum/url).
+form_urlencoded = "1"
+
+# Filesystem watcher for opt-in auto-reload of apps.d/. Off by default — keeps
+# the SIGHUP path the canonical reload signal; `notify` runs as a separate
+# thread + tokio bridge only when `auto_reload = true`.
+notify = { version = "6", default-features = false, features = ["macos_kqueue"] }
 
 # Cross-platform process metrics (CPU%, RSS, FDs) for the dashboard.
 # `default-features = false` strips disk/network/sensors collectors we don't use,

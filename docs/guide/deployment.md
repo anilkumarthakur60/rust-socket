@@ -1,5 +1,32 @@
 # Deployment
 
+pusher-server runs as a **single instance**. All channel and presence state lives in memory, so there is no Redis or database to run. Scale by giving the machine more CPU and RAM.
+
+## VPS (recommended)
+
+The repo's [`deploy/`](https://github.com/anilkumarthakur60/rust-socket/tree/main/deploy) folder is a complete, ready-to-edit setup:
+
+| File | Purpose |
+|---|---|
+| `docker-compose.yml` + `Caddyfile` | pusher-server behind Caddy with automatic Let's Encrypt HTTPS |
+| `config.json` | Hardened config: connection caps, per-IP cap, `trusted_proxies`, JSON logs, `auto_reload` |
+| `apps.d/my-app.json.example`, `.env.example` | One app + its secret |
+| `pusher-server.service` + `nginx.conf` | The same without Docker (systemd + nginx + certbot) |
+
+```bash
+cd deploy
+cp .env.example .env                                  # domain, ADMIN_KEY, app secrets
+cp apps.d/my-app.json.example apps.d/my-app.json      # id / key / name
+docker compose up -d --build
+curl https://ws.example.com/health
+```
+
+Only ports 80 and 443 are exposed. Port 6001 stays on the internal network, and `/metrics` and `/stats` return 404 publicly. Full walkthrough: [`deploy/README.md`](https://github.com/anilkumarthakur60/rust-socket/blob/main/deploy/README.md). Then [connect your app](/guide/connect-your-app).
+
+::: tip Real client IPs
+Behind a proxy, the server only trusts `X-Forwarded-For` / `X-Real-IP` from addresses listed in `trusted_proxies`. The default (`127.0.0.1`, `::1`) fits nginx or Caddy on the same host. In the compose setup, Caddy has the fixed address `172.30.0.2`, and `deploy/config.json` lists exactly that.
+:::
+
 ## Docker
 
 The repo ships with a production `Dockerfile` at the project root. It's a 3-stage multi-stage build:
@@ -37,11 +64,9 @@ docker tag pusher-server:0.5.0 ghcr.io/<your-org>/pusher-server:0.5.0
 docker push ghcr.io/<your-org>/pusher-server:0.5.0
 ```
 
-### Docker Compose (with Redis)
+### Docker Compose
 
 ```yaml
-version: '3.9'
-
 services:
   pusher-server:
     build: .
@@ -49,39 +74,15 @@ services:
       - "6001:6001"
     environment:
       RUST_LOG: info
+      ADMIN_KEY: ${ADMIN_KEY}
     volumes:
       - ./config.json:/app/config.json:ro
-    depends_on:
-      redis:
-        condition: service_healthy
+      - ./apps.d:/app/apps.d:ro
     restart: unless-stopped
-
-  redis:
-    image: redis:7-alpine
-    command: redis-server --save "" --appendonly no
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-```
-
-```json
-{
-  "host": "0.0.0.0",
-  "port": 6001,
-  "apps": [{ "id": "app-1", "key": "key-1", "secret": "secret-1", "name": "App" }],
-  "redis": {
-    "enabled": true,
-    "url": "redis://redis:6379",
-    "channel": "pusher:broadcast"
-  }
-}
 ```
 
 ```bash
-docker compose up -d
+ADMIN_KEY="$(openssl rand -hex 24)" docker compose up -d
 ```
 
 ## systemd
@@ -90,8 +91,7 @@ docker compose up -d
 # /etc/systemd/system/pusher-server.service
 [Unit]
 Description=pusher-server WebSocket server
-After=network.target redis.service
-Wants=redis.service
+After=network.target
 
 [Service]
 Type=simple
@@ -131,9 +131,7 @@ sudo journalctl -u pusher-server -f
 
 ```nginx
 upstream pusher_backend {
-    least_conn;
     server 127.0.0.1:6001;
-    server 127.0.0.1:6002;   # second node (with Redis)
     keepalive 64;
 }
 
@@ -169,9 +167,7 @@ server {
 }
 ```
 
-::: tip Sticky sessions
-For single-node deployments (no Redis), ensure all WebSocket connections from the same app hit the same backend node. With Redis enabled, any node can handle any client.
-:::
+nginx on the same host connects from `127.0.0.1`, which is in the default `trusted_proxies`, so the `X-Forwarded-For` / `X-Real-IP` headers above give the server each client's real IP.
 
 ## Kubernetes
 
@@ -181,7 +177,7 @@ kind: Deployment
 metadata:
   name: pusher-server
 spec:
-  replicas: 3
+  replicas: 1   # single instance — state is in memory
   selector:
     matchLabels:
       app: pusher-server
@@ -244,8 +240,8 @@ kubectl create secret generic pusher-config \
   --from-file=config.json=./config.prod.json
 ```
 
-::: warning Redis required for Kubernetes
-When running multiple replicas, enable Redis so broadcasts reach all pods. Without Redis, a broadcast only reaches connections on the pod that received the REST call.
+::: warning Keep one replica
+All channel and presence state lives in the process, so run exactly one replica. With more, a broadcast only reaches connections on the pod that received the REST call.
 :::
 
 ## TLS
@@ -256,7 +252,7 @@ TLS is configured but currently terminates at the reverse proxy (Nginx/Traefik/A
 
 On `SIGTERM` (the signal Kubernetes, systemd, and Docker send to ask a process to stop) the server runs a coordinated drain:
 
-1. Every connected WebSocket receives a Pusher `error(4200)` "please reconnect" frame so clients can move to a healthy node.
+1. Every connected WebSocket receives a Pusher `error(4200)` "please reconnect" frame, so clients reconnect once the server is back.
 2. The HTTP listener stops accepting new TCP connections. New WebSocket upgrades that arrive during the drain return `503 Service Unavailable` with `Retry-After: 1`.
 3. Each connection's writer task drains its outbound queue and emits a clean WebSocket Close frame.
 4. After `shutdown_grace_period_secs` (default `30`) the process exits even if some sockets haven't closed.
@@ -291,7 +287,7 @@ Set `max_total_connections` to a value comfortably below your `LimitNOFILE` ceil
 This protects against:
 - Misconfigured clients in reconnect storms.
 - A single tenant configuring `max_connections` higher than the host can sustain.
-- File-descriptor exhaustion that would otherwise break unrelated subsystems (Redis, webhook HTTP client, log files).
+- File-descriptor exhaustion that would otherwise break unrelated subsystems (webhook HTTP client, log files).
 
 ## Health checks
 

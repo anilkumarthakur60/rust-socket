@@ -31,7 +31,7 @@ Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binar
 - [REST API reference](#rest-api-reference)
 - [Admin API reference](#admin-api-reference)
 - [Observability](#observability)
-- [Multi-node clustering](#multi-node-clustering)
+- [Scaling](#scaling)
 - [Webhooks](#webhooks)
 - [Graceful shutdown](#graceful-shutdown)
 - [Architecture](#architecture)
@@ -107,15 +107,18 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 **Operational features**
 
 - **Declarative apps (`apps.d/`)** — one JSON file per application. The directory is the source of truth; no HTTP endpoint can create, update, or delete an app.
-- **`SIGHUP` hot reload** — re-reads `config.json` + `apps.d/` and applies the diff. Added apps come live; removed apps disappear from the registry (new traffic rejected, existing sockets keep running); changed apps update in place. Global settings (port, rate-limit default, redis, total cap) still need a restart; the reloader logs a warning if any of those drifted.
+- **`SIGHUP` hot reload** — re-reads `config.json` + `apps.d/` and applies the diff. Added apps come live; removed apps disappear from the registry (new traffic rejected, existing sockets keep running); changed apps update in place. Global settings (port, rate-limit default, total cap) still need a restart; the reloader logs a warning if any of those drifted.
+- **Optional `auto_reload`** (off by default) — watches `apps.d/` with the OS file-notification API (inotify on Linux, kqueue on macOS) and triggers the same reload path automatically with a 500 ms debounce, so editor saves coalesce. SIGHUP still works either way.
+- **Per-IP connection cap** — process-wide `max_connections_per_ip` shed-counter on the upgrade path. New connections past the cap return Pusher 4004 with a source-IP message and a `connections_shed{reason="per_ip_cap"}` increment. Defends against a misconfigured client loop or single-host abuse without touching per-app caps.
+- **`/version` HTTP endpoint** — public read-only `{ "version", "name", "git_sha", "build_time" }`. Same posture as `/health` — useful for confirming which build is deployed.
+- **Audit log (`target = "audit"`)** — every connect / subscribe / unsubscribe / publish / disconnect emits a structured `tracing::info!` event on a dedicated target. Tail-grep friendly. Filter with `RUST_LOG="warn,audit=info"` to get the audit stream alone, or feed into Loki/Datadog/CloudWatch via the JSON `log_format`.
 - **`pusher-server check`** — pre-deploy validator. Loads the same config the server would load, expands `${VAR}` references, runs duplicate-id / duplicate-key / empty-secret checks, prints the redacted effective config, exits non-zero on any error. Wire into CI so a broken config can't reach prod.
 - **Per-app rate limits, channel caps, allowlists** — every app file can override the global rate-limit, cap distinct channels, and pin which channel names this app is allowed to publish or subscribe to (glob patterns). One noisy tenant can't starve quieter ones, and a stolen app secret can't be used to subscribe outside its agreed channel namespace.
-- **Graceful shutdown** — `SIGTERM` triggers a coordinated drain. Clients receive `error(4200)` "please reconnect" so SDKs roll over to a healthy node automatically.
+- **Graceful shutdown** — `SIGTERM` triggers a coordinated drain. Clients receive `error(4200)` "please reconnect", so SDKs reconnect automatically once the server is back up.
 - **Load shedding** — process-wide `max_total_connections` cap with structured rejection logs and `503 Retry-After`.
 - **Per-connection rate limiting** — token bucket on inbound frames, configurable per second.
 - **Bounded message queues** — slow consumers are shed without backing up the broadcaster.
 - **Webhook fan-out** — bounded queue + exponential-backoff retry (3 attempts) + overflow counter for HTTP webhook delivery on connect / disconnect / channel events.
-- **Redis pub/sub adapter** for horizontal scaling. Any node can serve any client; broadcasts on Node A reach connections on Node N.
 - **Single binary** — `cargo build --release` produces one ~12 MB executable. Distroless runtime image at ~25 MB total, runs as UID 65532, no shell, no package manager.
 - **CI** — fmt, `clippy -D warnings`, an end-to-end integration test (real WebSocket round-trip with signed REST publish), and Linux + macOS release builds on every push.
 - **k6 load test** ships in the repo (`scripts/loadtest.js`) — N concurrent subscribers + signed REST publishers + p99 latency assertion.
@@ -134,7 +137,6 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 | Prometheus `/metrics` | ✅ | partial | partial | n/a |
 | Webhook retry + DLQ counter | ✅ | ❌ | ❌ | ✅ |
 | Graceful drain on `SIGTERM` | ✅ | ❌ | partial | n/a |
-| Redis pub/sub multi-node | ✅ | ✅ | ✅ | n/a |
 | Declarative apps (GitOps, no runtime mutation) | ✅ | ❌ | ❌ | ❌ |
 | Per-app dashboard URL + viewer key | ✅ | ❌ | ❌ | partial |
 | Distroless container | ~25 MB | ~150 MB | ~250 MB | n/a |
@@ -151,13 +153,13 @@ Three personas, three trust levels — declarative, all the way down.
 
 What this means in practice:
 
-- **No runtime mutation.** There is no `POST/PATCH/DELETE` on apps, no `/sign`, no `/publish` admin shortcut. Apps come from files; changes need a deploy. This is intentional — a leaked admin key can read, but cannot reshape the system.
+- **No runtime mutation.** There is no `POST/PATCH/DELETE` on apps. Apps come from files; changes need a deploy or reload. The Debug Console's `/dashboard/api/sign` and `/dashboard/api/publish` exist only when `admin.debug_console` is `true` (off by default), so by default a leaked admin key can read, but cannot publish or reshape the system.
 - **Two key tiers.** `admin.key` (full read) and per-app `viewer_key` (single-tenant read). Both compared in constant time. The middleware refuses a `viewer_key` on any path that isn't `/dashboard/api/apps/{its own id}/*`.
 - **Secrets stay out of disk.** Every secret-bearing field accepts `${VAR}` indirection: `admin.key`, `apps[].secret`, `apps[].viewer_key`, `webhooks[].secret`. The validator resolves these and the dashboard never returns the raw value — `GET /dashboard/api/config` and `GET /dashboard/api/apps/{id}` return a redacted view with `"***"` in their place.
 - **Pre-deploy validation.** `pusher-server check` exits non-zero on any error (duplicate id, duplicate key, empty secret, missing env var). Wire it into CI; a broken config never starts a real server.
 - **Audit trail = git history.** Every app change is one commit. There is no "drift" between what's running and what's checked in, because the only way to change what's running is to change what's checked in.
 
-What this does **not** cover (yet): scoped tokens per consumer (one CI key vs one browser key with different patterns), automatic config reload on file change (today: process restart), mTLS between nodes, structured audit log to an external sink. See [Roadmap](#roadmap).
+What this does **not** cover (yet): scoped tokens per consumer (one CI key vs one browser key with different patterns), structured audit log to an external sink (today: the `audit` log target, shipped via your log collector). See [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -169,9 +171,9 @@ cd rust-socket
 ADMIN_KEY="$(openssl rand -hex 24)" cargo run --release
 ```
 
-Open `http://localhost:6001/dashboard`, paste the `ADMIN_KEY` you generated, and you're operating. Then click **Debug Console**, connect, subscribe to a channel, and publish a test event.
+Open `http://localhost:6001/dashboard`, paste the `ADMIN_KEY` you generated, and you're operating. Then click **Debug Console**, connect, and subscribe to a public channel.
 
-The bundled `config.json` ships with one demo app (`app-1` / `app-key-1` / `app-secret-1`) so you can connect a client immediately.
+With no `config.json`, the server runs one demo app from environment defaults (`app-1` / `app-key` / `app-secret`, overridable with `APP_ID` / `APP_KEY` / `APP_SECRET`) so you can connect a client immediately. The dashboard is enabled because `ADMIN_KEY` is set. To publish from the Debug Console, use a config file with `"admin": { "debug_console": true }`.
 
 ## Installation
 
@@ -212,7 +214,7 @@ docker run --rm -p 6001:6001 \
   pusher-server:0.5.0
 ```
 
-### Option C — Docker Compose (with Redis)
+### Option C — Docker Compose
 
 ```yaml
 services:
@@ -224,18 +226,7 @@ services:
       ADMIN_KEY: ${ADMIN_KEY}
     volumes:
       - ./config.json:/app/config.json:ro
-    depends_on:
-      redis: { condition: service_healthy }
-    restart: unless-stopped
-
-  redis:
-    image: redis:7-alpine
-    command: redis-server --save "" --appendonly no
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
+      - ./apps.d:/app/apps.d:ro
     restart: unless-stopped
 ```
 
@@ -247,7 +238,7 @@ ADMIN_KEY="$(openssl rand -hex 24)" docker compose up -d
 
 The server reads two layers:
 
-1. **`config.json`** — global settings only (host, port, redis, rate limits, admin key, etc.). Path comes from `CONFIG_PATH` or defaults to `./config.json`. Alternative: set the whole thing as inline JSON in `PUSHER_CONFIG`.
+1. **`config.json`** — global settings only (host, port, rate limits, admin key, etc.). Path comes from `CONFIG_PATH` or defaults to `./config.json`. Alternative: set the whole thing as inline JSON in `PUSHER_CONFIG`.
 2. **`apps.d/*.json`** — one file per application, sitting next to `config.json` (or at the path named by `apps_dir` in the root config). Each file is a self-contained app definition. See [Per-application configuration](#per-application-configuration).
 
 You can also inline an `apps[]` array inside `config.json` for the simplest setups; `apps.d/` entries win on id conflict.
@@ -270,12 +261,6 @@ The `${ENV_VAR}` syntax inside JSON values is expanded at load time so secrets s
   "admin": {
     "enabled": true,
     "key": "${ADMIN_KEY}"
-  },
-
-  "redis": {
-    "enabled": false,
-    "url": "redis://localhost:6379",
-    "channel": "pusher:broadcast"
   },
 
   "rate_limit": {
@@ -322,8 +307,8 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 | `apps[].max_presence_members` | inherits global | Per-app presence-channel member cap |
 | `apps[].webhooks` | `[]` | HTTP endpoints to POST app events to. `webhooks[].secret` overrides `app.secret` for HMAC signing this hook (lets you rotate a receiver's signing key without rotating the whole app). Supports `${ENV_VAR}`. |
 | `admin.enabled` | `true` | Mount `/dashboard` and `/dashboard/api/*` |
-| `admin.key` | — | Required for every admin endpoint, compared in constant time |
-| `redis.enabled` | `false` | Multi-node fan-out via Redis pub/sub |
+| `admin.key` | — | Required whenever `admin.enabled` is true (the server refuses to start without it). Compared in constant time |
+| `admin.debug_console` | `false` | Enables the Debug Console's publish / sign endpoints (`/dashboard/api/publish`, `/dashboard/api/sign`). Admin key only |
 | `rate_limit.max_messages_per_second` | `200` | Per-connection inbound token-bucket rate |
 | `channel_capacity` | `256` | `tokio::broadcast` slots per channel — raise for very chatty channels |
 | `client_message_buffer` | `64` | Per-socket outbound mpsc queue depth — raise to absorb bursts, lower to fail fast |
@@ -331,6 +316,9 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 | `max_event_payload_kb` | `100` | Reject inbound frames larger than this |
 | `max_presence_members` | `100` | Per-channel cap on presence members |
 | `max_total_connections` | `0` (off) | Process-wide cap. **Set in production.** |
+| `max_connections_per_ip` | `0` (off) | Per-source-IP cap across all apps. Behind a reverse proxy, the proxy must be in `trusted_proxies`. |
+| `trusted_proxies` | `["127.0.0.1", "::1"]` | Peers (IPs or CIDRs) whose `X-Forwarded-For` / `X-Real-IP` is trusted for the client IP. Add the proxy's Docker network (e.g. `172.16.0.0/12`) if the proxy runs in a container. |
+| `auto_reload` | `false` | When `true`, watch `apps.d/` and reload automatically on file change (in addition to SIGHUP). |
 | `shutdown_grace_period_secs` | `30` | How long the drain waits before forcing exit |
 
 ## Per-application configuration
@@ -400,7 +388,7 @@ INFO SIGHUP reload applied added=["new-app"] removed=["old-app"] updated=["githu
 - **Added** apps come live on the next connection / publish.
 - **Removed** apps disappear from the registry — new traffic gets `AppNotFound`, and every live socket for that tenant receives a Pusher 4200 reconnect frame and closes cleanly. Other apps' sockets are untouched (per-app drain channel; see `tests/protocol.rs::per_app_drain_on_removal_sends_4200`).
 - **Updated** apps take effect on the next operation — a `max_connections` raise lets the next upgrade through, an `enable_client_messages: false` denies the next `client-*` frame.
-- Global settings (`port`, `rate_limit` defaults, `max_total_connections`, `shutdown_grace_period_secs`, redis settings) **do not** hot-reload; the reloader logs a loud `WARN` when those drift on disk so you know a restart is required.
+- Global settings (`port`, `rate_limit` defaults, `max_total_connections`, `shutdown_grace_period_secs`) **do not** hot-reload; the reloader logs a loud `WARN` when those drift on disk so you know a restart is required.
 
 ### Per-app dashboard
 
@@ -435,7 +423,7 @@ pusher-server help       # this help
 $ ADMIN_KEY=$(openssl rand -hex 24) CONFIG_PATH=/etc/pusher-server/config.json \
     pusher-server check
 { "host": "0.0.0.0", "admin": { "key": "***" }, "apps": [ ... "secret": "***" ... ] }
-ok — 3 app(s) loaded, admin key set
+ok — 3 app(s) loaded, admin dashboard enabled
 ```
 
 ### Single-app via env vars
@@ -597,15 +585,16 @@ If you don't want to sign anything, the dashboard's **Debug Console** has a one-
 For private/presence channels, the standard Pusher flow is:
 
 1. `pusher-js` calls your app's auth endpoint (e.g. `POST /broadcasting/auth` in Laravel).
-2. Your endpoint authorizes the user, then asks `pusher-server` to sign:
+2. Your endpoint authorizes the user, then signs the token — either locally with the app secret (what every Pusher server library does), or by asking `pusher-server` with a **signed** REST call:
    ```
-   POST /apps/{id}/auth
+   POST /apps/{id}/auth?auth_key=…&auth_timestamp=…&auth_version=1.0&body_md5=…&auth_signature=…
    { "socket_id": "...", "channel_name": "private-x" }
    → { "auth": "key:hexsig" }
    ```
+   Unsigned calls are rejected with `403`, so a browser can't mint tokens for channels it isn't allowed on.
 3. The signed token goes back to the browser, which sends `pusher:subscribe`.
 
-The Debug Console short-circuits this for development by signing server-side directly via `/dashboard/api/sign` (admin-authenticated).
+The Debug Console short-circuits this for development by signing server-side via `/dashboard/api/sign` (admin key only, and only when `admin.debug_console` is enabled).
 
 ## Admin dashboard
 
@@ -626,7 +615,7 @@ There is no Settings tab and no mutation UI. Apps are managed by editing `apps.d
 
 The dashboard is for **operating right now** — incident response, debugging a specific tenant, watching a deploy go through. Per-node, non-persistent.
 
-For long-term retention and multi-node aggregation, point Prometheus at `/metrics` and query via Grafana.
+For long-term retention, point Prometheus at `/metrics` and query via Grafana.
 
 ::: warning
 The admin API is gated by `admin.key` (global) and optional per-app `viewer_key`s (single-tenant). Both are constant-time compared. If your network perimeter is untrusted, run the dashboard behind your own SSO gateway or set `admin.enabled: false` and use Prometheus exclusively. Even so, the API is read-only — there is no mutation endpoint a stolen key could use to reshape the system.
@@ -644,13 +633,14 @@ All client-facing REST endpoints require Pusher-style HMAC auth. Use any officia
 | `POST` | `/apps/{id}/batch_events` | Publish a batch of events (up to `max_event_channels_at_once`) |
 | `GET`  | `/apps/{id}/channels` | List active channels |
 | `GET`  | `/apps/{id}/channels/{name}` | Channel introspection (subscriber count, presence members) |
-| `POST` | `/apps/{id}/auth` | HMAC-sign a channel auth token (used by `pusher-js`) |
+| `POST` | `/apps/{id}/auth` | HMAC-sign a channel auth token (signed server-to-server call from your backend) |
 
 Public, unauthenticated endpoints:
 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health`  | `{"status":"ok"}` for liveness probes |
+| `GET` | `/version` | `{"version","name","git_sha","build_time"}` for "which version is this node?" diff |
 | `GET` | `/stats`   | Per-app connection / channel counts (JSON) |
 | `GET` | `/metrics` | Prometheus text format |
 
@@ -733,23 +723,11 @@ Scrape `/metrics` every 15 s. Notable metric families:
   for: 15m
 ```
 
-## Multi-node clustering
+## Scaling
 
-Run more than one node by enabling the Redis pub/sub adapter:
+pusher-server is designed to run as **one instance**. All channel, presence, and connection state lives in that process's memory, so there is no external broker to operate. A single node on a modest VPS comfortably handles tens of thousands of concurrent sockets; scale vertically (more cores / RAM, higher `ulimit -n`) and set `max_total_connections` to what the box can take.
 
-```json
-{
-  "redis": {
-    "enabled": true,
-    "url":     "redis://redis-internal:6379",
-    "channel": "pusher:broadcast"
-  }
-}
-```
-
-Without Redis, a publish to Node A only reaches sockets connected to Node A — broadcasts to sockets on Node B silently never arrive. **Multi-node deployments must enable Redis.**
-
-The adapter only uses pub/sub — nothing is persisted, so any Redis with pub/sub support is enough (`cache.t3.micro` on AWS is plenty). Sticky sessions are *not* required: a client can disconnect from Node A, reconnect to Node C, and miss nothing.
+Running several instances behind a load balancer is **not** supported: a publish to one instance would only reach sockets connected to that instance.
 
 ## Webhooks
 
@@ -777,14 +755,14 @@ Per-app webhooks fire on app events:
 Delivery semantics:
 
 - POST to `url` with the standard Pusher webhook payload, signed via `X-Pusher-Key` + `X-Pusher-Signature` headers.
-- Bounded queue per node. If your receiver is slow and the queue fills, jobs are dropped and `pusher_webhook_queue_overflows_total` increments.
+- Bounded in-process queue. If your receiver is slow and the queue fills, jobs are dropped and `pusher_webhook_queue_overflows_total` increments.
 - 3 retries with exponential backoff on non-2xx responses.
 
 ## Graceful shutdown
 
 On `SIGTERM` (sent by Kubernetes, Docker, systemd):
 
-1. Every connected WebSocket receives a `pusher:error(4200)` "please reconnect" frame so SDKs roll over to a healthy node.
+1. Every connected WebSocket receives a `pusher:error(4200)` "please reconnect" frame, so SDKs reconnect once the server is back.
 2. The HTTP listener stops accepting new connections; new upgrade attempts return `503 Retry-After: 1`.
 3. Each connection's writer drains its outbound queue and emits a clean WebSocket close.
 4. After `shutdown_grace_period_secs` (default 30) the process exits even if some sockets haven't closed.
@@ -814,7 +792,7 @@ src/
   channel/                  — pub/sub, presence state, broadcast fan-out
   connection/               — actor + writer bridge + per-socket tracker
   protocol/                 — Pusher wire types (inbound / outbound / shared)
-  pubsub/                   — Redis adapter + webhook delivery worker
+  pubsub/                   — webhook delivery worker
   observability/            — recorder ring buffers, throughput sampler,
                               process snapshot (CPU/RSS/FDs), socket registry
   router/
@@ -855,310 +833,26 @@ Numbers assume idle-leaning traffic with low publish rate. Adjust upward for hig
 
 ## Deploying on a Linux server
 
-Step-by-step guide for Ubuntu / Debian VPS. Covers binary install, systemd service, and Nginx reverse proxy with TLS.
+The [`deploy/`](deploy/) folder is a complete single-VPS setup, with a step-by-step guide in [`deploy/README.md`](deploy/README.md):
 
-### 1. Build the binary (on your local machine)
-
-```bash
-# Install Rust if you haven't
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.cargo/env
-
-cd /path/to/pusher-server
-cargo build --release
-# Binary is at: target/release/pusher-server
-```
-
-If your server runs Linux x86-64 and your local machine is macOS, cross-compile:
+- **Option A: Docker Compose + Caddy (recommended).** Automatic Let's Encrypt HTTPS, only ports 80/443 exposed, `/metrics` and `/stats` kept private, hardened `config.json`, one `apps.d/*.json` per application, secrets in `.env`.
+- **Option B: binary + systemd + nginx.** Hardened unit file (`ExecReload` = SIGHUP, `LimitNOFILE`), nginx site with WebSocket upgrade and forwarded client IP, certbot for TLS.
 
 ```bash
-rustup target add x86_64-unknown-linux-musl
-brew install filosottile/musl-cross/musl-cross   # macOS cross-linker
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc \
-  cargo build --release --target x86_64-unknown-linux-musl
-# Binary: target/x86_64-unknown-linux-musl/release/pusher-server
+cd deploy
+cp .env.example .env                                # PUSHER_DOMAIN, ADMIN_KEY, app secrets
+cp apps.d/my-app.json.example apps.d/my-app.json
+docker compose up -d --build
+curl https://ws.example.com/health
 ```
 
-### 2. Upload the binary and config to the server
-
-```bash
-# Copy binary
-scp target/release/pusher-server user@your-server:/tmp/pusher-server
-
-# On the server: install it
-ssh user@your-server
-sudo mv /tmp/pusher-server /usr/local/bin/pusher-server
-sudo chmod +x /usr/local/bin/pusher-server
-```
-
-### 3. Create a dedicated system user
-
-```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin pusher
-```
-
-### 4. Create the config directory and config file
-
-```bash
-sudo mkdir -p /etc/pusher-server
-sudo nano /etc/pusher-server/config.json
-```
-
-Paste your global config (replace values with your own):
-
-```json
-{
-  "host": "127.0.0.1",
-  "port": 6001,
-  "admin": {
-    "enabled": true,
-    "key": "${ADMIN_KEY}"
-  },
-  "redis": { "enabled": false },
-  "rate_limit": {
-    "enabled": true,
-    "max_messages_per_second": 200
-  },
-  "tls": { "enabled": false },
-  "max_total_connections": 10000,
-  "shutdown_grace_period_secs": 30
-}
-```
-
-Then create one file per application under `apps.d/`:
-
-```bash
-sudo mkdir -p /etc/pusher-server/apps.d
-sudo nano /etc/pusher-server/apps.d/e-learning.json
-```
-
-```json
-{
-  "id": "e-learning",
-  "key": "e-learning-key",
-  "secret": "${E_LEARNING_SECRET}",
-  "name": "E-Learning",
-  "max_connections": 10000,
-  "enable_client_messages": true,
-  "enabled": true,
-  "viewer_key": "${E_LEARNING_VIEWER_KEY}",
-  "webhooks": []
-}
-```
-
-Validate before running:
-
-```bash
-ADMIN_KEY=... E_LEARNING_SECRET=... E_LEARNING_VIEWER_KEY=... \
-  CONFIG_PATH=/etc/pusher-server/config.json \
-  /usr/local/bin/pusher-server check
-```
-
-> **Note:** Bind to `127.0.0.1` (not `0.0.0.0`) so only Nginx can reach port 6001 — never expose it directly to the internet.
-
-Set permissions:
-
-```bash
-sudo chown -R pusher:pusher /etc/pusher-server
-sudo chmod 750 /etc/pusher-server
-sudo chmod 640 /etc/pusher-server/config.json
-```
-
-### 5. Create the systemd service
-
-```bash
-sudo nano /etc/systemd/system/pusher-server.service
-```
-
-```ini
-[Unit]
-Description=Pusher-compatible WebSocket server
-After=network.target
-Wants=network.target
-
-[Service]
-Type=simple
-User=pusher
-Group=pusher
-ExecStart=/usr/local/bin/pusher-server
-Restart=always
-RestartSec=5
-
-# Config
-Environment=CONFIG_PATH=/etc/pusher-server/config.json
-Environment=RUST_LOG=info
-
-# Secrets — set your own values here (never commit these)
-Environment=ADMIN_KEY=change-me-use-openssl-rand-hex-32
-
-# File descriptor limit for many concurrent WebSocket connections
-LimitNOFILE=65536
-
-# Hardening
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/log
-
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=pusher-server
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and start:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable pusher-server
-sudo systemctl start pusher-server
-
-# Check it's running
-sudo systemctl status pusher-server
-sudo journalctl -u pusher-server -f   # live logs
-```
-
-### 6. OS tuning (required for > 1 000 connections)
-
-```bash
-# Increase open file limit system-wide
-echo "pusher  soft  nofile  65536" | sudo tee -a /etc/security/limits.conf
-echo "pusher  hard  nofile  65536" | sudo tee -a /etc/security/limits.conf
-
-# TCP tuning
-sudo sysctl -w net.core.somaxconn=8192
-sudo sysctl -w net.ipv4.tcp_max_syn_backlog=8192
-sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
-
-# Persist across reboots
-echo "net.core.somaxconn=8192" | sudo tee -a /etc/sysctl.conf
-echo "net.ipv4.tcp_max_syn_backlog=8192" | sudo tee -a /etc/sysctl.conf
-```
-
-### 7. Nginx reverse proxy
-
-Install Nginx if not already installed:
-
-```bash
-sudo apt update && sudo apt install -y nginx
-```
-
-Create the site config:
-
-```bash
-sudo nano /etc/nginx/sites-available/pusher-server
-```
-
-```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
-server {
-    listen 80;
-    server_name ws.your-domain.com;
-
-    # Redirect HTTP → HTTPS (uncomment after adding TLS below)
-    # return 301 https://$host$request_uri;
-
-    location / {
-        proxy_pass         http://127.0.0.1:6001;
-        proxy_http_version 1.1;
-
-        # WebSocket upgrade headers
-        proxy_set_header Upgrade    $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # Keep WebSocket connections alive (3 600 s = 1 hour)
-        proxy_read_timeout  3600s;
-        proxy_send_timeout  3600s;
-        proxy_connect_timeout 10s;
-    }
-}
-```
-
-Enable and reload:
-
-```bash
-sudo ln -s /etc/nginx/sites-available/pusher-server /etc/nginx/sites-enabled/
-sudo nginx -t      # test config
-sudo systemctl reload nginx
-```
-
-### 8. TLS with Let's Encrypt (HTTPS / WSS)
-
-```bash
-sudo apt install -y certbot python3-certbot-nginx
-sudo certbot --nginx -d ws.your-domain.com
-```
-
-Certbot will auto-edit your Nginx config to add TLS. After that, update your Nginx config to have a long `proxy_read_timeout` under the `listen 443 ssl` block — Certbot doesn't add it automatically.
-
-Then update your app credentials to use `wss://`:
-
-- **Laravel `.env`**: `PUSHER_SCHEME=https`, `PUSHER_PORT=443`, `PUSHER_HOST=ws.your-domain.com`
-- **Quasar `.env`**: `VITE_PUSHER_SCHEME=https`, `VITE_PUSHER_PORT=443`, `VITE_PUSHER_HOST=ws.your-domain.com`
-- **`echo.ts`**: `forceTLS` will automatically be `true` when scheme is `https`
-
-### 9. Manage the service
-
-```bash
-# Start / stop / restart
-sudo systemctl start   pusher-server
-sudo systemctl stop    pusher-server
-sudo systemctl restart pusher-server
-
-# View live logs
-sudo journalctl -u pusher-server -f
-
-# View last 100 lines
-sudo journalctl -u pusher-server -n 100
-
-# Check health
-curl http://127.0.0.1:6001/health
-# → {"status":"ok"}
-
-# Admin dashboard (via SSH tunnel if port not exposed)
-ssh -L 6001:127.0.0.1:6001 user@your-server
-# Then open http://localhost:6001/dashboard in your browser
-```
-
-### 10. Updating the binary
-
-```bash
-# Build new binary locally
-cargo build --release
-
-# Upload
-scp target/release/pusher-server user@your-server:/tmp/pusher-server
-
-# On server: swap binary with zero-downtime restart
-ssh user@your-server
-sudo systemctl stop pusher-server
-sudo mv /tmp/pusher-server /usr/local/bin/pusher-server
-sudo chmod +x /usr/local/bin/pusher-server
-sudo systemctl start pusher-server
-sudo systemctl status pusher-server
-```
-
-Clients receive a `pusher:error(4200)` reconnect signal during the stop, so SDKs reconnect automatically within seconds.
-
----
+Then point your applications at it: see [Connect your app](docs/guide/connect-your-app.md).
 
 ## Production deployment
 
 A short, opinionated checklist:
 
-1. **Configuration audit** — confirm what the server actually loaded. Watch the startup log for `apps=N`, `worker_threads`, `redis_enabled`, `global_cap`, `grace_secs`. If `apps=0`, your config didn't parse.
+1. **Configuration audit** — confirm what the server actually loaded. Watch the startup log for `apps=N`, `worker_threads`, `global_cap`, `grace_secs`. If `apps=0`, your config didn't parse.
 
 2. **OS tuning** —
    ```bash
@@ -1173,17 +867,15 @@ A short, opinionated checklist:
 
 4. **Monitoring** — dashboard for incident response, Prometheus + alerts (above) for retention and pages.
 
-5. **Multi-node** — turn on Redis if running more than one instance.
+5. **Load test** — run `scripts/loadtest.js` against your environment. The script asserts `frame_latency_ms p(99) < 250 ms` and exits non-zero if breached.
 
-6. **Load test** — run `scripts/loadtest.js` against your environment. The script asserts `frame_latency_ms p(99) < 250 ms` and exits non-zero if breached.
+6. **Graceful shutdown verification** — `kill -TERM <pid>`. Logs should show `Shutdown signalled… drain window elapsed… server stopped`. Clients should see Pusher `error(4200)` followed by a clean close, not raw 1006.
 
-7. **Graceful shutdown verification** — `kill -TERM <pid>`. Logs should show `Shutdown signalled… drain window elapsed… server stopped`. Clients should see Pusher `error(4200)` followed by a clean close, not raw 1006.
+7. **Integration test in CI/CD** — `cargo test --release` boots the router on an ephemeral port, opens a real WebSocket, signs a REST call, asserts the broadcast round-trips. Wire it into your deploy pipeline.
 
-8. **Integration test in CI/CD** — `cargo test --release` boots the router on an ephemeral port, opens a real WebSocket, signs a REST call, asserts the broadcast round-trips. Wire it into your deploy pipeline.
+8. **SDK compatibility check** — manually verify `pusher-js`, Laravel Echo, your server-side SDK before going live.
 
-9. **SDK compatibility check** — manually verify `pusher-js`, Laravel Echo, your server-side SDK before going live.
-
-10. **Audit-log retention** — the in-process recorder is capped (last 500 errors / 1 000 events). For compliance retention, tail `RUST_LOG=info` JSON to your log aggregator (Loki, Datadog, CloudWatch).
+9. **Audit-log retention** — the in-process recorder is capped (last 500 errors / 1 000 events). For compliance retention, tail `RUST_LOG=info` JSON to your log aggregator (Loki, Datadog, CloudWatch).
 
 ## Testing
 
@@ -1229,9 +921,6 @@ A consumer's outbound mpsc filled. Either the client is genuinely too slow (chec
 **`auth_failure` spikes in Errors tab.**
 Client SDK is signing with the wrong app secret, or your auth backend is. The Errors tab shows the offending socket id; cross-reference with the **Connections** tab to see which client.
 
-**Broadcast on Node A doesn't reach a subscriber on Node B.**
-You don't have Redis enabled. Multi-node requires `redis.enabled: true`.
-
 **Debug Console says "WebSocket closed (code=4004)".**
 You hit `apps[].max_connections`. Either raise it in Settings or drop existing connections.
 
@@ -1244,7 +933,7 @@ Two cases. (1) You're using the global `admin.key` — check it matches `config.
 **Old client code calls `POST/PATCH/DELETE /dashboard/api/apps` and gets `405`.**
 The runtime mutation API has been removed. Apps are now declared in `apps.d/*.json` and changes are applied with `SIGHUP` (added/updated/removed are diffed and logged). Migrate any scripts that called `/sign` or `/publish` to the public Pusher REST endpoints (`POST /apps/{id}/auth`, `POST /apps/{id}/events`).
 
-**Changed a port / global rate-limit / Redis URL in `config.json` and `SIGHUP` didn't pick it up.**
+**Changed a port / global rate-limit in `config.json` and `SIGHUP` didn't pick it up.**
 By design. Only `apps.d/` (and inline `apps[]`) hot-reload. Global settings need a full restart. The reloader logs a `WARN` line when it detects a drifted global field — grep for `SIGHUP reload: global settings changed`.
 
 **Publish to a valid channel returns `401 Unauthorized`.**
@@ -1264,15 +953,14 @@ The SSE stream lost its connection — usually a reverse-proxy `proxy_read_timeo
 Things the project does **not** do today and may add later (in no particular order):
 
 - **Scoped tokens per app** — replace `apps[].secret` with multiple `tokens[]`, each with its own scopes (`publish` / `subscribe` / `presence`), channel-pattern allowlist, expiry, and last-used timestamp. Today's `channel_allow` is a per-app allowlist; tokens would let one CI publisher and one browser subscriber on the same app each have a credential that can't impersonate the other.
-- **`inotify` watch on `apps.d/`** — pick up file changes without an explicit `SIGHUP`. Today: `kill -HUP <pid>` (or `systemctl reload`).
-- **NATS adapter** alongside Redis — subject-filtered fan-out so each node only receives messages for channels it has subscribers on; no SPOF.
-- **Per-app egress / bandwidth quotas** — today there's per-app inbound rate (`rate_limit`), connection cap (`max_connections`), and channel cap (`max_channels`); missing is per-app outbound bytes/s and presence-member cap.
-- **Presence checkpoint** to NATS KV / Redis — restart-safe "who's online".
-- **Audit log to structured JSON** — every connect / subscribe / publish / disconnect / admin-read with `app_id`, `socket_id`, IP — for ingestion into Loki / Datadog / CloudWatch.
+- **Per-app egress / bandwidth quotas** — today there's per-app inbound rate (`rate_limit`), connection cap (`max_connections`), channel cap (`max_channels`), and per-source-IP cap (`max_connections_per_ip`); missing is per-app outbound bytes/s.
+- **Presence checkpoint** to disk — restart-safe "who's online".
 - **Native TLS** (`tls.enabled` is reserved; today TLS terminates at the reverse proxy)
 - **Persistent message storage / replay** with `last-event-id` resume on reconnect
 - **Kubernetes Operator + `PusherApp` CRD** — `kubectl apply -f myapp.yaml` materializes into the data plane's ConfigMap
+- **Helm chart** for the data plane.
 - **Built-in authentication backend** (currently bring-your-own via the `/apps/{id}/auth` endpoint)
+- **SBOM + `cargo-audit` + `cargo-deny` in CI**, and **signed releases** (cosign / sigstore on binary + container).
 
 PRs welcome for any of the above.
 

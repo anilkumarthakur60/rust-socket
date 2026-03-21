@@ -1,11 +1,11 @@
 use crate::{
-    channel::ChannelManager,
+    channel::{ChannelManager, Unsubscribed},
     config::{AppConfig, Config},
     connection::{
         bridge::spawn_bridge,
         tracker::{ConnectionTracker, RejectReason},
     },
-    crypto::sign_channel_auth,
+    crypto::{constant_time_eq, sign_channel_auth},
     metrics,
     observability::{ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder},
     protocol::{
@@ -66,7 +66,7 @@ pub async fn run(
     conn_registry: Arc<ConnectionRegistry>,
     remote_ip: Option<IpAddr>,
 ) {
-    match connection_tracker.try_register(&app.id, app.max_connections) {
+    match connection_tracker.try_register(&app.id, app.max_connections, remote_ip) {
         Ok(()) => {}
         Err(RejectReason::AppLimit) => {
             warn!(
@@ -85,6 +85,33 @@ pub async fn run(
             );
             let (mut sink, _) = socket.split();
             let msg = ServerEvent::error(4004, "Connection limit exceeded").to_arc_str();
+            let _ = sink
+                .send(Message::Text(msg.as_ref().to_string().into()))
+                .await;
+            let _ = sink.close().await;
+            return;
+        }
+        Err(RejectReason::PerIpLimit) => {
+            warn!(
+                "per-IP connection cap reached ip={:?} app={}",
+                remote_ip, app.id
+            );
+            metrics::CONNECTIONS_SHED
+                .with_label_values(&["per_ip_cap"])
+                .inc();
+            recorder.record_error(
+                ErrorKind::AppLimitReached,
+                &app.id,
+                format!(
+                    "per-IP cap = {} ({remote_ip:?})",
+                    connection_tracker.per_ip_max()
+                ),
+                None,
+                None,
+            );
+            let (mut sink, _) = socket.split();
+            let msg =
+                ServerEvent::error(4004, "Connection limit exceeded for source IP").to_arc_str();
             let _ = sink
                 .send(Message::Text(msg.as_ref().to_string().into()))
                 .await;
@@ -125,6 +152,12 @@ pub async fn run(
     info!(
         "connect socket={socket_id} app={} ip={:?}",
         app.id, remote_ip
+    );
+    crate::audit!(
+        "connect",
+        app_id = %app.id,
+        socket_id = %socket_id,
+        remote_ip = ?remote_ip,
     );
 
     // Register this socket in the live-connections view. The Arc<ConnectionEntry>
@@ -272,11 +305,16 @@ pub async fn run(
     drop(actor);
     let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write_task).await;
     conn_registry.remove(&socket_id);
-    connection_tracker.unregister(&app.id);
+    connection_tracker.unregister(&app.id, remote_ip);
     metrics::CONNECTIONS_ACTIVE
         .with_label_values(&[&app.id])
         .dec();
     info!("disconnect socket={socket_id} app={}", app.id);
+    crate::audit!(
+        "disconnect",
+        app_id = %app.id,
+        socket_id = %socket_id,
+    );
 }
 
 // ── ConnectionActor ───────────────────────────────────────────────────────────
@@ -357,8 +395,14 @@ impl ConnectionActor {
             }
             "pusher:subscribe" => self.on_subscribe(&event).await,
             "pusher:unsubscribe" => {
-                if let Some(ch) = event.channel.as_deref() {
-                    self.unsubscribe_channel(ch);
+                // pusher-js sends `{"data":{"channel":…}}`; accept a
+                // top-level `channel` too.
+                let ch = event
+                    .channel
+                    .clone()
+                    .or_else(|| unsubscribe_channel_name(event.data.as_ref()));
+                if let Some(ch) = ch {
+                    self.unsubscribe_channel(&ch);
                 }
             }
             name if name.starts_with("client-") => {
@@ -511,7 +555,7 @@ impl ConnectionActor {
                 &channel,
                 sub_data.channel_data.as_deref(),
             );
-            if expected != sig {
+            if !constant_time_eq(expected.as_bytes(), sig.as_bytes()) {
                 metrics::AUTH_FAILURES
                     .with_label_values(&[&self.app.id])
                     .inc();
@@ -536,12 +580,18 @@ impl ConnectionActor {
         // ── Presence member ───────────────────────────────────────────────────
         let presence_member = if ch_type == ChannelType::Presence {
             sub_data.channel_data.as_deref().and_then(|raw| {
-                serde_json::from_str::<Value>(raw)
-                    .ok()
-                    .map(|v| PresenceMember {
-                        user_id: v["user_id"].as_str().unwrap_or("").to_string(),
+                serde_json::from_str::<Value>(raw).ok().and_then(|v| {
+                    // Laravel and others send integer ids; accept both.
+                    let user_id = match &v["user_id"] {
+                        Value::String(s) if !s.is_empty() => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => return None,
+                    };
+                    Some(PresenceMember {
+                        user_id,
                         user_info: v["user_info"].clone(),
                     })
+                })
             })
         } else {
             None
@@ -579,7 +629,7 @@ impl ConnectionActor {
         }
 
         // ── Subscribe + bridge ────────────────────────────────────────────────
-        let broadcast_rx = self.channel_manager.subscribe(
+        let (broadcast_rx, member_added) = self.channel_manager.subscribe(
             &self.app.id,
             &channel,
             &self.socket_id,
@@ -597,6 +647,14 @@ impl ConnectionActor {
         self.entry
             .subscription_count
             .fetch_add(1, Ordering::Relaxed);
+
+        crate::audit!(
+            "subscribe",
+            app_id = %self.app.id,
+            socket_id = %self.socket_id,
+            channel = %channel,
+            channel_type = ch_type.label(),
+        );
 
         metrics::SUBSCRIPTIONS_TOTAL
             .with_label_values(&[&self.app.id, ch_type.label()])
@@ -631,6 +689,12 @@ impl ConnectionActor {
         if info.subscriber_count == 1 {
             self.fire_lifecycle_webhook("channel_occupied", &channel);
         }
+        if let Some(user_id) = member_added {
+            self.fire_webhook(WebhookEvent {
+                user_id: Some(user_id),
+                ..WebhookEvent::new("member_added", &channel)
+            });
+        }
     }
 
     fn relay_client_event(&self, event: &ClientEvent) {
@@ -638,8 +702,18 @@ impl ConnectionActor {
             Some(c) => c,
             None => return,
         };
-        // Client events are only valid on private / presence channels.
-        if ChannelType::from_name(channel) == ChannelType::Public {
+        // Client events are only valid on private / presence channels the
+        // sender has actually (authenticated and) subscribed to.
+        if ChannelType::from_name(channel) == ChannelType::Public
+            || !self.subscribed.contains(channel)
+        {
+            self.recorder.record_error(
+                ErrorKind::SubscribeFailed,
+                &self.app.id,
+                "client event on a channel the socket is not subscribed to",
+                Some(channel),
+                Some(&self.socket_id),
+            );
             return;
         }
         let payload_str = serde_json::json!({
@@ -662,6 +736,18 @@ impl ConnectionActor {
             channel,
             ChannelMessage::excluding(Arc::from(payload_str.as_str()), self.socket_id_arc.clone()),
         );
+        self.fire_webhook(WebhookEvent {
+            event: Some(event.event.clone()),
+            data: event.data.as_ref().map(|d| match d {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
+            socket_id: Some(self.socket_id.clone()),
+            user_id: self
+                .channel_manager
+                .presence_user_id(&self.app.id, channel, &self.socket_id),
+            ..WebhookEvent::new("client_event", channel)
+        });
     }
 
     fn unsubscribe_channel(&mut self, channel: &str) {
@@ -672,12 +758,16 @@ impl ConnectionActor {
             self.entry
                 .subscription_count
                 .fetch_sub(1, Ordering::Relaxed);
-            let vacant = self
+            let outcome = self
                 .channel_manager
                 .unsubscribe(&self.app.id, channel, &self.socket_id);
-            if vacant {
-                self.fire_lifecycle_webhook("channel_vacated", channel);
-            }
+            crate::audit!(
+                "unsubscribe",
+                app_id = %self.app.id,
+                socket_id = %self.socket_id,
+                channel = %channel,
+            );
+            self.fire_unsubscribe_webhooks(channel, outcome);
         }
     }
 
@@ -689,16 +779,33 @@ impl ConnectionActor {
             if let Some(h) = self.bridge_handles.remove(&channel) {
                 h.abort();
             }
-            let vacant = self
+            let outcome = self
                 .channel_manager
                 .unsubscribe(&self.app.id, &channel, &self.socket_id);
-            if vacant {
-                self.fire_lifecycle_webhook("channel_vacated", &channel);
-            }
+            self.fire_unsubscribe_webhooks(&channel, outcome);
+        }
+    }
+
+    fn fire_unsubscribe_webhooks(&self, channel: &str, outcome: Unsubscribed) {
+        if let Some(user_id) = outcome.member_removed {
+            self.fire_webhook(WebhookEvent {
+                user_id: Some(user_id),
+                ..WebhookEvent::new("member_removed", channel)
+            });
+        }
+        if outcome.vacant {
+            self.fire_lifecycle_webhook("channel_vacated", channel);
         }
     }
 
     fn fire_lifecycle_webhook(&self, event_name: &str, channel: &str) {
+        self.fire_webhook(WebhookEvent::new(event_name, channel));
+    }
+
+    /// Queue `event` for every webhook subscribed to `event.name`.
+    fn fire_webhook(&self, event: WebhookEvent) {
+        let event_name = event.name.as_str();
+        let channel = event.channel.as_str();
         for hook in &self.app.webhooks {
             if hook.event_types.iter().any(|e| e == event_name) {
                 // Per-hook signing secret wins; otherwise fall back to the
@@ -712,13 +819,7 @@ impl ConnectionActor {
                     url: hook.url.clone(),
                     app_key: self.app.key.clone(),
                     app_secret: signing_secret,
-                    events: vec![WebhookEvent {
-                        name: event_name.into(),
-                        channel: channel.to_string(),
-                        event: None,
-                        data: None,
-                        socket_id: None,
-                    }],
+                    events: vec![event.clone()],
                     app_id: Some(self.app.id.clone()),
                 };
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
@@ -793,6 +894,16 @@ fn spawn_writer(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Channel name from a `pusher:unsubscribe` payload's `data`, which pusher-js
+/// sends either as an object or as a JSON-encoded string.
+fn unsubscribe_channel_name(data: Option<&Value>) -> Option<String> {
+    let obj = match data? {
+        Value::String(raw) => serde_json::from_str::<Value>(raw).ok()?,
+        other => other.clone(),
+    };
+    obj.get("channel")?.as_str().map(str::to_string)
+}
 
 fn new_socket_id() -> String {
     use rand::Rng;

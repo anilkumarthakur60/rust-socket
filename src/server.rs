@@ -1,17 +1,19 @@
 use crate::{
     app::AppRegistry,
     channel::ChannelManager,
+    client_ip::TrustedProxies,
     config::Config,
     connection::ConnectionTracker,
     metrics,
     observability::{ConnectionRegistry, ProcessSampler, Recorder, ThroughputHistory},
-    pubsub::{redis::RedisAdapter, webhook::WebhookWorker},
+    pubsub::webhook::WebhookWorker,
     router::{
         admin,
         auth::auth_handler,
         channels::{get_channel, get_channel_users, get_channels},
-        events::{broadcast_batch, broadcast_event},
-        observability::{health_handler, metrics_handler, stats_handler},
+        debug_console,
+        events::{broadcast_batch, broadcast_event, MAX_BATCH_EVENTS},
+        observability::{health_handler, metrics_handler, stats_handler, version_handler},
         sse::sse_handler,
         state::AppState,
         ws::ws_handler,
@@ -34,7 +36,7 @@ use tower_http::{
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
-use tracing::{info, warn};
+use tracing::info;
 
 /// Assemble shared application state and return a fully-configured Axum router.
 ///
@@ -49,7 +51,10 @@ pub async fn build(
     admin::init();
 
     let channel_manager = Arc::new(ChannelManager::new(config.channel_capacity));
-    let connection_tracker = Arc::new(ConnectionTracker::new(config.max_total_connections));
+    let connection_tracker = Arc::new(ConnectionTracker::new(
+        config.max_total_connections,
+        config.max_connections_per_ip,
+    ));
 
     let recorder = Arc::new(Recorder::default());
     let conn_registry = Arc::new(ConnectionRegistry::new());
@@ -66,37 +71,14 @@ pub async fn build(
         WebhookWorker::new(webhook_rx, config.webhook_concurrency, recorder.clone()).run(),
     );
 
-    let redis = if config.redis.enabled {
-        match RedisAdapter::new(&config.redis.url, config.redis.channel.clone()).await {
-            Ok(adapter) => {
-                RedisAdapter::start_listener(
-                    &config.redis.url,
-                    config.redis.channel.clone(),
-                    channel_manager.clone(),
-                    config.redis.max_backoff_secs,
-                    recorder.clone(),
-                )
-                .await?;
-                info!("Redis adapter enabled");
-                Some(Arc::new(adapter))
-            }
-            Err(e) => {
-                warn!("Redis connect failed ({e}), running in single-node mode");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     let state = Arc::new(AppState {
         apps: app_registry,
         channels: channel_manager,
         connections: connection_tracker,
         webhook_tx,
         config: config.clone(),
-        redis,
         shutdown,
+        trusted_proxies: TrustedProxies::parse(&config.trusted_proxies)?,
         recorder,
         conn_registry,
         process,
@@ -129,6 +111,13 @@ pub async fn build(
             .route("/apps/{id}/errors", get(admin::app_errors))
             .route("/apps/{id}/throughput", get(admin::app_throughput))
             .route("/apps/{id}/health", get(admin::app_health))
+            .merge(if config.admin.debug_console {
+                Router::new()
+                    .route("/sign", post(debug_console::sign))
+                    .route("/publish", post(debug_console::publish))
+            } else {
+                Router::new()
+            })
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 admin::require_admin_key,
@@ -142,6 +131,11 @@ pub async fn build(
         Router::new()
     };
 
+    // Body cap for a single-event request: the event's `data` limit, doubled
+    // for JSON string escaping, plus room for the name / channel list. The
+    // handler enforces the exact `data` limit.
+    let event_body_limit = config.max_event_payload_kb * 1024 * 2 + 16 * 1024;
+
     let router = Router::new()
         // ── WebSocket ─────────────────────────────────────────────────────────
         .route("/app/{app_key}", get(ws_handler))
@@ -149,7 +143,6 @@ pub async fn build(
         .route("/sse/{app_key}/{channel_name}", get(sse_handler))
         // ── Pusher REST API ───────────────────────────────────────────────────
         .route("/apps/{app_id}/events", post(broadcast_event))
-        .route("/apps/{app_id}/batch_events", post(broadcast_batch))
         .route("/apps/{app_id}/channels", get(get_channels))
         .route("/apps/{app_id}/channels/{channel_name}", get(get_channel))
         .route(
@@ -161,8 +154,20 @@ pub async fn build(
         .route("/stats", get(stats_handler))
         .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
+        .route("/version", get(version_handler))
         // ── Admin dashboard ───────────────────────────────────────────────────
         .merge(admin_router)
+        .layer(RequestBodyLimitLayer::new(event_body_limit))
+        // Batch publishes carry up to MAX_BATCH_EVENTS events, so they get a
+        // proportionally larger body cap; each event's `data` is still
+        // checked against `max_event_payload_kb` in the handler.
+        .merge(
+            Router::new()
+                .route("/apps/{app_id}/batch_events", post(broadcast_batch))
+                .layer(RequestBodyLimitLayer::new(
+                    event_body_limit * MAX_BATCH_EVENTS,
+                )),
+        )
         // ── Middleware (outermost → innermost) ────────────────────────────────
         .layer(
             CorsLayer::new()
@@ -170,9 +175,6 @@ pub async fn build(
                 .allow_methods(Any)
                 .allow_headers(Any),
         )
-        .layer(RequestBodyLimitLayer::new(
-            config.max_event_payload_kb * 1024,
-        ))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),

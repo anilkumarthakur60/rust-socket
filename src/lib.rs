@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod channel;
+pub mod client_ip;
 pub mod config;
 pub mod connection;
 pub mod crypto;

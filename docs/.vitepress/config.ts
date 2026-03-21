@@ -20,7 +20,7 @@ export default defineConfig({
     nav: [
       { text: 'Guide',     link: '/guide/introduction' },
       { text: 'API',       link: '/api/rest-api' },
-      { text: 'Advanced',  link: '/advanced/redis-scaling' },
+      { text: 'Advanced',  link: '/advanced/webhooks' },
       { text: 'Clients',   link: '/clients/javascript' },
       {
         text: 'v0.5.0',
@@ -39,6 +39,7 @@ export default defineConfig({
             { text: 'Introduction', link: '/guide/introduction' },
             { text: 'Quick start',  link: '/guide/quick-start' },
             { text: 'Configuration', link: '/guide/configuration' },
+            { text: 'Connect your app', link: '/guide/connect-your-app' },
           ],
         },
         {
@@ -72,7 +73,6 @@ export default defineConfig({
         {
           text: 'Advanced',
           items: [
-            { text: 'Redis & horizontal scaling', link: '/advanced/redis-scaling' },
             { text: 'Webhooks',                   link: '/advanced/webhooks' },
             { text: 'Observability',              link: '/advanced/observability' },
             { text: 'Rate limiting',              link: '/advanced/rate-limiting' },

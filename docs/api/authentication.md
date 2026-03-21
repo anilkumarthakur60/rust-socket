@@ -124,10 +124,12 @@ auth = app_key + ":" + HMAC-SHA256(app_secret, socket_id + ":" + channel_name + 
 
 ### Using the built-in auth endpoint
 
-Instead of computing the signature yourself, forward the request to pusher-server:
+The recommended approach is to compute the signature in your backend — every Pusher server library (Laravel, `pusher-http-node`, `pusher-http-python`, …) does this locally with the app secret, and no extra network call is needed.
+
+If you'd rather not, your backend can ask pusher-server to sign. This is a **server-to-server** call: it must be signed like any other REST request (`auth_key`, `auth_timestamp`, `auth_version`, `body_md5`, `auth_signature` — see [REST API](/api/rest-api)). Unsigned requests get `403`. Never point a browser's `authEndpoint` at it.
 
 ```
-POST /apps/{app_id}/auth
+POST /apps/{app_id}/auth?auth_key=…&auth_timestamp=…&auth_version=1.0&body_md5=…&auth_signature=…
 Content-Type: application/json
 
 {

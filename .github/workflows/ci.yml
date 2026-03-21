@@ -8,8 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Catches new warnings — but don't fail on the existing future-incompat
-  # notice from the redis crate; that's upstream's problem.
+  # Catches new warnings.
   RUSTFLAGS: "-D warnings"
 
 jobs:

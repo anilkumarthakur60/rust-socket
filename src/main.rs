@@ -87,12 +87,12 @@ fn cmd_check() -> anyhow::Result<()> {
             let v = cfg.redacted();
             println!("{}", serde_json::to_string_pretty(&v)?);
             eprintln!(
-                "ok — {} app(s) loaded, admin {}",
+                "ok — {} app(s) loaded, admin dashboard {}",
                 cfg.apps.len(),
-                if cfg.admin.key.is_some() {
-                    "key set"
+                if cfg.admin.enabled {
+                    "enabled"
                 } else {
-                    "key UNSET (dev mode)"
+                    "disabled"
                 }
             );
             Ok(())
@@ -112,7 +112,6 @@ async fn run(config: Config) -> anyhow::Result<()> {
         port           = config.port,
         apps           = config.apps.len(),
         worker_threads = config.worker_threads(),
-        redis_enabled  = config.redis.enabled,
         global_cap     = config.max_total_connections,
         grace_secs     = config.shutdown_grace_period_secs,
         "Starting pusher-server"
@@ -149,6 +148,13 @@ async fn run(config: Config) -> anyhow::Result<()> {
     #[cfg(unix)]
     spawn_sighup_reloader(app_registry.clone(), config.clone());
 
+    // Optional inotify auto-reload — watches apps.d/ for file changes and
+    // triggers the same reload path as SIGHUP. Off by default so deploys that
+    // use signal-driven reloads aren't surprised.
+    if config.auto_reload {
+        spawn_fs_reloader(app_registry.clone(), config.clone());
+    }
+
     let addr = config.addr();
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!("Listening on {addr}");
@@ -176,6 +182,42 @@ async fn run(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Re-read config + apps.d/ from disk and apply the apps-only diff. Shared
+/// between the SIGHUP path and the inotify path so the audit / warning
+/// behavior is identical regardless of how the reload was triggered.
+fn apply_reload(registry: &AppRegistry, baseline: &Config, trigger: &'static str) {
+    match Config::load() {
+        Ok(new_cfg) => {
+            if new_cfg.host != baseline.host
+                || new_cfg.port != baseline.port
+                || new_cfg.max_total_connections != baseline.max_total_connections
+                || new_cfg.max_connections_per_ip != baseline.max_connections_per_ip
+                || new_cfg.rate_limit.max_messages_per_second
+                    != baseline.rate_limit.max_messages_per_second
+                || new_cfg.shutdown_grace_period_secs != baseline.shutdown_grace_period_secs
+            {
+                warn!(
+                    "{trigger} reload: global settings changed in the on-disk config but \
+                     only `apps` are hot-applied — restart the server to pick the rest up"
+                );
+            }
+            let diff = registry.replace_apps(new_cfg.apps);
+            if diff.is_empty() {
+                info!("{trigger} reload: no app changes");
+            } else {
+                info!(
+                    trigger = trigger,
+                    added   = ?diff.added,
+                    removed = ?diff.removed,
+                    updated = ?diff.updated,
+                    "reload applied"
+                );
+            }
+        }
+        Err(e) => warn!("{trigger} reload failed: {e:#}"),
+    }
+}
+
 #[cfg(unix)]
 fn spawn_sighup_reloader(registry: Arc<AppRegistry>, baseline: Arc<Config>) {
     tokio::spawn(async move {
@@ -190,38 +232,80 @@ fn spawn_sighup_reloader(registry: Arc<AppRegistry>, baseline: Arc<Config>) {
             if sig.recv().await.is_none() {
                 break;
             }
-            match Config::load() {
-                Ok(new_cfg) => {
-                    // Warn — not error — when a non-app global field drifted
-                    // since boot; operators need to know reload didn't pick
-                    // it up.
-                    if new_cfg.host != baseline.host
-                        || new_cfg.port != baseline.port
-                        || new_cfg.max_total_connections != baseline.max_total_connections
-                        || new_cfg.rate_limit.max_messages_per_second
-                            != baseline.rate_limit.max_messages_per_second
-                        || new_cfg.shutdown_grace_period_secs != baseline.shutdown_grace_period_secs
-                    {
-                        warn!(
-                            "SIGHUP reload: global settings changed in the on-disk config but \
-                             only `apps` are hot-applied — restart the server to pick the rest \
-                             up"
-                        );
-                    }
-                    let diff = registry.replace_apps(new_cfg.apps);
-                    if diff.is_empty() {
-                        info!("SIGHUP reload: no app changes");
-                    } else {
-                        info!(
-                            added   = ?diff.added,
-                            removed = ?diff.removed,
-                            updated = ?diff.updated,
-                            "SIGHUP reload applied"
-                        );
-                    }
+            apply_reload(&registry, &baseline, "SIGHUP");
+        }
+    });
+}
+
+/// Optional inotify-driven reloader. Watches the effective `apps.d/` dir and
+/// triggers `apply_reload` on any file event, debounced to a single reload per
+/// 500 ms quiet window (editor saves usually fire several events back-to-back).
+fn spawn_fs_reloader(registry: Arc<AppRegistry>, baseline: Arc<Config>) {
+    use notify::{event::EventKind, RecursiveMode, Watcher};
+
+    let Some(dir) = baseline.effective_apps_dir() else {
+        warn!(
+            "auto_reload requested but no apps.d/ directory is resolvable \
+             (config came from PUSHER_CONFIG?). File watch disabled."
+        );
+        return;
+    };
+    if !dir.exists() {
+        warn!(
+            "auto_reload requested but {} does not exist. File watch disabled.",
+            dir.display()
+        );
+        return;
+    }
+
+    // `notify` callbacks run on its own thread — we forward into a tokio mpsc
+    // so the actual reload runs on the async runtime alongside everything else.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let watcher_dir = dir.clone();
+    let mut watcher: notify::RecommendedWatcher =
+        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(event) = res {
+                if matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                ) {
+                    // Best-effort: if the receiver is closed (server shutting
+                    // down) the send silently drops; no spam.
+                    let _ = tx.send(());
                 }
-                Err(e) => warn!("SIGHUP reload failed: {e:#}"),
             }
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                warn!("auto_reload: notify init failed: {e}");
+                return;
+            }
+        };
+
+    if let Err(e) = watcher.watch(&watcher_dir, RecursiveMode::NonRecursive) {
+        warn!("auto_reload: cannot watch {}: {e}", watcher_dir.display());
+        return;
+    }
+
+    info!("auto_reload enabled, watching {}", dir.display());
+
+    tokio::spawn(async move {
+        // Move the watcher into this task so its lifetime equals the task's.
+        // Dropping the watcher (on shutdown) unregisters the inotify fd.
+        let _watcher = watcher;
+        loop {
+            // Block until at least one event arrives.
+            if rx.recv().await.is_none() {
+                break;
+            }
+            // Debounce: drain any further events that arrive within 500 ms so
+            // one editor save (which typically fires 3-5 events) maps to one
+            // reload. The receiver is unbounded so this is just a coalesce.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                while rx.recv().await.is_some() {}
+            })
+            .await;
+            apply_reload(&registry, &baseline, "auto");
         }
     });
 }

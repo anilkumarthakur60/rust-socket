@@ -9,7 +9,7 @@ A short, opinionated list of what to verify before you point a real client at th
 RUST_LOG=info ./target/release/pusher-server 2>&1 | head -20
 ```
 
-The first log line should show `host`, `port`, `apps`, `worker_threads`, `redis_enabled`, `global_cap`, `grace_secs`. If `apps=0`, the server is up but useless — your config didn't parse.
+The first log line should show `host`, `port`, `apps`, `worker_threads`, `global_cap`, `grace_secs`. If `apps=0`, the server is up but useless — your config didn't parse.
 
 | Setting | Recommendation |
 |---|---|
@@ -52,7 +52,7 @@ Two layers, used together:
 
 **In-process dashboard** (`/dashboard`) — for live operations. Per-node only, non-persistent. Use during incident response.
 
-**Prometheus** (`/metrics`) — for retention, alerting, multi-node aggregation. Scrape every 15 s:
+**Prometheus** (`/metrics`) — for retention and alerting. Scrape every 15 s:
 
 ```yaml
 scrape_configs:
@@ -69,28 +69,7 @@ The full metric reference and recommended alerting rules are in [Observability](
 - `rate(pusher_auth_failures_total[1m]) > 10` — likely misconfigured client or attack
 - `pusher_connections_active` flat-lining at zero unexpectedly — the server is up but no one's connecting
 
-## 5. Multi-node prerequisites
-
-If you run more than one node, you **must** enable Redis pub/sub — without it, a broadcast on Node A never reaches a connection on Node B:
-
-```json
-{
-  "redis": {
-    "enabled":  true,
-    "url":      "redis://redis-internal:6379",
-    "channel":  "pusher:broadcast",
-    "max_backoff_secs": 30
-  }
-}
-```
-
-The adapter only uses pub/sub — there's nothing persisted, so any Redis with pub/sub support will do (`cache.t3.micro` on AWS is plenty).
-
-::: tip Sticky sessions
-With Redis enabled, every node sees every broadcast — sticky sessions are not required. A client can disconnect from Node A and reconnect to Node C with no loss of correctness.
-:::
-
-## 6. Load testing
+## 5. Load testing
 
 Run the included k6 script against your environment:
 
@@ -114,7 +93,7 @@ What to look for:
 
 If you publish a load-tested headline number ("we ran 50 k subscribers on a 4-vCPU box at p99 < 100 ms") it goes in your README, not ours.
 
-## 7. Graceful shutdown verification
+## 6. Graceful shutdown verification
 
 ```bash
 # Start the server, connect a few clients, then kill it cleanly:
@@ -130,11 +109,11 @@ INFO Drain window elapsed, exiting
 INFO Server stopped
 ```
 
-Each connected client should receive a Pusher `error(4200)` "please reconnect" frame in its console before the WebSocket close. Pusher SDKs handle this automatically — they reconnect to a healthy node.
+Each connected client should receive a Pusher `error(4200)` "please reconnect" frame in its console before the WebSocket close. Pusher SDKs handle this automatically — they reconnect once the server is back.
 
 If you see clients hard-disconnecting with code `1006` instead, the graceful shutdown isn't being reached — usually because the orchestrator (Kubernetes / Docker) is sending `SIGKILL` before the drain completes. Bump `terminationGracePeriodSeconds` / `TimeoutStopSec` accordingly.
 
-## 8. Integration test as a safety net
+## 7. Integration test as a safety net
 
 The repo ships with `tests/protocol.rs` — a real Pusher protocol round-trip:
 
@@ -146,7 +125,7 @@ It boots the router on an ephemeral port, opens a WebSocket via tokio-tungstenit
 
 Wire it into your deploy pipeline. The included GitHub Actions workflow (`.github/workflows/ci.yml`) runs it on every push and PR.
 
-## 9. SDK compatibility check
+## 8. SDK compatibility check
 
 The integration test covers the wire protocol. SDK-specific quirks are not exhaustively tested — before going live with a non-trivial app, do a manual check against the SDKs you actually use:
 
@@ -156,7 +135,7 @@ The integration test covers the wire protocol. SDK-specific quirks are not exhau
 
 The [Clients](/clients/javascript) section walks through each.
 
-## 10. Backup the audit trail
+## 9. Backup the audit trail
 
 If your compliance regime requires retained audit logs, the in-process recorder won't satisfy it (capped at last 500 errors / 1000 events). Either:
 
@@ -167,4 +146,4 @@ If your compliance regime requires retained audit logs, the in-process recorder 
 
 - Watch the dashboard's Errors tab during the first few hours of real traffic. New error categories show up quickly here that you wouldn't see in metrics aggregates.
 - Check `pusher_messages_dropped_total` daily for the first week. Sustained drops mean a client's `client_message_buffer` is too small or it's genuinely too slow — diagnose with the Connections tab.
-- Run the load test again after every meaningful infrastructure change (Redis upgrade, kernel upgrade, instance class change).
+- Run the load test again after every meaningful infrastructure change (kernel upgrade, instance class change, reverse-proxy change).

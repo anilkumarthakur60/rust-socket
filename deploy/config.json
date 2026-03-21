@@ -1,0 +1,29 @@
+{
+  "host": "0.0.0.0",
+  "port": 6001,
+  "log_format": "json",
+
+  "admin": {
+    "enabled": true,
+    "key": "${ADMIN_KEY}",
+    "debug_console": false
+  },
+
+  "auto_reload": true,
+
+  "trusted_proxies": ["172.30.0.2"],
+
+  "rate_limit": {
+    "enabled": true,
+    "max_messages_per_second": 100
+  },
+
+  "activity_timeout_secs": 120,
+  "max_event_payload_kb": 100,
+  "max_presence_members": 100,
+
+  "max_total_connections": 50000,
+  "max_connections_per_ip": 100,
+
+  "shutdown_grace_period_secs": 10
+}

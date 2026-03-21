@@ -2,6 +2,10 @@
 
 The Debug Console is a built-in WebSocket tester at `/dashboard` → **Develop** → **Debug Console**. It connects, subscribes, and publishes from your browser against the same server you're already running, with auth signing handled server-side. The kind of console Pusher charges for in their hosted dashboard, included with this server.
 
+::: warning Opt-in
+Publishing and private/presence subscribes need `"admin": { "debug_console": true }` in `config.json` (restart to apply). It is **off by default**: with it off, a leaked admin key can only read the dashboard and can't push events to your users. Only the global admin key can use these endpoints, never a per-app `viewer_key`. Public-channel subscribes work either way.
+:::
+
 ## When to reach for it
 
 - "I changed my channel name and now nothing arrives" — connect from the dashboard, subscribe to the same channel, publish a test event. If it round-trips here, the bug is in your client SDK setup, not the server.
@@ -52,7 +56,7 @@ For presence channels, the dashboard auto-generates a debug `user_id` and `user_
 
 ## How publishing works
 
-Publishing through the standard Pusher REST API requires HMAC over the path + sorted query string + body MD5 — a small amount of ceremony. Since the Debug Console is already admin-authenticated, it uses a shortcut: `POST /dashboard/api/publish` with `{ app_id, channel, event, data }`. The handler trusts the admin key (compared in constant time) and calls `ChannelManager::publish` directly, skipping the Pusher signature dance.
+Publishing through the standard Pusher REST API requires HMAC over the path + sorted query string + body MD5 — a small amount of ceremony. Since the Debug Console is already admin-authenticated, it uses a shortcut: `POST /dashboard/api/publish` with `{ app_id, channel, event, data }`. The handler trusts the admin key (compared in constant time) and publishes directly, skipping the Pusher signature dance. The same limits as REST `/events` apply (event name length, `max_event_payload_kb`, the app's `channel_allow`).
 
 This means you can paste arbitrary JSON in the Data field and get an immediate broadcast — no signing, no curl.
 
@@ -81,7 +85,7 @@ If the server sends `pusher:ping` (heartbeat), the dashboard automatically respo
 
 **Test connection limits** — set `max_connections: 1` for an app, then connect twice from two browser tabs. The second one will see `WebSocket closed (code=4004)` with the Pusher "Connection limit exceeded" frame.
 
-**Test private auth** — flip the app secret in Settings, then try to subscribe to a private channel. The sign endpoint will succeed (the dashboard always signs with the *current* secret), but if your *real* client is still using the old secret, you'll see `auth_failure` events arrive in the Errors tab.
+**Test private auth** — change the app's secret in `apps.d/` and reload, then subscribe to a private channel. The sign endpoint will succeed (the dashboard always signs with the *current* secret), but if your *real* client is still using the old secret, you'll see `auth_failure` events arrive in the Errors tab.
 
 ## What it doesn't do
 
@@ -100,7 +104,7 @@ If you'd rather script the same flows, the underlying admin API:
 | `POST /dashboard/api/sign`    | HMAC-sign a channel auth token (returns `auth` string) |
 | `POST /dashboard/api/publish` | Direct broadcast bypassing the Pusher REST signing dance |
 
-Both require `X-Admin-Key: <key>`.
+Both exist only when `admin.debug_console` is `true` (otherwise `404`) and require the global `X-Admin-Key: <key>`.
 
 ```bash
 # Sign
@@ -115,5 +119,5 @@ curl -X POST http://localhost:6001/dashboard/api/publish \
   -H "X-Admin-Key: $ADMIN_KEY" \
   -H "Content-Type: application/json" \
   -d '{"app_id":"my-app","channel":"my-channel","event":"my-event","data":{"hi":"there"}}'
-# → {"ok":true,"delivered":1}
+# → {"delivered":1}
 ```

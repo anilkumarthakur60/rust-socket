@@ -1,8 +1,10 @@
 pub mod admin;
 pub mod auth;
 pub mod channels;
+pub mod debug_console;
 pub mod events;
 pub mod observability;
+mod signature;
 pub mod sse;
 pub mod state;
 pub mod ws;

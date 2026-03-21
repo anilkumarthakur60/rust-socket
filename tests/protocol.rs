@@ -54,7 +54,7 @@ where
 
 #[tokio::test]
 async fn pusher_protocol_round_trip() {
-    // ── Build a config with one app, no Redis, admin disabled ────────────────
+    // ── Build a config with one app, admin disabled ────────────────
     let app = AppConfig {
         id: "test-app".to_string(),
         key: "test-key".to_string(),
@@ -261,4 +261,80 @@ async fn per_app_drain_on_removal_sends_4200() {
         data["code"], 4200,
         "expected Pusher 4200 reconnect, got: {data}"
     );
+}
+
+/// Per-IP connection cap: hold N concurrent sockets from 127.0.0.1, the
+/// `N+1`th must be rejected with Pusher error 4004 and a "source IP" hint.
+#[tokio::test]
+async fn per_ip_connection_cap_rejects_overflow() {
+    let app = AppConfig {
+        id: "ip-app".to_string(),
+        key: "ip-key".to_string(),
+        secret: "ip-secret".to_string(),
+        name: "PerIP".to_string(),
+        max_connections: 100,
+        enable_client_messages: true,
+        enabled: true,
+        viewer_key: None,
+        rate_limit: None,
+        max_channels: 0,
+        max_presence_members: None,
+        channel_allow: vec![],
+        webhooks: vec![],
+    };
+
+    let json = format!(
+        r#"{{ "apps": [{}], "max_connections_per_ip": 2 }}"#,
+        serde_json::to_string(&app).unwrap()
+    );
+    let mut config: Config = serde_json::from_str(&json).unwrap();
+    config.log_format = LogFormat::Pretty;
+    assert_eq!(
+        config.max_connections_per_ip, 2,
+        "config did not retain the per-ip cap"
+    );
+    let config = Arc::new(config);
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let registry = Arc::new(AppRegistry::new(config.apps.clone()));
+    let router = server::build(config.clone(), registry, shutdown_rx)
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        axum::serve(listener, make_service).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Open and HOLD two connections so the per-IP counter stays at 2.
+    let url = format!("ws://{addr}/app/{}", app.key);
+    let (s1, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (s2, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    // Tiny gap so the tracker increments are visible before the 3rd attempt.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Third attempt should connect at the TCP/HTTP layer but immediately
+    // receive a Pusher 4004 error frame followed by a close.
+    let (s3, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let (_t3, mut r3) = s3.split();
+    let err = read_until(&mut r3, "pusher:error").await;
+    let data: Value = match err["data"].as_str() {
+        Some(s) => serde_json::from_str(s).unwrap_or_else(|_| err["data"].clone()),
+        None => err["data"].clone(),
+    };
+    assert_eq!(
+        data["code"], 4004,
+        "expected Pusher 4004 for per-IP cap, got: {data}"
+    );
+    let msg = data["message"].as_str().unwrap_or_default().to_lowercase();
+    assert!(
+        msg.contains("source ip") || msg.contains("source-ip") || msg.contains("ip"),
+        "expected source-IP wording in {data}"
+    );
+
+    drop(s1);
+    drop(s2);
 }

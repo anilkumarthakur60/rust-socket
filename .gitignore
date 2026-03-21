@@ -14,6 +14,10 @@ target/
 # Commit config.example.json instead.
 config.json
 !config.example.json
+# deploy/config.json only references secrets via ${VAR}; real values live in
+# deploy/.env. App files may hold secrets, so only the example is tracked.
+!deploy/config.json
+deploy/apps.d/*.json
 
 # ── Debug / profiling artifacts ───────────────────────────────────────────────
 *.pdb

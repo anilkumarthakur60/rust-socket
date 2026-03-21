@@ -4,6 +4,7 @@
 //! admin dashboard. None of this hits external storage — everything is bounded
 //! in-memory with explicit caps.
 
+pub mod audit;
 mod connections;
 mod process;
 mod recorder;

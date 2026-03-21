@@ -437,7 +437,6 @@
   }
   .src-rest   { background: rgba(99,102,241,0.14);  color: #a5b4fc; }
   .src-client { background: rgba(249,115,22,0.14);  color: #fb923c; }
-  .src-redis  { background: rgba(239,68,68,0.14);   color: #f87171; }
 
   .kind-badge {
     display: inline-flex; align-items: center;
@@ -584,11 +583,6 @@
         Debug Console
       </div>
 
-      <div class="nav-section" style="margin-top:8px;">Manage</div>
-      <div class="nav-item" :class="page==='settings' && 'active'" x-on:click="setPage('settings')">
-        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M4.93 4.93a10 10 0 0 0 0 14.14"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/></svg>
-        Settings
-      </div>
     </nav>
 
     <div class="sidebar-footer">
@@ -769,11 +763,6 @@
                 <div style="font-size:14px;font-weight:600;" x-text="process.worker_threads || '—'"></div>
               </div>
               <div>
-                <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Redis</div>
-                <div style="font-size:14px;font-weight:600;" :style="process.redis_enabled ? 'color:#4ade80' : 'color:#94a3b8'"
-                  x-text="process.redis_enabled ? 'enabled' : 'disabled'"></div>
-              </div>
-              <div>
                 <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Status</div>
                 <div style="font-size:14px;font-weight:600;" :style="process.shutting_down ? 'color:#fbbf24' : 'color:#4ade80'"
                   x-text="process.shutting_down ? 'shutting down' : 'healthy'"></div>
@@ -860,10 +849,9 @@
           <p style="font-size:13px;color:var(--muted);">
             <span x-text="apps.length"></span> application<span x-show="apps.length!==1">s</span> configured
           </p>
-          <button class="btn btn-primary" x-on:click="openCreateApp()">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            New app
-          </button>
+          <span style="font-size:12px;color:var(--muted);">
+            Apps are managed in <code>apps.d/</code> — edit a file, then reload (SIGHUP or <code>auto_reload</code>).
+          </span>
         </div>
 
         <div style="display:flex;flex-direction:column;gap:10px;">
@@ -1120,6 +1108,9 @@
           Connect to your Pusher server, subscribe to channels, and publish test events without leaving the dashboard.
           The browser opens a real WebSocket to <code style="color:var(--text);font-family:monospace;font-size:12px;">/app/{key}</code>; auth signing happens server-side so app secrets never reach the browser.
         </p>
+        <div x-show="!process.debug_console" class="card" style="padding:12px 16px;margin-bottom:14px;font-size:12.5px;color:#fbbf24;border-color:rgba(251,191,36,0.35);">
+          Publishing and private/presence subscribes are disabled. Set <code>"admin": { "debug_console": true }</code> in <code>config.json</code> and restart to enable them. Public channels work without it.
+        </div>
 
         <div class="panel-grid">
           <!-- Connection card -->
@@ -1243,177 +1234,10 @@
         </div>
       </div>
 
-      <!-- Settings -->
-      <div x-show="page==='settings'" class="fade-enter">
-        <div style="max-width:680px;">
-          <template x-for="app in apps" :key="app.id">
-            <div class="card" style="margin-bottom:14px;padding:22px 24px;">
-              <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;">
-                <div class="app-avatar" :style="`background:${appColor(app.id)}22;border:1px solid ${appColor(app.id)}44;color:${appColor(app.id)};`" x-text="appInitials(app.name)"></div>
-                <div>
-                  <div style="font-size:14px;font-weight:600;" x-text="app.name"></div>
-                  <div style="font-size:12px;color:var(--muted);font-family:monospace;" x-text="app.id"></div>
-                </div>
-                <div style="margin-left:auto;display:flex;gap:8px;align-items:center;">
-                  <span style="font-size:11px;color:var(--muted);">Key:</span>
-                  <span style="font-size:11px;font-family:monospace;color:var(--text);" x-text="app.key"></span>
-                </div>
-              </div>
-
-              <div class="divider" style="margin-bottom:16px;"></div>
-
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
-                <div>
-                  <div style="font-size:13.5px;font-weight:500;">App Enabled</div>
-                  <div style="font-size:12px;color:var(--muted);margin-top:2px;">Accept new connections and events</div>
-                </div>
-                <input type="checkbox" class="toggle" :checked="app.enabled"
-                  x-on:change="patch(app.id, {enabled: $event.target.checked})">
-              </div>
-
-              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
-                <div>
-                  <div style="font-size:13.5px;font-weight:500;">Client Messages</div>
-                  <div style="font-size:12px;color:var(--muted);margin-top:2px;">Allow client-to-client events on private/presence channels</div>
-                </div>
-                <input type="checkbox" class="toggle" :checked="app.enable_client_messages"
-                  x-on:change="patch(app.id, {enable_client_messages: $event.target.checked})">
-              </div>
-
-              <div style="margin-bottom:18px;">
-                <div style="font-size:13.5px;font-weight:500;margin-bottom:6px;">Max Connections</div>
-                <div style="display:flex;gap:8px;">
-                  <input type="number" class="input" min="1" style="max-width:160px;"
-                    :value="app.max_connections"
-                    x-on:keydown.enter="patchMaxConn(app.id, $event.target.value)">
-                  <button class="btn btn-ghost" style="flex-shrink:0;"
-                    x-on:click="patchMaxConn(app.id, $el.previousElementSibling.value)">Apply</button>
-                </div>
-                <div style="font-size:11.5px;color:var(--muted);margin-top:5px;">
-                  Current: <span x-text="fmt(app.connections)"></span> connected / <span x-text="fmt(app.max_connections)"></span> max
-                </div>
-              </div>
-
-              <div>
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-                  <div style="font-size:13.5px;font-weight:500;">Webhooks</div>
-                  <button class="btn btn-ghost" style="padding:5px 10px;font-size:12px;" x-on:click="addWebhook(app)">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                    Add
-                  </button>
-                </div>
-                <div style="display:flex;flex-direction:column;gap:6px;">
-                  <div x-show="app.webhooks.length === 0" style="font-size:12.5px;color:var(--muted);padding:12px;text-align:center;background:rgba(255,255,255,0.02);border:1px dashed var(--border);border-radius:8px;">
-                    No webhooks configured
-                  </div>
-                  <template x-for="(wh, idx) in app.webhooks" :key="idx">
-                    <div class="webhook-row">
-                      <div style="flex:1;min-width:0;">
-                        <div style="font-size:12.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" x-text="wh.url"></div>
-                        <div style="display:flex;gap:4px;margin-top:4px;flex-wrap:wrap;">
-                          <template x-for="ev in wh.event_types" :key="ev">
-                            <span class="badge badge-indigo" style="font-size:9.5px;" x-text="ev"></span>
-                          </template>
-                        </div>
-                      </div>
-                      <button class="btn btn-danger" style="padding:5px 8px;flex-shrink:0;"
-                        x-on:click="removeWebhook(app, idx)">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
-                      </button>
-                    </div>
-                  </template>
-                </div>
-              </div>
-
-              <div x-show="saveMsg[app.id]" style="margin-top:14px;display:flex;align-items:center;gap:6px;color:#4ade80;font-size:12.5px;">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                <span x-text="saveMsg[app.id]"></span>
-              </div>
-
-              <div class="divider" style="margin:18px 0 14px;"></div>
-              <div style="display:flex;align-items:center;justify-content:space-between;">
-                <div style="font-size:12.5px;color:var(--muted);">
-                  Removing an app stops new connections immediately. Existing sockets continue until they disconnect.
-                </div>
-                <button x-show="deleteAppConfirm!==app.id" class="btn btn-danger" style="flex-shrink:0;"
-                  x-on:click="deleteAppConfirm=app.id">Delete app</button>
-                <div x-show="deleteAppConfirm===app.id" style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
-                  <span style="font-size:12px;color:#fbbf24;">Sure?</span>
-                  <button class="btn btn-ghost" style="padding:5px 10px;font-size:12px;" x-on:click="deleteAppConfirm=null">Cancel</button>
-                  <button class="btn btn-danger" style="padding:5px 10px;font-size:12px;" x-on:click="deleteApp(app.id)">Confirm delete</button>
-                </div>
-              </div>
-            </div>
-          </template>
-        </div>
-      </div>
-
     </div>
   </div>
 </div>
 
-<!-- Create App Modal -->
-<div x-show="createAppModal.open" x-cloak
-  style="position:fixed;inset:0;background:rgba(0,0,0,0.6);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;z-index:500;"
-  x-on:click.self="createAppModal.open=false">
-  <div class="card" style="width:480px;padding:28px;box-shadow:0 0 60px rgba(0,0,0,0.5);">
-    <div style="font-size:15px;font-weight:600;margin-bottom:6px;">Create application</div>
-    <div style="font-size:12px;color:var(--muted);margin-bottom:18px;">
-      Provisioned in memory only — restart the server to drop changes.
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
-      <div>
-        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">App ID *</label>
-        <input class="input" type="text" placeholder="my-app" x-model="createAppModal.id">
-      </div>
-      <div>
-        <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Name *</label>
-        <input class="input" type="text" placeholder="My App" x-model="createAppModal.name">
-      </div>
-    </div>
-    <div style="margin-bottom:10px;">
-      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">App key * <span style="opacity:0.6;">(public; clients connect with this)</span></label>
-      <input class="input" type="text" placeholder="key-..." x-model="createAppModal.key">
-    </div>
-    <div style="margin-bottom:10px;">
-      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">App secret * <span style="opacity:0.6;">(server-only; used for HMAC signing)</span></label>
-      <div style="display:flex;gap:6px;">
-        <input class="input" type="text" placeholder="secret-..." x-model="createAppModal.secret">
-        <button class="btn btn-ghost" style="padding:8px 12px;font-size:11.5px;" x-on:click="genSecret()">Generate</button>
-      </div>
-    </div>
-    <div style="margin-bottom:18px;">
-      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Max connections</label>
-      <input class="input" type="number" min="1" placeholder="10000" x-model.number="createAppModal.max_connections">
-    </div>
-    <p x-show="createAppModal.error" style="font-size:12px;color:#f87171;margin-bottom:10px;" x-text="createAppModal.error"></p>
-    <div style="display:flex;gap:8px;justify-content:flex-end;">
-      <button class="btn btn-ghost" x-on:click="createAppModal.open=false">Cancel</button>
-      <button class="btn btn-primary" x-on:click="submitCreateApp()">Create app</button>
-    </div>
-  </div>
-</div>
-
-<!-- Webhook Modal -->
-<div x-show="webhookModal.open" x-cloak
-  style="position:fixed;inset:0;background:rgba(0,0,0,0.6);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;z-index:500;"
-  x-on:click.self="webhookModal.open=false">
-  <div class="card" style="width:440px;padding:28px;box-shadow:0 0 60px rgba(0,0,0,0.5);">
-    <div style="font-size:15px;font-weight:600;margin-bottom:18px;">Add Webhook</div>
-    <div style="margin-bottom:12px;">
-      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">URL</label>
-      <input type="url" class="input" placeholder="https://example.com/webhook" x-model="webhookModal.url">
-    </div>
-    <div style="margin-bottom:18px;">
-      <label style="font-size:12px;color:var(--muted);display:block;margin-bottom:5px;">Event types <span style="opacity:0.5;">(comma-separated)</span></label>
-      <input type="text" class="input" placeholder="channel_occupied, channel_vacated, member_added" x-model="webhookModal.events">
-    </div>
-    <div style="display:flex;gap:8px;justify-content:flex-end;">
-      <button class="btn btn-ghost" x-on:click="webhookModal.open=false">Cancel</button>
-      <button class="btn btn-primary" x-on:click="saveWebhook()">Save webhook</button>
-    </div>
-  </div>
-</div>
 
 <script>
 function dashboard() {
@@ -1430,7 +1254,6 @@ function dashboard() {
     channels:      {},
     loadingChannels: {},
     expandedApp:   null,
-    saveMsg:       {},
     currentTime:   '',
     connChart:     null,
     msgChart:      null,
@@ -1441,13 +1264,10 @@ function dashboard() {
       del:  Array(HIST).fill(0),
       msgs: Array(HIST).fill(0),
     },
-    webhookModal: { open: false, appId: null, url: '', events: '' },
-    createAppModal: { open: false, id: '', key: '', secret: '', name: '', max_connections: 10000, error: '' },
-    deleteAppConfirm: null,
 
     process: {
       version: '', uptime_human: '', worker_threads: 0,
-      redis_enabled: false, global_max: 0, shutting_down: false,
+      global_max: 0, shutting_down: false,
     },
 
     debug: {
@@ -1588,50 +1408,6 @@ function dashboard() {
       } finally {
         this.loadingChannels[appId] = false;
       }
-    },
-
-    async patch(appId, body) {
-      try {
-        const r = await fetch(`/dashboard/api/apps/${appId}`, {
-          method: 'PATCH',
-          headers: this.apiHeaders(),
-          body: JSON.stringify(body),
-        });
-        if (r.ok) {
-          const d = await r.json();
-          this.apps = this.apps.map(a => a.id === appId ? { ...a, ...d } : a);
-          this.flash(appId, 'Saved');
-        }
-      } catch (_) { this.flash(appId, 'Error saving'); }
-    },
-
-    patchMaxConn(appId, val) {
-      const n = parseInt(val, 10);
-      if (!n || n < 1) return;
-      this.patch(appId, { max_connections: n });
-    },
-
-    flash(appId, msg) {
-      this.saveMsg[appId] = msg;
-      setTimeout(() => { this.saveMsg[appId] = null; }, 2500);
-    },
-
-    addWebhook(app) {
-      this.webhookModal = { open: true, appId: app.id, url: '', events: '' };
-    },
-
-    saveWebhook() {
-      const app = this.apps.find(a => a.id === this.webhookModal.appId);
-      if (!app || !this.webhookModal.url) return;
-      const evs = this.webhookModal.events.split(',').map(s => s.trim()).filter(Boolean);
-      const updated = [...app.webhooks, { url: this.webhookModal.url, event_types: evs }];
-      this.patch(app.id, { webhooks: updated });
-      this.webhookModal.open = false;
-    },
-
-    removeWebhook(app, idx) {
-      const updated = app.webhooks.filter((_, i) => i !== idx);
-      this.patch(app.id, { webhooks: updated });
     },
 
     // ── Telemetry: Top channels ──────────────────────────────────────────────
@@ -1888,7 +1664,6 @@ function dashboard() {
         overview:    'Overview',
         apps:        'Applications',
         debug:       'Debug Console',
-        settings:    'Settings',
         throughput:  'Throughput',
         events:      'Events',
         errors:      'Errors',
@@ -1915,59 +1690,6 @@ function dashboard() {
       try {
         const r = await fetch('/dashboard/api/process', { headers: this.apiHeaders() });
         if (r.ok) this.process = await r.json();
-      } catch (_) {}
-    },
-
-    // ── App lifecycle ─────────────────────────────────────────────────────────
-
-    openCreateApp() {
-      this.createAppModal = {
-        open: true, id: '', key: '', secret: '', name: '',
-        max_connections: 10000, error: '',
-      };
-    },
-
-    genSecret() {
-      const buf = new Uint8Array(24);
-      crypto.getRandomValues(buf);
-      this.createAppModal.secret = Array.from(buf, b => b.toString(16).padStart(2, '0')).join('');
-    },
-
-    async submitCreateApp() {
-      const m = this.createAppModal;
-      if (!m.id || !m.key || !m.secret || !m.name) {
-        m.error = 'id, key, secret, and name are required';
-        return;
-      }
-      try {
-        const r = await fetch('/dashboard/api/apps', {
-          method: 'POST',
-          headers: this.apiHeaders(),
-          body: JSON.stringify({
-            id: m.id, key: m.key, secret: m.secret, name: m.name,
-            max_connections: m.max_connections,
-          }),
-        });
-        if (r.ok) {
-          m.open = false;
-          await this.fetchApps();
-        } else {
-          const d = await r.json().catch(() => ({}));
-          m.error = d.error || `HTTP ${r.status}`;
-        }
-      } catch (e) { m.error = String(e); }
-    },
-
-    async deleteApp(appId) {
-      try {
-        const r = await fetch(`/dashboard/api/apps/${appId}`, {
-          method: 'DELETE',
-          headers: this.apiHeaders(),
-        });
-        if (r.ok) {
-          this.deleteAppConfirm = null;
-          await this.fetchApps();
-        }
       } catch (_) {}
     },
 

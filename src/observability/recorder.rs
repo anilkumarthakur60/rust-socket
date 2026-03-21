@@ -26,8 +26,6 @@ pub enum EventSource {
     Rest,
     /// Relayed `client-*` event from a WebSocket client.
     Client,
-    /// Cross-node fan-out from another instance via Redis.
-    Redis,
 }
 
 #[derive(Clone, Debug, Serialize)]

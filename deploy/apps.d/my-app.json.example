@@ -1,0 +1,14 @@
+{
+  "id": "my-app",
+  "key": "my-app-key",
+  "secret": "${MY_APP_SECRET}",
+  "name": "My Application",
+
+  "max_connections": 10000,
+  "enable_client_messages": false,
+  "enabled": true,
+
+  "channel_allow": [],
+
+  "webhooks": []
+}

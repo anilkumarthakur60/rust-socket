@@ -5,7 +5,6 @@ Get from clone to live dashboard in under five minutes.
 ## Prerequisites
 
 - [Rust](https://rustup.rs/) 1.80 or later, **or** Docker
-- (Optional) Redis 7 for multi-node clustering
 
 ## Option A — Run from source
 
@@ -71,7 +70,7 @@ You should see:
 
 ```
 INFO pusher_server: Starting pusher-server host=0.0.0.0 port=6001 apps=1
-                   worker_threads=10 redis_enabled=false global_cap=0 grace_secs=30
+                   worker_threads=10 global_cap=0 grace_secs=30
 INFO pusher_server: Listening on 0.0.0.0:6001
 ```
 
@@ -180,5 +179,5 @@ Use this as a sanity check whenever you update the server or upgrade dependencie
 - [Dashboard tour](/guide/dashboard) — every analytics tab in detail
 - [Configuration reference](/guide/configuration) — every option
 - [Authentication](/api/authentication) — private and presence channels
-- [Redis scaling](/advanced/redis-scaling) — multi-node clusters
+- [Deployment](/guide/deployment) — run it on a VPS behind a reverse proxy
 - [Production checklist](/guide/operations) — what to verify before going live

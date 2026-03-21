@@ -1,7 +1,7 @@
 use crate::{connection, metrics, router::state::AppState};
 use axum::{
     extract::{ConnectInfo, Path, State, WebSocketUpgrade},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use std::{net::SocketAddr, sync::Arc};
@@ -12,6 +12,7 @@ pub async fn ws_handler(
     Path(app_key): Path<String>,
     State(state): State<Arc<AppState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let app = match state.apps.get_by_key(&app_key) {
         Some(a) if a.enabled => a,
@@ -58,7 +59,7 @@ pub async fn ws_handler(
     let app_drain = state.apps.drain_watch(&app.id);
     let recorder = state.recorder.clone();
     let conn_registry = state.conn_registry.clone();
-    let remote_ip = remote.ip();
+    let remote_ip = state.trusted_proxies.client_ip(remote.ip(), &headers);
 
     ws.on_upgrade(move |socket| {
         connection::run(

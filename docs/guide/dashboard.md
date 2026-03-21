@@ -56,7 +56,7 @@ Below that:
 
 **Connections (60 s)** and **Messages/s (60 s)** charts — server-side rolling history (no longer a fresh-load empty chart).
 
-**Process card** — version, uptime, PID, worker thread count, Redis status, shutdown state, plus three live gauges for CPU%, RSS in MB, and open file-descriptor count (Linux/macOS).
+**Process card** — version, uptime, PID, worker thread count, shutdown state, plus three live gauges for CPU%, RSS in MB, and open file-descriptor count (Linux/macOS).
 
 **Capacity events** — `pusher_connections_shed_total` and `pusher_webhook_queue_overflows_total`. Either climbing means you're hitting a configured limit; check Errors for the kind breakdown.
 
@@ -83,7 +83,7 @@ Live tail of the last 1 000 published events.
 | Column | What it means |
 |---|---|
 | **Time**    | hh:mm:ss when the event hit the server |
-| **Source**  | `rest` (REST API), `client` (relayed `client-*` event), or `redis` (cross-node fan-out) |
+| **Source**  | `rest` (REST API) or `client` (relayed `client-*` event) |
 | **App**     | App id |
 | **Channel** | Target channel |
 | **Event**   | Event name |
@@ -174,4 +174,4 @@ All require `X-Admin-Key: <key>` (or `?key=...` for the SSE stream — `EventSou
 
 The dashboard is for *operating right now*: incident response, debugging a specific tenant, watching a deploy go through. It's per-node and non-persistent.
 
-For long-term retention and multi-node aggregation, point Prometheus at `/metrics`. The same telemetry is exposed there as cumulative counters; Grafana queries on top of that handle "how does this compare to last week" — a question the in-process ring buffers can't answer.
+For long-term retention, point Prometheus at `/metrics`. The same telemetry is exposed there as cumulative counters; Grafana queries on top of that handle "how does this compare to last week" — a question the in-process ring buffers can't answer.

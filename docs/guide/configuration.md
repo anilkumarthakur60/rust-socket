@@ -33,13 +33,6 @@ Configuration is loaded in this priority order:
     }
   ],
 
-  "redis": {
-    "enabled": false,
-    "url": "redis://127.0.0.1:6379",
-    "channel": "pusher:broadcast",
-    "max_backoff_secs": 30
-  },
-
   "rate_limit": {
     "enabled": true,
     "max_messages_per_second": 200
@@ -100,15 +93,6 @@ Each entry in the `apps` array represents an isolated application.
 | `enabled` | bool | `true` | Set to `false` to disable an app without removing it |
 | `webhooks` | array | `[]` | See [Webhooks](/advanced/webhooks) |
 
-### Redis
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `enabled` | bool | `false` | Enable Redis pub/sub for multi-node broadcast |
-| `url` | string | `"redis://127.0.0.1:6379"` | Redis connection URL (supports `rediss://` for TLS) |
-| `channel` | string | `"pusher:broadcast"` | Redis pub/sub channel name. Use separate channels per cluster |
-| `max_backoff_secs` | number | `30` | Maximum reconnect backoff with jitter |
-
 ### Rate limiting
 
 | Field | Type | Default | Description |
@@ -167,8 +151,7 @@ When no config file is present, the server reads individual environment variable
 | `APP_ID` | `apps[0].id` |
 | `APP_KEY` | `apps[0].key` |
 | `APP_SECRET` | `apps[0].secret` |
-| `REDIS_ENABLED` | `redis.enabled` (`"true"` or `"1"`) |
-| `REDIS_URL` | `redis.url` |
+| `ADMIN_KEY` | `admin.key`; the dashboard is enabled only when this is set |
 | `PUSHER_CONFIG` | Full JSON override (highest priority) |
 | `CONFIG_PATH` | Path to a JSON config file |
 | `RUST_LOG` | Log filter (e.g. `info`, `pusher_server=debug`) |

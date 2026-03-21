@@ -30,8 +30,13 @@ pub struct Config {
     #[serde(default)]
     pub apps_dir: Option<String>,
 
+    /// When `true`, watch `apps.d/` and auto-reload on any file change
+    /// (debounced ~500 ms). When `false` (default), reload only on SIGHUP.
+    /// Recommended for production; SIGHUP-only is simpler if you control
+    /// deploys via an orchestrator that sends signals.
     #[serde(default)]
-    pub redis: RedisConfig,
+    pub auto_reload: bool,
+
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
     #[serde(default)]
@@ -105,6 +110,23 @@ pub struct Config {
     #[serde(default)]
     pub max_total_connections: usize,
 
+    /// Hard cap on concurrent WebSocket connections from any single source
+    /// IP, across all apps. Defends against a misconfigured client loop or
+    /// a coordinated abuse pattern from one host. `0` (default) disables.
+    /// Behind a reverse proxy, the proxy must be listed in `trusted_proxies`
+    /// and forward `X-Forwarded-For` / `X-Real-IP`, otherwise every client
+    /// shares the proxy's IP.
+    #[serde(default)]
+    pub max_connections_per_ip: usize,
+
+    /// TCP peers allowed to set `X-Forwarded-For` / `X-Real-IP` (single IPs
+    /// or CIDR ranges). Defaults to loopback, which covers nginx / Caddy on
+    /// the same host. Add the proxy container's network (e.g.
+    /// `172.16.0.0/12`) when the proxy runs in Docker. `[]` ignores the
+    /// headers entirely.
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<String>,
+
     // ── Graceful shutdown ─────────────────────────────────────────────────────
     /// On SIGTERM / Ctrl-C, the server tells every connection to reconnect
     /// (Pusher error 4200), stops accepting new ones, and waits up to this
@@ -121,8 +143,14 @@ pub struct AdminConfig {
     pub enabled: bool,
     /// Bearer key required on all `/dashboard/api/*` requests via
     /// `X-Admin-Key` header (or `?key=` for the SSE stream).
-    /// `null` = no auth (unsafe — dev only).
+    /// Required whenever `enabled` is true — the server refuses to start
+    /// without it.
     pub key: Option<String>,
+    /// Enable the Debug Console's write endpoints (`/dashboard/api/sign`,
+    /// `/dashboard/api/publish`). Off by default so a leaked admin key can
+    /// only read, not push events to your users.
+    #[serde(default)]
+    pub debug_console: bool,
 }
 
 impl Default for AdminConfig {
@@ -130,6 +158,7 @@ impl Default for AdminConfig {
         Self {
             enabled: true,
             key: None,
+            debug_console: false,
         }
     }
 }
@@ -262,19 +291,6 @@ pub struct WebhookConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct RedisConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_redis_url")]
-    pub url: String,
-    #[serde(default = "default_redis_channel")]
-    pub channel: String,
-    /// Max reconnect backoff in seconds.
-    #[serde(default = "default_redis_max_backoff")]
-    pub max_backoff_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -341,15 +357,6 @@ fn default_max_presence_members() -> usize {
 fn default_msg_per_sec() -> u32 {
     200
 }
-fn default_redis_url() -> String {
-    "redis://127.0.0.1:6379".to_string()
-}
-fn default_redis_channel() -> String {
-    "pusher:broadcast".to_string()
-}
-fn default_redis_max_backoff() -> u64 {
-    30
-}
 fn default_webhook_queue_depth() -> usize {
     10_000
 }
@@ -358,6 +365,9 @@ fn default_webhook_concurrency() -> usize {
 }
 fn default_shutdown_grace() -> u64 {
     30
+}
+fn default_trusted_proxies() -> Vec<String> {
+    vec!["127.0.0.1".to_string(), "::1".to_string()]
 }
 fn default_true() -> bool {
     true
@@ -450,6 +460,26 @@ impl Config {
         Some(root_dir.unwrap_or(Path::new(".")).join("apps.d"))
     }
 
+    /// Public re-derivation of the effective `apps.d/` path, using the same
+    /// env-var lookup as `load()`. Returns `None` when the config was sourced
+    /// from `PUSHER_CONFIG` (inline JSON has no companion directory).
+    ///
+    /// Used by the optional inotify watcher in `main.rs` so it points at the
+    /// same directory the loader does.
+    pub fn effective_apps_dir(&self) -> Option<PathBuf> {
+        if std::env::var("PUSHER_CONFIG").is_ok() {
+            return None;
+        }
+        let path = std::env::var("CONFIG_PATH").unwrap_or_else(|_| "config.json".to_string());
+        let path = PathBuf::from(&path);
+        let root_dir = if path.exists() {
+            path.parent().map(Path::to_path_buf)
+        } else {
+            None
+        };
+        self.resolve_apps_dir(root_dir.as_deref())
+    }
+
     /// Replace `${VAR}` placeholders in fields that commonly hold secrets so
     /// operators can keep config checked-in without leaking real credentials.
     fn resolve_env_indirection(&mut self) -> Result<()> {
@@ -473,6 +503,13 @@ impl Config {
     /// Catch problems that the type system can't: duplicate ids, duplicate
     /// keys (would silently route the wrong tenant), empty required strings.
     fn validate(&self) -> Result<()> {
+        crate::client_ip::TrustedProxies::parse(&self.trusted_proxies)?;
+        if self.admin.enabled && self.admin.key.as_deref().is_none_or(str::is_empty) {
+            anyhow::bail!(
+                "admin dashboard is enabled but admin.key is unset — set admin.key \
+                 (e.g. \"${{ADMIN_KEY}}\") or set admin.enabled = false"
+            );
+        }
         let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for app in &self.apps {
@@ -521,14 +558,7 @@ impl Config {
                 webhooks: vec![],
             }],
             apps_dir: None,
-            redis: RedisConfig {
-                enabled: std::env::var("REDIS_ENABLED")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false),
-                url: std::env::var("REDIS_URL").unwrap_or_else(|_| default_redis_url()),
-                channel: default_redis_channel(),
-                max_backoff_secs: default_redis_max_backoff(),
-            },
+            auto_reload: false,
             rate_limit: RateLimitConfig::default(),
             tls: TlsConfig::default(),
             worker_threads: None,
@@ -544,8 +574,19 @@ impl Config {
             webhook_queue_depth: default_webhook_queue_depth(),
             log_format: LogFormat::default(),
             webhook_concurrency: default_webhook_concurrency(),
-            admin: AdminConfig::default(),
+            // No config file: the dashboard is on only when ADMIN_KEY is set,
+            // so a bare `pusher-server` never exposes it unauthenticated.
+            admin: {
+                let key = std::env::var("ADMIN_KEY").ok().filter(|k| !k.is_empty());
+                AdminConfig {
+                    enabled: key.is_some(),
+                    key,
+                    debug_console: false,
+                }
+            },
             max_total_connections: 0,
+            max_connections_per_ip: 0,
+            trusted_proxies: default_trusted_proxies(),
             shutdown_grace_period_secs: default_shutdown_grace(),
         }
     }
