@@ -2,6 +2,14 @@ use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// The Pusher protocol carries `data` of connection, subscription and
+/// presence events as a JSON-*encoded string*, not a nested object.
+/// pusher-js accepts either, but other SDKs (Swift, Android, Flutter)
+/// expect the string form.
+fn encoded(v: Value) -> Option<Value> {
+    Some(Value::String(v.to_string()))
+}
+
 /// A frame sent from the server to a WebSocket client.
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerEvent {
@@ -17,7 +25,7 @@ impl ServerEvent {
         Self {
             event: "pusher:connection_established".into(),
             channel: None,
-            data: Some(serde_json::json!({
+            data: encoded(serde_json::json!({
                 "socket_id": socket_id,
                 "activity_timeout": activity_timeout,
             })),
@@ -28,7 +36,7 @@ impl ServerEvent {
         Self {
             event: "pusher_internal:subscription_succeeded".into(),
             channel: Some(channel.into()),
-            data: Some(data),
+            data: encoded(data),
         }
     }
 
@@ -48,7 +56,7 @@ impl ServerEvent {
         Self {
             event: "pusher:pong".into(),
             channel: None,
-            data: None,
+            data: encoded(serde_json::json!({})),
         }
     }
 
@@ -64,7 +72,7 @@ impl ServerEvent {
         Self {
             event: "pusher_internal:member_added".into(),
             channel: Some(channel.into()),
-            data: Some(serde_json::json!({ "user_id": user_id, "user_info": user_info })),
+            data: encoded(serde_json::json!({ "user_id": user_id, "user_info": user_info })),
         }
     }
 
@@ -72,7 +80,7 @@ impl ServerEvent {
         Self {
             event: "pusher_internal:member_removed".into(),
             channel: Some(channel.into()),
-            data: Some(serde_json::json!({ "user_id": user_id })),
+            data: encoded(serde_json::json!({ "user_id": user_id })),
         }
     }
 
@@ -83,5 +91,40 @@ impl ServerEvent {
     /// Serialize once into a reference-counted string for zero-copy broadcast.
     pub fn to_arc_str(&self) -> Arc<str> {
         Arc::from(self.to_json().as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(e: &ServerEvent) -> Value {
+        serde_json::from_str(&e.to_json()).unwrap()
+    }
+
+    #[test]
+    fn spec_events_carry_string_data() {
+        let est = frame(&ServerEvent::connection_established("1.2", 120));
+        let inner: Value = serde_json::from_str(est["data"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["socket_id"], "1.2");
+        assert_eq!(inner["activity_timeout"], 120);
+
+        for e in [
+            ServerEvent::subscription_succeeded("c", serde_json::json!({})),
+            ServerEvent::member_added("presence-c", "1", Value::Null),
+            ServerEvent::member_removed("presence-c", "1"),
+            ServerEvent::pong(),
+        ] {
+            assert!(frame(&e)["data"].is_string(), "{}", e.to_json());
+        }
+    }
+
+    #[test]
+    fn errors_carry_object_data() {
+        assert_eq!(frame(&ServerEvent::error(4001, "x"))["data"]["code"], 4001);
+        assert_eq!(
+            frame(&ServerEvent::subscription_error("c", "x"))["data"]["status"],
+            403
+        );
     }
 }

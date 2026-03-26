@@ -53,6 +53,8 @@ Client                          Server
 
 ## Server → Client events
 
+As in the Pusher protocol, connection, subscription and presence events carry `data` as a **JSON-encoded string** (decode it with `JSON.parse`). Error events carry a plain object. The Pusher SDKs handle both automatically.
+
 ### pusher:connection_established
 
 Sent immediately after the WebSocket handshake.
@@ -60,10 +62,7 @@ Sent immediately after the WebSocket handshake.
 ```json
 {
   "event": "pusher:connection_established",
-  "data": {
-    "socket_id": "123456789.987654321",
-    "activity_timeout": 120
-  }
+  "data": "{\"socket_id\":\"123456789.987654321\",\"activity_timeout\":120}"
 }
 ```
 
@@ -82,26 +81,17 @@ Sent after a successful `pusher:subscribe`.
 {
   "event": "pusher_internal:subscription_succeeded",
   "channel": "my-channel",
-  "data": {}
+  "data": "{}"
 }
 ```
 
-For presence channels, `data` contains the initial member list:
+For presence channels, `data` encodes the initial member list (one entry per user, even if a user has several connections):
 
 ```json
 {
   "event": "pusher_internal:subscription_succeeded",
   "channel": "presence-room",
-  "data": {
-    "presence": {
-      "count": 2,
-      "ids": ["user-1", "user-2"],
-      "hash": {
-        "user-1": { "name": "Alice" },
-        "user-2": { "name": "Bob" }
-      }
-    }
-  }
+  "data": "{\"presence\":{\"count\":2,\"ids\":[\"user-1\",\"user-2\"],\"hash\":{\"user-1\":{\"name\":\"Alice\"},\"user-2\":{\"name\":\"Bob\"}}}}"
 }
 ```
 
@@ -109,16 +99,13 @@ For presence channels, `data` contains the initial member list:
 
 ### pusher_internal:member_added
 
-Sent to all existing members of a presence channel when a new member joins.
+Sent to all existing members of a presence channel when a new user joins (not for that user's additional tabs/connections).
 
 ```json
 {
   "event": "pusher_internal:member_added",
   "channel": "presence-room",
-  "data": {
-    "user_id": "user-3",
-    "user_info": { "name": "Carol" }
-  }
+  "data": "{\"user_id\":\"user-3\",\"user_info\":{\"name\":\"Carol\"}}"
 }
 ```
 
@@ -126,15 +113,13 @@ Sent to all existing members of a presence channel when a new member joins.
 
 ### pusher_internal:member_removed
 
-Sent when a presence channel member disconnects.
+Sent when a user's last connection leaves a presence channel.
 
 ```json
 {
   "event": "pusher_internal:member_removed",
   "channel": "presence-room",
-  "data": {
-    "user_id": "user-3"
-  }
+  "data": "{\"user_id\":\"user-3\"}"
 }
 ```
 
@@ -158,7 +143,8 @@ Response to a client `pusher:ping`.
 
 ```json
 {
-  "event": "pusher:pong"
+  "event": "pusher:pong",
+  "data": "{}"
 }
 ```
 
@@ -228,6 +214,8 @@ Sent when a channel subscription fails.
 
 ### pusher:unsubscribe
 
+A top-level `"channel"` is accepted too.
+
 ```json
 {
   "event": "pusher:unsubscribe",
@@ -266,7 +254,7 @@ Client events let one client send a message to all other subscribers of a privat
 
 **Requirements:**
 - `enable_client_messages: true` in the app config
-- Channel must be `private-*` or `presence-*`
+- Channel must be `private-*` or `presence-*`, and the sending socket must be subscribed to it
 - Event name must start with `client-`
 
 ---

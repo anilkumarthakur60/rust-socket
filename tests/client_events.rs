@@ -34,8 +34,15 @@ async fn next_event(ws: &mut Ws, wanted: &str) -> Value {
     timeout(Duration::from_secs(3), async {
         loop {
             if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
-                let v: Value = serde_json::from_str(&t).unwrap();
+                let mut v: Value = serde_json::from_str(&t).unwrap();
                 if v["event"] == wanted {
+                    // Decode JSON-string `data` like an SDK does.
+                    if let Some(inner) = v["data"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                    {
+                        v["data"] = inner;
+                    }
                     return v;
                 }
             }
