@@ -24,7 +24,11 @@ pub enum RejectReason {
 #[derive(Clone)]
 pub struct ConnectionTracker {
     counts: Arc<DashMap<String, Arc<AtomicUsize>>>,
-    per_ip: Arc<DashMap<IpAddr, Arc<AtomicUsize>>>,
+    /// Live connections per source IP. Entries are removed when they drop to
+    /// zero so the map doesn't grow with every IP ever seen. All updates
+    /// happen under the entry's shard lock, so check-and-increment and
+    /// decrement-and-remove can't interleave.
+    per_ip: Arc<DashMap<IpAddr, usize>>,
     total: Arc<AtomicUsize>,
     /// Process-wide cap. `0` means unlimited.
     global_max: usize,
@@ -81,36 +85,24 @@ impl ConnectionTracker {
         }
 
         // 2. Per-IP slot, if enabled. Done before app slot so a per-IP
-        //    rejection doesn't have to roll back two counters.
-        let ip_counter = if self.per_ip_max > 0 {
-            if let Some(ip) = remote_ip {
-                let counter = self
-                    .per_ip
-                    .entry(ip)
-                    .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-                    .clone();
-                loop {
-                    let current = counter.load(Ordering::Relaxed);
-                    if current >= self.per_ip_max {
-                        self.total.fetch_sub(1, Ordering::Relaxed);
-                        return Err(RejectReason::PerIpLimit);
+        //    rejection doesn't have to roll back two counters. When no IP
+        //    is available the check is skipped rather than failing closed.
+        let ip_reserved = match remote_ip {
+            Some(ip) if self.per_ip_max > 0 => {
+                let mut count = self.per_ip.entry(ip).or_insert(0);
+                if *count >= self.per_ip_max {
+                    let new_entry = *count == 0;
+                    drop(count);
+                    if new_entry {
+                        self.per_ip.remove_if(&ip, |_, c| *c == 0);
                     }
-                    if counter
-                        .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                    {
-                        break;
-                    }
+                    self.total.fetch_sub(1, Ordering::Relaxed);
+                    return Err(RejectReason::PerIpLimit);
                 }
-                Some(counter)
-            } else {
-                // No IP available (proxy headers off, ConnectInfo unset). Skip
-                // the per-IP check rather than rejecting silently — log
-                // upstream so the operator knows to fix their proxy.
-                None
+                *count += 1;
+                Some(ip)
             }
-        } else {
-            None
+            _ => None,
         };
 
         // 3. Per-app slot.
@@ -125,8 +117,8 @@ impl ConnectionTracker {
             if current >= max_connections {
                 // Roll back global and per-IP reservations.
                 self.total.fetch_sub(1, Ordering::Relaxed);
-                if let Some(c) = ip_counter {
-                    c.fetch_sub(1, Ordering::Relaxed);
+                if let Some(ip) = ip_reserved {
+                    self.release_ip(ip);
                 }
                 return Err(RejectReason::AppLimit);
             }
@@ -145,9 +137,22 @@ impl ConnectionTracker {
             self.total.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(ip) = remote_ip {
-            if let Some(c) = self.per_ip.get(&ip) {
-                c.fetch_sub(1, Ordering::Relaxed);
+            self.release_ip(ip);
+        }
+    }
+
+    /// Drop one connection from `ip`'s count, removing the entry at zero.
+    fn release_ip(&self, ip: IpAddr) {
+        let now_zero = match self.per_ip.get_mut(&ip) {
+            Some(mut count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
             }
+            None => false,
+        };
+        if now_zero {
+            // Re-checked under the write lock: a connect may have raced in.
+            self.per_ip.remove_if(&ip, |_, c| *c == 0);
         }
     }
 
@@ -173,9 +178,51 @@ impl ConnectionTracker {
     /// Count of live connections from one specific IP — useful for the
     /// dashboard's "abusive IP" debug view (not yet implemented).
     pub fn per_ip_count(&self, ip: &IpAddr) -> usize {
-        self.per_ip
-            .get(ip)
-            .map(|c| c.load(Ordering::Relaxed))
-            .unwrap_or(0)
+        self.per_ip.get(ip).map(|c| *c).unwrap_or(0)
+    }
+
+    /// Number of distinct source IPs with live connections.
+    pub fn tracked_ips(&self) -> usize {
+        self.per_ip.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_ip_entries_are_removed_at_zero() {
+        let t = ConnectionTracker::new(0, 2);
+        let a: IpAddr = "203.0.113.1".parse().unwrap();
+        let b: IpAddr = "203.0.113.2".parse().unwrap();
+
+        t.try_register("app", 10, Some(a)).unwrap();
+        t.try_register("app", 10, Some(a)).unwrap();
+        assert_eq!(
+            t.try_register("app", 10, Some(a)),
+            Err(RejectReason::PerIpLimit)
+        );
+        t.try_register("app", 10, Some(b)).unwrap();
+        assert_eq!(t.tracked_ips(), 2);
+        assert_eq!(t.total(), 3);
+
+        t.unregister("app", Some(a));
+        t.unregister("app", Some(a));
+        t.unregister("app", Some(b));
+        assert_eq!(t.tracked_ips(), 0);
+        assert_eq!(t.total(), 0);
+    }
+
+    #[test]
+    fn app_limit_rolls_back_ip_reservation() {
+        let t = ConnectionTracker::new(0, 5);
+        let a: IpAddr = "203.0.113.1".parse().unwrap();
+        assert_eq!(
+            t.try_register("app", 0, Some(a)),
+            Err(RejectReason::AppLimit)
+        );
+        assert_eq!(t.tracked_ips(), 0);
+        assert_eq!(t.total(), 0);
     }
 }
