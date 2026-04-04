@@ -6,6 +6,7 @@ license = "Apache-2.0 OR MIT"
 description = "Production-ready, Pusher-protocol-compatible WebSocket server in Rust. A fast, self-hosted alternative to Pusher / Soketi / Reverb."
 repository = "https://github.com/anilkumarthakur60/rust-socket"
 readme = "README.md"
+build = "build.rs"
 keywords = ["websocket", "pusher", "real-time", "broadcasting", "soketi"]
 categories = ["network-programming", "web-programming::websocket"]
 
@@ -103,6 +104,10 @@ strip = "symbols"      # smaller binary
 
 [profile.dev]
 opt-level = 1          # enough to not be painfully slow in dev
+
+# ── Build script (embeds git sha / build time for /version) ────────────────
+[build-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # ── Test-only dependencies ────────────────────────────────────────────────────
 [dev-dependencies]

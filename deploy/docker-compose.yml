@@ -9,7 +9,11 @@
 
 services:
   pusher-server:
-    build: ..
+    build:
+      context: ..
+      args:
+        # Shown by GET /version: GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
+        GIT_SHA: ${GIT_SHA:-}
     image: pusher-server:local
     restart: unless-stopped
     env_file: .env

@@ -40,8 +40,7 @@ pub async fn version_handler() -> Json<Value> {
     Json(json!({
         "version":    env!("CARGO_PKG_VERSION"),
         "name":       env!("CARGO_PKG_NAME"),
-        // option_env! returns None when the variable isn't set at build time —
-        // build.rs (if added later) can populate GIT_SHA and BUILD_TIME.
+        // Set by build.rs; git_sha is null when built without git or GIT_SHA.
         "git_sha":    option_env!("GIT_SHA"),
         "build_time": option_env!("BUILD_TIME"),
     }))

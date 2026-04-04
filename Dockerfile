@@ -20,13 +20,19 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && \
     echo 'fn main() {}' > src/main.rs && \
     echo '' > src/lib.rs && \
+    echo 'fn main() {}' > build.rs && \
     cargo build --release && \
-    rm -rf src target/release/deps/pusher_server* target/release/pusher-server*
+    rm -rf src build.rs target/release/deps/pusher_server* target/release/pusher-server* \
+           target/release/build/pusher-server-*
 
 # ── 2. Build the real binary ──────────────────────────────────────────────────
 FROM chef AS builder
+# .git isn't in the build context; pass the commit for /version:
+#   docker build --build-arg GIT_SHA=$(git rev-parse --short HEAD) .
+ARG GIT_SHA=""
+ENV GIT_SHA=${GIT_SHA}
 COPY --from=planner /app/target /app/target
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY tests ./tests
 # `--locked` ensures the build matches the committed Cargo.lock exactly.
