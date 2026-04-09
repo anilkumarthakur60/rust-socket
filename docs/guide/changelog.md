@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## Unreleased (next)
+
+### Changed
+- **Wire format:** `pusher:connection_established`, `pusher_internal:subscription_succeeded`, `member_added`, `member_removed` and `pusher:pong` now carry `data` as a JSON-encoded string, as the Pusher protocol specifies. Native mobile SDKs (Swift, Android, Flutter) expect this; pusher-js accepts both. Error events still carry an object.
+
+### Fixed
+- Per-IP connection counters are removed when they reach zero, so memory no longer grows with every distinct client IP.
+- `GET /version` reports `git_sha` and `build_time` (via `build.rs`; Docker builds take `--build-arg GIT_SHA=…`).
+
+### Added
+- `scripts/deploy_smoke.py`: dependency-free end-to-end check of a live deployment.
+- CI `deploy` job: validates the compose file, Caddyfile, nginx site and systemd unit, then builds and starts the Compose + Caddy stack and runs the smoke test through HTTPS.
+
+## Previous release (single-instance focus)
 
 **Single-instance focus and security hardening.** pusher-server now targets one instance on a VPS; the multi-node Redis adapter is gone.
 

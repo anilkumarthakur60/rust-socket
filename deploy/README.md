@@ -42,7 +42,7 @@ cp .env.example .env
 cp apps.d/my-app.json.example apps.d/my-app.json
 # edit apps.d/my-app.json: id, key, name
 
-docker compose up -d --build
+GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
 docker compose logs -f pusher-server
 ```
 
@@ -51,6 +51,21 @@ Check it:
 ```bash
 curl https://ws.example.com/health        # {"status":"ok",...}
 ```
+
+Then run the end-to-end smoke test (Python 3 standard library only, so it
+runs anywhere). It connects a real WebSocket over `wss://`, publishes a signed
+REST event and checks it arrives, verifies private-channel auth with your
+secret, confirms `/metrics` / `/stats` aren't public and unsigned `/auth` is
+rejected, and checks the server sees your real IP rather than Caddy's:
+
+```bash
+set -a; . ./.env; set +a
+python3 ../scripts/deploy_smoke.py --url "https://$PUSHER_DOMAIN" \
+  --app-id my-app --key my-app-key --secret "$MY_APP_SECRET" \
+  --admin-key "$ADMIN_KEY" --proxy-ip 172.30.0.2
+```
+
+CI runs this same stack and script on every pull request (the `deploy` job).
 
 Dashboard: `https://ws.example.com/dashboard` (paste `ADMIN_KEY`).
 
@@ -69,7 +84,7 @@ server picks up changes to `apps.d/` within a second.
 
 ```bash
 git pull
-docker compose up -d --build
+GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
 ```
 
 Connected clients get a Pusher `4200` "reconnect" frame and reconnect by
