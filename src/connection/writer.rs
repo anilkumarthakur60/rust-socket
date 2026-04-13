@@ -1,0 +1,243 @@
+//! Per-connection writer task.
+//!
+//! One task per socket owns the WebSocket sink and reads, directly:
+//! - the connection's own frames (replies, errors, subscription results),
+//! - every channel it is subscribed to (broadcast receivers),
+//! - a close signal (slow client, user termination, shutdown).
+//!
+//! Reading channel broadcasts here, rather than through a relay task per
+//! subscription, makes each delivery a single task wake-up.
+
+use crate::{
+    metrics,
+    protocol::{ChannelMessage, Frame},
+};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::{stream::SplitSink, FutureExt, SinkExt, StreamExt};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use tokio::{
+    sync::{broadcast, mpsc, watch},
+    task::JoinHandle,
+    time::{interval, timeout, Duration},
+};
+use tokio_stream::{
+    wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
+    StreamMap,
+};
+use tracing::{debug, info};
+
+const HEARTBEAT_SECS: u64 = 60;
+pub const WRITE_TIMEOUT_SECS: u64 = 10;
+/// Max extra ready frames written before a flush.
+const WRITE_BATCH: usize = 64;
+
+/// Shared heartbeat ping frame.
+static PING_FRAME: Frame = Frame::from_static(r#"{"event":"pusher:ping"}"#);
+
+/// Why the server is closing a connection. Sent as the WebSocket close code;
+/// pusher-js treats 4000-4999 close codes like Pusher error codes
+/// (4000-4099: don't reconnect, 4100-4199: reconnect with backoff,
+/// 4200-4299: reconnect now).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseReason {
+    pub code: u16,
+    pub reason: &'static str,
+}
+
+impl CloseReason {
+    /// The client fell more than a channel buffer behind.
+    pub const SLOW_CLIENT: Self = Self {
+        code: 4100,
+        reason: "Client too slow, reconnect",
+    };
+    /// The app's backend terminated this user's connections.
+    pub const TERMINATED: Self = Self {
+        code: 4009,
+        reason: "Connection terminated by the application",
+    };
+}
+
+/// Subscription changes from the connection actor.
+pub enum SubCmd {
+    Subscribe(String, broadcast::Receiver<ChannelMessage>),
+    Unsubscribe(String),
+}
+
+pub struct WriterConfig {
+    pub app_id: String,
+    pub socket_id: Arc<str>,
+    pub last_activity: Arc<AtomicU64>,
+    pub stale_secs: u64,
+}
+
+pub fn spawn_writer(
+    mut sink: SplitSink<WebSocket, Message>,
+    mut frames: mpsc::Receiver<Frame>,
+    mut subs: mpsc::UnboundedReceiver<SubCmd>,
+    mut close: watch::Receiver<Option<CloseReason>>,
+    cfg: WriterConfig,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut channels: StreamMap<String, BroadcastStream<ChannelMessage>> = StreamMap::new();
+        let mut hb = interval(Duration::from_secs(HEARTBEAT_SECS));
+        hb.tick().await; // discard the immediate first tick
+        let mut close_with: Option<CloseReason> = None;
+        let mut subs_open = true;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                changed = close.changed() => {
+                    if changed.is_err() {
+                        // Sender gone: the actor is finished.
+                        break;
+                    }
+                    if let Some(reason) = *close.borrow() {
+                        close_with = Some(reason);
+                        break;
+                    }
+                }
+
+                cmd = subs.recv(), if subs_open => match cmd {
+                    Some(SubCmd::Subscribe(ch, rx)) => {
+                        channels.insert(ch, BroadcastStream::new(rx));
+                    }
+                    Some(SubCmd::Unsubscribe(ch)) => {
+                        channels.remove(&ch);
+                    }
+                    None => subs_open = false,
+                },
+
+                frame = frames.recv() => match frame {
+                    None => break,
+                    Some(f) => {
+                        let ok = write_batch(&mut sink, Message::Text(f), || {
+                            frames.try_recv().ok().map(Message::Text)
+                        })
+                        .await;
+                        if !ok { break; }
+                    }
+                },
+
+                Some((_, item)) = channels.next(), if !channels.is_empty() => {
+                    let first = match deliverable(item, &cfg) {
+                        Ok(Some(m)) => m,
+                        Ok(None) => continue,
+                        Err(()) => {
+                            close_with = Some(CloseReason::SLOW_CLIENT);
+                            break;
+                        }
+                    };
+                    let mut lagged = false;
+                    let ok = write_batch(&mut sink, first, || loop {
+                        let (_, item) = channels.next().now_or_never().flatten()?;
+                        match deliverable(item, &cfg) {
+                            Ok(Some(m)) => return Some(m),
+                            Ok(None) => continue,
+                            Err(()) => {
+                                lagged = true;
+                                return None;
+                            }
+                        }
+                    })
+                    .await;
+                    if lagged {
+                        close_with = Some(CloseReason::SLOW_CLIENT);
+                        break;
+                    }
+                    if !ok { break; }
+                },
+
+                _ = hb.tick() => {
+                    let idle = unix_secs().saturating_sub(cfg.last_activity.load(Ordering::Relaxed));
+                    if idle > cfg.stale_secs {
+                        debug!("stale connection — closing");
+                        break;
+                    }
+                    let ok = write_batch(&mut sink, Message::Text(PING_FRAME.clone()), || None).await;
+                    if !ok { break; }
+                }
+            }
+        }
+
+        match close_with {
+            Some(reason) => {
+                if reason == CloseReason::SLOW_CLIENT {
+                    metrics::SLOW_CLIENT_DISCONNECTS
+                        .with_label_values(&[&cfg.app_id])
+                        .inc();
+                    info!(
+                        "disconnecting slow client socket={} app={}",
+                        cfg.socket_id, cfg.app_id
+                    );
+                }
+                let frame = Message::Close(Some(CloseFrame {
+                    code: reason.code,
+                    reason: reason.reason.into(),
+                }));
+                let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), sink.send(frame)).await;
+            }
+            None => {
+                let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), sink.close()).await;
+            }
+        }
+    })
+}
+
+/// A broadcast item as a frame to write: `Ok(None)` for one this socket must
+/// skip (its own client event), `Err(())` when the socket has lagged.
+fn deliverable(
+    item: Result<ChannelMessage, BroadcastStreamRecvError>,
+    cfg: &WriterConfig,
+) -> Result<Option<Message>, ()> {
+    match item {
+        Ok(msg) => {
+            if msg
+                .exclude_socket_id
+                .as_deref()
+                .is_some_and(|e| e == cfg.socket_id.as_ref())
+            {
+                return Ok(None);
+            }
+            Ok(Some(Message::Text(msg.payload)))
+        }
+        Err(BroadcastStreamRecvError::Lagged(n)) => {
+            metrics::MESSAGES_DROPPED
+                .with_label_values(&[&cfg.app_id])
+                .inc_by(n);
+            Err(())
+        }
+    }
+}
+
+/// Write `first` plus up to `WRITE_BATCH` more ready frames from `more`, then
+/// flush once. Returns `false` if the socket failed or timed out.
+async fn write_batch(
+    sink: &mut SplitSink<WebSocket, Message>,
+    first: Message,
+    mut more: impl FnMut() -> Option<Message>,
+) -> bool {
+    let r = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), async {
+        sink.feed(first).await?;
+        for _ in 0..WRITE_BATCH {
+            match more() {
+                Some(m) => sink.feed(m).await?,
+                None => break,
+            }
+        }
+        sink.flush().await
+    })
+    .await;
+    matches!(r, Ok(Ok(())))
+}
+
+pub fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

@@ -2,25 +2,25 @@ use crate::{
     channel::{ChannelManager, Unsubscribed},
     config::{AppConfig, Config},
     connection::{
-        bridge::spawn_bridge,
         tracker::{ConnectionTracker, RejectReason},
+        writer::{spawn_writer, unix_secs, CloseReason, SubCmd, WriterConfig, WRITE_TIMEOUT_SECS},
     },
     crypto::{constant_time_eq, sign_channel_auth},
     metrics,
     observability::{ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder},
     protocol::{
-        ChannelMessage, ChannelType, ClientEvent, PresenceMember, ServerEvent, SubscribeData,
+        ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent, SubscribeData,
     },
     pubsub::webhook::{WebhookEvent, WebhookJob},
     rate_limiter::{new_limiter, Limiter},
 };
 use axum::extract::ws::{Message, WebSocket};
 use chrono::Utc;
-use futures_util::{stream::SplitSink, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::IpAddr,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -29,23 +29,16 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, watch},
-    task::JoinHandle,
-    time::{interval, timeout, Duration},
+    time::{timeout, Duration},
 };
 use tracing::{debug, info, warn};
 
-const HEARTBEAT_SECS: u64 = 60;
-const WRITE_TIMEOUT_SECS: u64 = 10;
 const STALE_MULTIPLIER: u64 = 2; // stale after activity_timeout_secs × 2
-
-/// Shared heartbeat ping frame. One allocation for the whole process instead
-/// of one per heartbeat per connection (~1 M/min at full scale).
-static PING_FRAME: Lazy<Arc<str>> = Lazy::new(|| Arc::from(r#"{"event":"pusher:ping"}"#));
 
 /// Pusher protocol error 4200 — server is shutting down or asking the client
 /// to reconnect to another node. Generated once at startup.
-static SHUTDOWN_FRAME: Lazy<Arc<str>> =
-    Lazy::new(|| ServerEvent::error(4200, "Server is restarting, please reconnect").to_arc_str());
+static SHUTDOWN_FRAME: Lazy<Frame> =
+    Lazy::new(|| ServerEvent::error(4200, "Server is restarting, please reconnect").to_frame());
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -84,10 +77,8 @@ pub async fn run(
                 None,
             );
             let (mut sink, _) = socket.split();
-            let msg = ServerEvent::error(4004, "Connection limit exceeded").to_arc_str();
-            let _ = sink
-                .send(Message::Text(msg.as_ref().to_string().into()))
-                .await;
+            let msg = ServerEvent::error(4004, "Connection limit exceeded").to_frame();
+            let _ = sink.send(Message::Text(msg)).await;
             let _ = sink.close().await;
             return;
         }
@@ -111,10 +102,8 @@ pub async fn run(
             );
             let (mut sink, _) = socket.split();
             let msg =
-                ServerEvent::error(4004, "Connection limit exceeded for source IP").to_arc_str();
-            let _ = sink
-                .send(Message::Text(msg.as_ref().to_string().into()))
-                .await;
+                ServerEvent::error(4004, "Connection limit exceeded for source IP").to_frame();
+            let _ = sink.send(Message::Text(msg)).await;
             let _ = sink.close().await;
             return;
         }
@@ -131,10 +120,8 @@ pub async fn run(
                 None,
             );
             let (mut sink, _) = socket.split();
-            let msg = ServerEvent::error(4100, "Server over capacity, retry later").to_arc_str();
-            let _ = sink
-                .send(Message::Text(msg.as_ref().to_string().into()))
-                .await;
+            let msg = ServerEvent::error(4100, "Server over capacity, retry later").to_frame();
+            let _ = sink.send(Message::Text(msg)).await;
             let _ = sink.close().await;
             return;
         }
@@ -163,31 +150,44 @@ pub async fn run(
     // Register this socket in the live-connections view. The Arc<ConnectionEntry>
     // is shared between the registry (for the dashboard list) and the actor
     // (for incrementing subscription_count on subscribe/unsubscribe).
+    // `close` lets anything holding the registry entry (slow-client
+    // detection, user termination) close this socket with a Pusher code.
+    let (close_tx, close_rx) = watch::channel::<Option<CloseReason>>(None);
     let entry = conn_registry.insert(ConnectionEntry {
         socket_id: socket_id_arc.clone(),
         app_id: app.id.clone(),
         remote_ip,
         connected_at_ms: Utc::now().timestamp_millis(),
         subscription_count: AtomicUsize::new(0),
+        user_id: std::sync::Mutex::new(None),
+        close: close_tx,
     });
 
-    let (personal_tx, personal_rx) = mpsc::channel::<Arc<str>>(config.client_message_buffer);
+    let (personal_tx, personal_rx) = mpsc::channel::<Frame>(config.client_message_buffer);
+    let (sub_tx, sub_rx) = mpsc::unbounded_channel::<SubCmd>();
     let last_activity = Arc::new(AtomicU64::new(unix_secs()));
     let (ws_sink, mut ws_source) = socket.split();
 
-    // Merged writer + heartbeat — one task instead of two saves ~1 M tasks
-    // at full scale (≈ 100–200 MB at 1 M connections).
-    let write_task = spawn_writer(
+    // One writer task per socket: own frames, channel broadcasts, heartbeat
+    // and close signal all go through it.
+    let mut write_task = spawn_writer(
         ws_sink,
         personal_rx,
-        last_activity.clone(),
-        config.activity_timeout_secs * STALE_MULTIPLIER,
+        sub_rx,
+        close_rx,
+        WriterConfig {
+            app_id: app.id.clone(),
+            socket_id: socket_id_arc.clone(),
+            last_activity: last_activity.clone(),
+            stale_secs: config.activity_timeout_secs * STALE_MULTIPLIER,
+        },
     );
+    let mut writer_done = false;
 
     let _ = personal_tx
         .send(
             ServerEvent::connection_established(&socket_id, config.activity_timeout_secs)
-                .to_arc_str(),
+                .to_frame(),
         )
         .await;
 
@@ -207,7 +207,7 @@ pub async fn run(
         channel_manager,
         webhook_tx,
         config,
-        bridge_handles: HashMap::new(),
+        sub_tx,
         subscribed: HashSet::new(),
         limiter,
         recorder: recorder.clone(),
@@ -242,6 +242,13 @@ pub async fn run(
         tokio::select! {
             biased;
 
+            // The writer exits on socket errors, idle timeout, or after
+            // sending a close code (slow client, user terminated).
+            _ = &mut write_task => {
+                writer_done = true;
+                break;
+            }
+
             _ = shutdown.changed() => {
                 debug!("shutdown signalled, closing socket={}", actor.socket_id);
                 let _ = actor.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
@@ -272,7 +279,7 @@ pub async fn run(
                             Some(&actor.socket_id),
                         );
                         let _ = actor.personal_tx
-                            .send(ServerEvent::error(4201, "Message too large").to_arc_str())
+                            .send(ServerEvent::error(4201, "Message too large").to_frame())
                             .await;
                         continue;
                     }
@@ -285,7 +292,7 @@ pub async fn run(
                 }
                 Some(Ok(Message::Ping(_))) => {
                     last_activity.store(unix_secs(), Ordering::Relaxed);
-                    let _ = actor.personal_tx.send(ServerEvent::pong().to_arc_str()).await;
+                    let _ = actor.personal_tx.send(ServerEvent::pong().to_frame()).await;
                 }
                 Some(Ok(_)) => {} // Binary / Pong frames — ignore
             }
@@ -303,7 +310,9 @@ pub async fn run(
     // 4. Remove from the live-connections registry.
     actor.teardown();
     drop(actor);
-    let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write_task).await;
+    if !writer_done {
+        let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), write_task).await;
+    }
     conn_registry.remove(&socket_id);
     connection_tracker.unregister(&app.id, remote_ip);
     metrics::CONNECTIONS_ACTIVE
@@ -323,11 +332,12 @@ struct ConnectionActor {
     socket_id: String,
     socket_id_arc: Arc<str>,
     app: AppConfig,
-    personal_tx: mpsc::Sender<Arc<str>>,
+    personal_tx: mpsc::Sender<Frame>,
     channel_manager: Arc<ChannelManager>,
     webhook_tx: mpsc::Sender<WebhookJob>,
     config: Arc<Config>,
-    bridge_handles: HashMap<String, JoinHandle<()>>,
+    /// Subscribe / unsubscribe commands for the writer task.
+    sub_tx: mpsc::UnboundedSender<SubCmd>,
     subscribed: HashSet<String>,
     limiter: Option<Limiter>,
     recorder: Arc<Recorder>,
@@ -357,7 +367,7 @@ impl ConnectionActor {
                 );
                 let _ = self
                     .personal_tx
-                    .send(ServerEvent::error(4200, "Rate limit exceeded").to_arc_str())
+                    .send(ServerEvent::error(4200, "Rate limit exceeded").to_frame())
                     .await;
                 return true;
             }
@@ -378,7 +388,7 @@ impl ConnectionActor {
                 );
                 let _ = self
                     .personal_tx
-                    .send(ServerEvent::error(4200, "Invalid JSON").to_arc_str())
+                    .send(ServerEvent::error(4200, "Invalid JSON").to_frame())
                     .await;
                 return;
             }
@@ -388,10 +398,7 @@ impl ConnectionActor {
 
         match event.event.as_str() {
             "pusher:ping" | "pusher:pong" => {
-                let _ = self
-                    .personal_tx
-                    .send(ServerEvent::pong().to_arc_str())
-                    .await;
+                let _ = self.personal_tx.send(ServerEvent::pong().to_frame()).await;
             }
             "pusher:subscribe" => self.on_subscribe(&event).await,
             "pusher:unsubscribe" => {
@@ -409,7 +416,7 @@ impl ConnectionActor {
                 if !self.app.enable_client_messages {
                     let _ = self
                         .personal_tx
-                        .send(ServerEvent::error(4301, "Client messages are disabled").to_arc_str())
+                        .send(ServerEvent::error(4301, "Client messages are disabled").to_frame())
                         .await;
                 } else {
                     self.relay_client_event(&event);
@@ -435,7 +442,7 @@ impl ConnectionActor {
                 .personal_tx
                 .send(
                     ServerEvent::error(4004, "Max subscriptions per connection exceeded")
-                        .to_arc_str(),
+                        .to_frame(),
                 )
                 .await;
             return;
@@ -457,7 +464,7 @@ impl ConnectionActor {
                 );
                 let _ = self
                     .personal_tx
-                    .send(ServerEvent::error(4200, "Invalid subscribe data").to_arc_str())
+                    .send(ServerEvent::error(4200, "Invalid subscribe data").to_frame())
                     .await;
                 return;
             }
@@ -475,9 +482,7 @@ impl ConnectionActor {
             );
             let _ = self
                 .personal_tx
-                .send(
-                    ServerEvent::subscription_error(&channel, "Channel name too long").to_arc_str(),
-                )
+                .send(ServerEvent::subscription_error(&channel, "Channel name too long").to_frame())
                 .await;
             return;
         }
@@ -495,7 +500,7 @@ impl ConnectionActor {
                 .personal_tx
                 .send(
                     ServerEvent::subscription_error(&channel, "Channel not allowed for this app")
-                        .to_arc_str(),
+                        .to_frame(),
                 )
                 .await;
             return;
@@ -535,7 +540,7 @@ impl ConnectionActor {
                         .personal_tx
                         .send(
                             ServerEvent::subscription_error(&channel, "App channel cap reached")
-                                .to_arc_str(),
+                                .to_frame(),
                         )
                         .await;
                     return;
@@ -570,7 +575,7 @@ impl ConnectionActor {
                     .personal_tx
                     .send(
                         ServerEvent::subscription_error(&channel, "Invalid auth signature")
-                            .to_arc_str(),
+                            .to_frame(),
                     )
                     .await;
                 return;
@@ -621,14 +626,14 @@ impl ConnectionActor {
                     .personal_tx
                     .send(
                         ServerEvent::subscription_error(&channel, "Presence channel is full")
-                            .to_arc_str(),
+                            .to_frame(),
                     )
                     .await;
                 return;
             }
         }
 
-        // ── Subscribe + bridge ────────────────────────────────────────────────
+        // ── Subscribe ────────────────────────────────────────────────
         let (broadcast_rx, member_added) = self.channel_manager.subscribe(
             &self.app.id,
             &channel,
@@ -636,13 +641,9 @@ impl ConnectionActor {
             presence_member,
         );
 
-        let bridge = spawn_bridge(
-            broadcast_rx,
-            self.personal_tx.clone(),
-            self.socket_id_arc.clone(),
-            self.app.id.clone(),
-        );
-        self.bridge_handles.insert(channel.clone(), bridge);
+        let _ = self
+            .sub_tx
+            .send(SubCmd::Subscribe(channel.clone(), broadcast_rx));
         self.subscribed.insert(channel.clone());
         self.entry
             .subscription_count
@@ -681,7 +682,7 @@ impl ConnectionActor {
 
         let _ = self
             .personal_tx
-            .send(ServerEvent::subscription_succeeded(&channel, data).to_arc_str())
+            .send(ServerEvent::subscription_succeeded(&channel, data).to_frame())
             .await;
 
         // ── channel_occupied webhook (first subscriber only) ──────────────────
@@ -734,7 +735,7 @@ impl ConnectionActor {
         self.channel_manager.publish(
             &self.app.id,
             channel,
-            ChannelMessage::excluding(Arc::from(payload_str.as_str()), self.socket_id_arc.clone()),
+            ChannelMessage::excluding(Frame::from(payload_str), self.socket_id_arc.clone()),
         );
         self.fire_webhook(WebhookEvent {
             event: Some(event.event.clone()),
@@ -752,9 +753,7 @@ impl ConnectionActor {
 
     fn unsubscribe_channel(&mut self, channel: &str) {
         if self.subscribed.remove(channel) {
-            if let Some(h) = self.bridge_handles.remove(channel) {
-                h.abort();
-            }
+            let _ = self.sub_tx.send(SubCmd::Unsubscribe(channel.to_string()));
             self.entry
                 .subscription_count
                 .fetch_sub(1, Ordering::Relaxed);
@@ -776,9 +775,6 @@ impl ConnectionActor {
         // calling `fire_lifecycle_webhook` which needs an immutable `self`.
         let channels: Vec<String> = self.subscribed.drain().collect();
         for channel in channels {
-            if let Some(h) = self.bridge_handles.remove(&channel) {
-                h.abort();
-            }
             let outcome = self
                 .channel_manager
                 .unsubscribe(&self.app.id, &channel, &self.socket_id);
@@ -845,54 +841,6 @@ impl ConnectionActor {
     }
 }
 
-// ── Writer task ───────────────────────────────────────────────────────────────
-
-fn spawn_writer(
-    mut ws_sink: SplitSink<WebSocket, Message>,
-    mut rx: mpsc::Receiver<Arc<str>>,
-    last_activity: Arc<AtomicU64>,
-    stale_secs: u64,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut hb = interval(Duration::from_secs(HEARTBEAT_SECS));
-        hb.tick().await; // discard the immediate first tick
-
-        loop {
-            tokio::select! {
-                // Drain outbound messages before servicing the heartbeat tick.
-                biased;
-
-                msg = rx.recv() => match msg {
-                    None => break,
-                    Some(m) => {
-                        let r = timeout(
-                            Duration::from_secs(WRITE_TIMEOUT_SECS),
-                            ws_sink.send(Message::Text(m.as_ref().to_string().into())),
-                        ).await;
-                        if r.is_err() || matches!(r, Ok(Err(_))) { break; }
-                    }
-                },
-
-                _ = hb.tick() => {
-                    if unix_secs().saturating_sub(last_activity.load(Ordering::Relaxed))
-                        > stale_secs
-                    {
-                        debug!("stale connection — closing");
-                        break;
-                    }
-                    let r = timeout(
-                        Duration::from_secs(WRITE_TIMEOUT_SECS),
-                        ws_sink.send(Message::Text(PING_FRAME.as_ref().to_string().into())),
-                    ).await;
-                    if r.is_err() || matches!(r, Ok(Err(_))) { break; }
-                }
-            }
-        }
-
-        let _ = ws_sink.close().await;
-    })
-}
-
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Channel name from a `pusher:unsubscribe` payload's `data`, which pusher-js
@@ -913,11 +861,4 @@ fn new_socket_id() -> String {
         rng.gen_range(100_000_000u32..999_999_999),
         rng.gen_range(100_000_000u32..999_999_999),
     )
-}
-
-fn unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }

@@ -1,6 +1,6 @@
+use super::types::Frame;
 use serde::Serialize;
 use serde_json::Value;
-use std::sync::Arc;
 
 /// The Pusher protocol carries `data` of connection, subscription and
 /// presence events as a JSON-*encoded string*, not a nested object.
@@ -88,9 +88,9 @@ impl ServerEvent {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// Serialize once into a reference-counted string for zero-copy broadcast.
-    pub fn to_arc_str(&self) -> Arc<str> {
-        Arc::from(self.to_json().as_str())
+    /// Serialize once into a reference-counted frame for zero-copy broadcast.
+    pub fn to_frame(&self) -> Frame {
+        Frame::from(self.to_json())
     }
 }
 

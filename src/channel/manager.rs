@@ -1,6 +1,6 @@
 use crate::{
     metrics,
-    protocol::{ChannelMessage, ChannelType, PresenceMember, ServerEvent},
+    protocol::{ChannelMessage, ChannelType, Frame, PresenceMember, ServerEvent},
 };
 use dashmap::DashMap;
 use std::sync::{
@@ -98,7 +98,7 @@ impl ChannelManager {
             if is_new_user {
                 let event = ServerEvent::member_added(channel, &member.user_id, member.user_info);
                 let _ = ch.tx.send(ChannelMessage::excluding(
-                    event.to_arc_str(),
+                    event.to_frame(),
                     Arc::from(socket_id),
                 ));
                 member_added = Some(member.user_id);
@@ -125,7 +125,7 @@ impl ChannelManager {
             if let Some((_, member)) = ch.presence.remove(socket_id) {
                 if !ch.presence.iter().any(|m| m.user_id == member.user_id) {
                     let evt = ServerEvent::member_removed(channel, &member.user_id);
-                    let _ = ch.tx.send(ChannelMessage::new(evt.to_arc_str()));
+                    let _ = ch.tx.send(ChannelMessage::new(evt.to_frame()));
                     member_removed = Some(member.user_id);
                 }
             }
@@ -169,7 +169,7 @@ impl ChannelManager {
         &self,
         app_id: &str,
         channel: &str,
-        payload: Arc<str>,
+        payload: Frame,
         exclude_socket_id: Option<&str>,
     ) -> usize {
         let msg = match exclude_socket_id {

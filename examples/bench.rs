@@ -1,0 +1,330 @@
+//! Load test / benchmark for a running pusher-server.
+//!
+//! Opens `--subs` WebSocket subscribers spread over `--channels` public
+//! channels, publishes signed REST events at `--rate` per second for
+//! `--duration` seconds, and reports delivery rate, loss and end-to-end
+//! latency (publish → received on the socket).
+//!
+//! ```bash
+//! ulimit -n 65536   # one fd per socket, on both client and server
+//! cargo run --release --example bench -- \
+//!   --url http://127.0.0.1:6001 --app-id app-1 --key app-key --secret app-secret \
+//!   --subs 5000 --channels 10 --rate 200 --duration 20
+//! ```
+//!
+//! Run it from a different machine than the server for honest numbers; on
+//! the same machine the client competes with the server for CPU.
+
+use futures_util::{SinkExt, StreamExt};
+use pusher_server::crypto::hmac_sha256;
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::Message;
+
+struct Args {
+    url: String,
+    app_id: String,
+    key: String,
+    secret: String,
+    subs: usize,
+    channels: usize,
+    rate: u64,
+    duration: u64,
+    payload: usize,
+    connect_concurrency: usize,
+    admin_key: Option<String>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        url: "http://127.0.0.1:6001".into(),
+        app_id: "app-1".into(),
+        key: "app-key".into(),
+        secret: "app-secret".into(),
+        subs: 1000,
+        channels: 10,
+        rate: 100,
+        duration: 20,
+        payload: 100,
+        connect_concurrency: 200,
+        admin_key: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut val = || it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
+        match flag.as_str() {
+            "--url" => a.url = val(),
+            "--app-id" => a.app_id = val(),
+            "--key" => a.key = val(),
+            "--secret" => a.secret = val(),
+            "--subs" => a.subs = val().parse().unwrap(),
+            "--channels" => a.channels = val().parse().unwrap(),
+            "--rate" => a.rate = val().parse().unwrap(),
+            "--duration" => a.duration = val().parse().unwrap(),
+            "--payload" => a.payload = val().parse().unwrap(),
+            "--connect-concurrency" => a.connect_concurrency = val().parse().unwrap(),
+            "--admin-key" => a.admin_key = Some(val()),
+            other => panic!("unknown flag {other}"),
+        }
+    }
+    a.url = a.url.trim_end_matches('/').to_string();
+    a
+}
+
+fn now_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as u64
+}
+
+fn pct(sorted: &[u64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[i] as f64 / 1000.0
+}
+
+fn signed_url(a: &Args, path: &str, body: &str) -> String {
+    let qs = format!(
+        "auth_key={}&auth_timestamp={}&auth_version=1.0&body_md5={:x}",
+        a.key,
+        now_micros() / 1_000_000,
+        md5::compute(body)
+    );
+    let sig = hmac_sha256(&a.secret, &format!("POST\n{path}\n{qs}"));
+    format!("{}{path}?{qs}&auth_signature={sig}", a.url)
+}
+
+#[tokio::main]
+async fn main() {
+    let a = Arc::new(parse_args());
+    let ws_base = a.url.replacen("http", "ws", 1);
+    let run_id = now_micros() % 1_000_000;
+    let channel = |i: usize| format!("bench-{run_id}-{}", i % a.channels);
+
+    println!(
+        "pusher-server bench: {} subs over {} channels, {} msg/s for {}s, {} B payload",
+        a.subs, a.channels, a.rate, a.duration, a.payload
+    );
+
+    // ── Connect + subscribe ──────────────────────────────────────────────────
+    let started = Instant::now();
+    let gate = Arc::new(Semaphore::new(a.connect_concurrency));
+    let stop = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(AtomicU64::new(0));
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let mut readers = Vec::with_capacity(a.subs);
+
+    for i in 0..a.subs {
+        let (gate, stop, received, ready_tx) = (
+            gate.clone(),
+            stop.clone(),
+            received.clone(),
+            ready_tx.clone(),
+        );
+        let url = format!("{ws_base}/app/{}?protocol=7", a.key);
+        let ch = channel(i);
+        readers.push(tokio::spawn(async move {
+            let mut lat = Vec::new();
+            let permit = gate.acquire_owned().await.unwrap();
+            let ws = match tokio_tungstenite::connect_async(&url).await {
+                Ok((ws, _)) => ws,
+                Err(_) => {
+                    let _ = ready_tx.send(false);
+                    return lat;
+                }
+            };
+            let (mut tx, mut rx) = ws.split();
+            let sub = json!({ "event": "pusher:subscribe", "data": { "channel": ch } });
+            let _ = tx.send(Message::Text(sub.to_string())).await;
+            // Wait for subscription_succeeded before counting as ready.
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), rx.next()).await {
+                    Ok(Some(Ok(Message::Text(t)))) if t.contains("subscription_succeeded") => break,
+                    Ok(Some(Ok(_))) => continue,
+                    _ => {
+                        let _ = ready_tx.send(false);
+                        return lat;
+                    }
+                }
+            }
+            drop(permit);
+            let _ = ready_tx.send(true);
+
+            while !stop.load(Ordering::Relaxed) {
+                let frame = match tokio::time::timeout(Duration::from_millis(500), rx.next()).await
+                {
+                    Ok(Some(Ok(f))) => f,
+                    Ok(_) => break,
+                    Err(_) => continue,
+                };
+                let Message::Text(t) = frame else { continue };
+                if !t.contains("\"bench\"") {
+                    if t.contains("pusher:ping") {
+                        let pong = r#"{"event":"pusher:pong","data":{}}"#;
+                        let _ = tx.send(Message::Text(pong.into())).await;
+                    }
+                    continue;
+                }
+                let recv = now_micros();
+                // The timestamp sits inside the JSON-encoded `data` string as
+                // \"t\":<micros>; scan for it instead of parsing JSON twice so
+                // the client stays cheap at high delivery rates.
+                const MARK: &str = r#"\"t\":"#;
+                if let Some(i) = t.find(MARK) {
+                    let digits: String = t[i + MARK.len()..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(sent) = digits.parse::<u64>() {
+                        lat.push(recv.saturating_sub(sent));
+                        received.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            lat
+        }));
+    }
+    drop(ready_tx);
+
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    while ok + failed < a.subs {
+        match ready_rx.recv().await {
+            Some(true) => ok += 1,
+            Some(false) => failed += 1,
+            None => break,
+        }
+    }
+    let connect_secs = started.elapsed().as_secs_f64();
+    println!(
+        "connected {ok}/{} in {connect_secs:.2}s ({:.0} conn/s), {failed} failed",
+        a.subs,
+        ok as f64 / connect_secs
+    );
+    if ok == 0 {
+        std::process::exit(1);
+    }
+
+    // Subscribers per channel, to compute expected deliveries.
+    let per_channel: Vec<u64> = (0..a.channels)
+        .map(|c| (0..a.subs).filter(|i| i % a.channels == c).count() as u64)
+        .collect();
+
+    // ── Publish ──────────────────────────────────────────────────────────────
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .pool_max_idle_per_host(64)
+        .build()
+        .unwrap();
+    let path = format!("/apps/{}/events", a.app_id);
+    let pad = "x".repeat(a.payload.saturating_sub(30));
+    let pub_gate = Arc::new(Semaphore::new(64));
+    let rest_lat = Arc::new(tokio::sync::Mutex::new(Vec::<u64>::new()));
+    let rest_errors = Arc::new(AtomicU64::new(0));
+    let mut expected = 0u64;
+    let mut sent = 0u64;
+
+    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / a.rate as f64));
+    let pub_start = Instant::now();
+    let deadline = pub_start + Duration::from_secs(a.duration);
+    let mut pubs = Vec::new();
+    while Instant::now() < deadline {
+        tick.tick().await;
+        let c = (sent as usize) % a.channels;
+        expected += per_channel[c];
+        sent += 1;
+        let data = json!({ "t": now_micros(), "pad": pad }).to_string();
+        let body = json!({ "name": "bench", "channel": channel(c), "data": data }).to_string();
+        let url = signed_url(&a, &path, &body);
+        let (client, gate, rest_lat, rest_errors) = (
+            client.clone(),
+            pub_gate.clone(),
+            rest_lat.clone(),
+            rest_errors.clone(),
+        );
+        pubs.push(tokio::spawn(async move {
+            let _p = gate.acquire_owned().await.unwrap();
+            let t0 = Instant::now();
+            let r = client
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await;
+            match r {
+                Ok(r) if r.status().is_success() => {
+                    rest_lat.lock().await.push(t0.elapsed().as_micros() as u64)
+                }
+                _ => {
+                    rest_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for p in pubs {
+        let _ = p.await;
+    }
+    let pub_secs = pub_start.elapsed().as_secs_f64();
+
+    // Let in-flight deliveries land, then stop readers.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop.store(true, Ordering::Relaxed);
+    let mut lat: Vec<u64> = Vec::new();
+    for r in readers {
+        lat.extend(r.await.unwrap_or_default());
+    }
+    lat.sort_unstable();
+    let mut rest = rest_lat.lock().await.clone();
+    rest.sort_unstable();
+
+    let delivered = lat.len() as u64;
+    let lost = expected.saturating_sub(delivered);
+    println!(
+        "published {sent} events in {pub_secs:.1}s ({:.0}/s), {} REST errors",
+        sent as f64 / pub_secs,
+        rest_errors.load(Ordering::Relaxed)
+    );
+    println!(
+        "delivered {delivered}/{expected} ({:.3}% lost), {:.0} msg/s to sockets",
+        lost as f64 * 100.0 / expected.max(1) as f64,
+        delivered as f64 / pub_secs
+    );
+    println!(
+        "end-to-end latency ms: p50 {:.2}  p90 {:.2}  p99 {:.2}  max {:.2}",
+        pct(&lat, 0.50),
+        pct(&lat, 0.90),
+        pct(&lat, 0.99),
+        pct(&lat, 1.0)
+    );
+    println!(
+        "REST publish latency ms: p50 {:.2}  p99 {:.2}",
+        pct(&rest, 0.50),
+        pct(&rest, 0.99)
+    );
+
+    if let Some(key) = &a.admin_key {
+        if let Ok(r) = client
+            .get(format!("{}/dashboard/api/process", a.url))
+            .header("x-admin-key", key)
+            .send()
+            .await
+        {
+            if let Ok(p) = r.json::<Value>().await {
+                println!(
+                    "server: rss {} MB, cpu {}%, fds {}",
+                    p["rss_mb"], p["cpu_percent"], p["fd_count"]
+                );
+            }
+        }
+    }
+}

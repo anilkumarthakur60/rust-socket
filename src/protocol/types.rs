@@ -2,26 +2,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+/// A serialized frame ready to write to a WebSocket. Reference-counted
+/// bytes: serialized once per publish, then cloned (one atomic increment)
+/// into every subscriber's queue and written without copying.
+pub type Frame = axum::extract::ws::Utf8Bytes;
+
 /// A message fanned out through a channel's broadcast ring buffer.
-///
-/// `payload` is `Arc<str>` so cloning costs only one atomic increment,
-/// regardless of payload size.
 #[derive(Clone)]
 pub struct ChannelMessage {
-    pub payload: Arc<str>,
+    pub payload: Frame,
     /// When set, the per-connection bridge task skips delivery to this socket.
     pub exclude_socket_id: Option<Arc<str>>,
 }
 
 impl ChannelMessage {
-    pub fn new(payload: Arc<str>) -> Self {
+    pub fn new(payload: Frame) -> Self {
         Self {
             payload,
             exclude_socket_id: None,
         }
     }
 
-    pub fn excluding(payload: Arc<str>, socket_id: Arc<str>) -> Self {
+    pub fn excluding(payload: Frame, socket_id: Arc<str>) -> Self {
         Self {
             payload,
             exclude_socket_id: Some(socket_id),

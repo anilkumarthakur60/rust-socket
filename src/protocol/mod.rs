@@ -4,4 +4,4 @@ mod types;
 
 pub use inbound::{ClientEvent, SubscribeData};
 pub use outbound::ServerEvent;
-pub use types::{ChannelMessage, ChannelType, PresenceMember};
+pub use types::{ChannelMessage, ChannelType, Frame, PresenceMember};

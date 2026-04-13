@@ -6,6 +6,12 @@ use axum::{
 };
 use std::{net::SocketAddr, sync::Arc};
 
+/// Initial read buffer per socket; grows on demand for larger frames.
+const WS_BUFFER_SIZE: usize = 4 * 1024;
+/// Room for the JSON envelope (`event`, `channel`, escaping) around the
+/// `max_event_payload_kb` of data.
+const WS_FRAME_OVERHEAD: usize = 16 * 1024;
+
 /// `GET /app/{app_key}` — Pusher JS SDK WebSocket endpoint.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -61,19 +67,29 @@ pub async fn ws_handler(
     let conn_registry = state.conn_registry.clone();
     let remote_ip = state.trusted_proxies.client_ip(remote.ip(), &headers);
 
-    ws.on_upgrade(move |socket| {
-        connection::run(
-            socket,
-            app,
-            channels,
-            connections,
-            webhook_tx,
-            config,
-            shutdown,
-            app_drain,
-            recorder,
-            conn_registry,
-            Some(remote_ip),
-        )
-    })
+    // tungstenite defaults to 128 KiB read and write buffers and accepts
+    // 64 MiB messages. Pusher frames are small, so those defaults cost
+    // ~100 KB of RAM per idle socket and let one client make the server
+    // buffer megabytes before our own size check runs.
+    let max_frame = config.max_event_payload_kb * 1024 + WS_FRAME_OVERHEAD;
+    ws.read_buffer_size(WS_BUFFER_SIZE)
+        .write_buffer_size(WS_BUFFER_SIZE)
+        .max_write_buffer_size(max_frame.max(WS_BUFFER_SIZE) * 4)
+        .max_message_size(max_frame)
+        .max_frame_size(max_frame)
+        .on_upgrade(move |socket| {
+            connection::run(
+                socket,
+                app,
+                channels,
+                connections,
+                webhook_tx,
+                config,
+                shutdown,
+                app_drain,
+                recorder,
+                conn_registry,
+                Some(remote_ip),
+            )
+        })
 }

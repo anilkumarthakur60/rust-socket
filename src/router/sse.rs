@@ -108,7 +108,7 @@ pub async fn sse_handler(
 
     let inner = BroadcastStream::new(rx).filter_map(|result| match result {
         Ok(msg) => Some(Ok::<_, std::convert::Infallible>(
-            Event::default().data(msg.payload.as_ref()),
+            Event::default().data(msg.payload.as_str()),
         )),
         Err(_) => None, // lagged — drop and continue
     });

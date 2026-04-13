@@ -2,7 +2,7 @@ use crate::{
     error::{ApiResult, AppError},
     metrics,
     observability::EventSource,
-    protocol::ChannelType,
+    protocol::{ChannelType, Frame},
     router::{signature::verify_signed, state::AppState},
 };
 use axum::{
@@ -143,7 +143,7 @@ pub(super) fn publish_broadcast(
     for channel in channels {
         let payload_str = build_payload(&req.name, &req.data, channel);
         let size = payload_str.len();
-        let payload: Arc<str> = Arc::from(payload_str.as_str());
+        let payload = Frame::from(payload_str);
         let ch_type = ChannelType::from_name(channel);
 
         // Tail every REST publish so the dashboard's "Events" view shows

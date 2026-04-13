@@ -126,6 +126,15 @@ pub static WEBHOOK_QUEUE_OVERFLOWS: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("metric registration")
 });
 
+pub static SLOW_CLIENT_DISCONNECTS: Lazy<IntCounterVec> = Lazy::new(|| {
+    prometheus::register_int_counter_vec!(
+        "pusher_slow_client_disconnects_total",
+        "Connections closed (4100) because the client fell a full channel buffer behind",
+        &["app_id"]
+    )
+    .expect("metric registration")
+});
+
 pub static CONNECTIONS_SHED: Lazy<IntCounterVec> = Lazy::new(|| {
     prometheus::register_int_counter_vec!(
         "pusher_connections_shed_total",
@@ -148,6 +157,7 @@ pub fn init() {
     Lazy::force(&MESSAGES_RECEIVED);
     Lazy::force(&MESSAGES_DELIVERED);
     Lazy::force(&MESSAGES_DROPPED);
+    Lazy::force(&SLOW_CLIENT_DISCONNECTS);
     Lazy::force(&SUBSCRIPTIONS_TOTAL);
     Lazy::force(&AUTH_FAILURES);
     Lazy::force(&RATE_LIMIT_HITS);

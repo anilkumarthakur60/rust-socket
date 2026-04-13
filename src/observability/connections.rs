@@ -8,6 +8,7 @@
 //! We accept that cost — operators expect the dashboard to show *who* is
 //! connected, not just how many.
 
+use crate::connection::writer::CloseReason;
 use chrono::Utc;
 use dashmap::DashMap;
 use serde::Serialize;
@@ -15,9 +16,10 @@ use std::{
     net::IpAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
+use tokio::sync::watch;
 
 #[derive(Debug)]
 pub struct ConnectionEntry {
@@ -26,6 +28,20 @@ pub struct ConnectionEntry {
     pub remote_ip: Option<IpAddr>,
     pub connected_at_ms: i64,
     pub subscription_count: AtomicUsize,
+    /// Set after a successful `pusher:signin` (user authentication).
+    pub user_id: Mutex<Option<String>>,
+    /// Close this socket with a Pusher close code (see `CloseReason`).
+    pub close: watch::Sender<Option<CloseReason>>,
+}
+
+impl ConnectionEntry {
+    pub fn close_with(&self, reason: CloseReason) {
+        let _ = self.close.send(Some(reason));
+    }
+
+    pub fn user_id(&self) -> Option<String> {
+        self.user_id.lock().ok().and_then(|u| u.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
