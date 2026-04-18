@@ -106,12 +106,18 @@ pub async fn sse_handler(
         socket_id,
     };
 
-    let inner = BroadcastStream::new(rx).filter_map(|result| match result {
+    // Cache channels: start with the last event, if any.
+    let cached = ChannelType::is_cache(&channel_name)
+        .then(|| state.channels.cached(&app.id, &channel_name))
+        .flatten()
+        .map(|frame| Ok(Event::default().data(frame.as_str())));
+    let live = BroadcastStream::new(rx).filter_map(|result| match result {
         Ok(msg) => Some(Ok::<_, std::convert::Infallible>(
             Event::default().data(msg.payload.as_str()),
         )),
         Err(_) => None, // lagged — drop and continue
     });
+    let inner = tokio_stream::iter(cached).chain(live);
 
     Ok(Sse::new(GuardedStream {
         inner,

@@ -7,7 +7,10 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
-use tokio::sync::broadcast;
+use tokio::{
+    sync::broadcast,
+    time::{Duration, Instant},
+};
 use tracing::debug;
 
 // ── Channel ───────────────────────────────────────────────────────────────────
@@ -38,12 +41,17 @@ impl Channel {
 
 // ── ChannelManager ────────────────────────────────────────────────────────────
 
+/// How long a cache channel remembers its last event (same as Pusher).
+pub const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
 #[derive(Clone)]
 pub struct ChannelManager {
     /// 1 024 independent RwLock shards keep contention probability ≈ 1/1024
     /// across 1 M concurrent subscribers.
     channels: Arc<DashMap<String, Arc<Channel>>>,
     capacity: usize,
+    /// Last event per cache channel, kept even while nobody is subscribed.
+    cache: Arc<DashMap<String, (Frame, Instant)>>,
 }
 
 impl ChannelManager {
@@ -51,6 +59,7 @@ impl ChannelManager {
         Self {
             channels: Arc::new(DashMap::with_shard_amount(1024)),
             capacity,
+            cache: Arc::new(DashMap::new()),
         }
     }
 
@@ -153,6 +162,12 @@ impl ChannelManager {
     // ── Publish ───────────────────────────────────────────────────────────────
 
     pub fn publish(&self, app_id: &str, channel: &str, msg: ChannelMessage) -> usize {
+        if ChannelType::is_cache(channel) {
+            self.cache.insert(
+                Self::key(app_id, channel),
+                (msg.payload.clone(), Instant::now()),
+            );
+        }
         if let Some(ch) = self.get(app_id, channel) {
             ch.messages_published.fetch_add(1, Ordering::Relaxed);
             if let Ok(n) = ch.tx.send(msg) {
@@ -177,6 +192,28 @@ impl ChannelManager {
             None => ChannelMessage::new(payload),
         };
         self.publish(app_id, channel, msg)
+    }
+
+    // ── Cache channels ────────────────────────────────────────────────────────
+
+    /// The last event published on a cache channel, if still fresh.
+    pub fn cached(&self, app_id: &str, channel: &str) -> Option<Frame> {
+        let key = Self::key(app_id, channel);
+        let hit = self
+            .cache
+            .get(&key)
+            .filter(|e| e.1.elapsed() < CACHE_TTL)
+            .map(|e| e.0.clone());
+        if hit.is_none() {
+            self.cache
+                .remove_if(&key, |_, e| e.1.elapsed() >= CACHE_TTL);
+        }
+        hit
+    }
+
+    /// Drop cached events older than `CACHE_TTL`. Run periodically.
+    pub fn evict_expired_cache(&self) {
+        self.cache.retain(|_, e| e.1.elapsed() < CACHE_TTL);
     }
 
     // ── Introspection ─────────────────────────────────────────────────────────

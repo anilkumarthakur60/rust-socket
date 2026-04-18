@@ -685,6 +685,22 @@ impl ConnectionActor {
             .send(ServerEvent::subscription_succeeded(&channel, data).to_frame())
             .await;
 
+        // ── Cache channels: replay the last event, or report a miss ──────────
+        if ChannelType::is_cache(&channel) {
+            match self.channel_manager.cached(&self.app.id, &channel) {
+                Some(frame) => {
+                    let _ = self.personal_tx.send(frame).await;
+                }
+                None => {
+                    let _ = self
+                        .personal_tx
+                        .send(ServerEvent::cache_miss(&channel).to_frame())
+                        .await;
+                    self.fire_webhook(WebhookEvent::new("cache_miss", &channel));
+                }
+            }
+        }
+
         // ── channel_occupied webhook (first subscriber only) ──────────────────
         let info = self.channel_manager.channel_info(&self.app.id, &channel);
         if info.subscriber_count == 1 {

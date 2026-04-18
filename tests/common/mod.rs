@@ -3,14 +3,22 @@
 
 #![allow(dead_code)]
 
+use axum::{routing::post, Router};
+use futures_util::{SinkExt, StreamExt};
 use pusher_server::{
     app::AppRegistry,
     config::{AppConfig, Config},
     crypto::hmac_sha256,
     server,
 };
-use std::{net::SocketAddr, sync::Arc};
-use tokio::{net::TcpListener, sync::watch};
+use serde_json::{json, Value};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, watch},
+    time::timeout,
+};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 pub const APP_ID: &str = "sec-app";
 pub const APP_KEY: &str = "sec-key";
@@ -120,4 +128,122 @@ pub async fn post_signed(addr: SocketAddr, path: &str, body: &str) -> u16 {
         .unwrap()
         .status()
         .as_u16()
+}
+
+// ── WebSocket + webhook helpers ──────────────────────────────────────────────
+
+pub type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Connect and return the socket plus its `socket_id`.
+pub async fn connect(addr: SocketAddr) -> (Ws, String) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/app/{APP_KEY}"))
+        .await
+        .unwrap();
+    let est = next_event(&mut ws, "pusher:connection_established").await;
+    // `data` may be an object or a JSON-encoded string; pusher-js accepts both.
+    let data = match &est["data"] {
+        Value::String(raw) => serde_json::from_str(raw).unwrap(),
+        other => other.clone(),
+    };
+    (ws, data["socket_id"].as_str().unwrap().to_string())
+}
+
+/// Next frame whose `event` is `wanted`, skipping others (3 s cap).
+pub async fn next_event(ws: &mut Ws, wanted: &str) -> Value {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                let mut v: Value = serde_json::from_str(&t).unwrap();
+                if v["event"] == wanted {
+                    // Decode JSON-string `data` like an SDK does.
+                    if let Some(inner) = v["data"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                    {
+                        v["data"] = inner;
+                    }
+                    return v;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for {wanted}"))
+}
+
+/// Assert no frame with `event == unwanted` arrives within 300 ms.
+pub async fn assert_no_event(ws: &mut Ws, unwanted: &str) {
+    let got = timeout(Duration::from_millis(300), async {
+        loop {
+            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["event"] == unwanted {
+                    return v;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(got.is_err(), "unexpected {unwanted}: {:?}", got.unwrap());
+}
+
+pub async fn send(ws: &mut Ws, v: Value) {
+    ws.send(Message::Text(v.to_string())).await.unwrap();
+}
+
+/// Subscribe, signing private/presence channels like an app backend would.
+pub async fn subscribe(
+    ws: &mut Ws,
+    socket_id: &str,
+    channel: &str,
+    channel_data: Option<Value>,
+) -> Value {
+    let channel_data = channel_data.map(|d| d.to_string());
+    let mut data = json!({ "channel": channel });
+    if channel.starts_with("private-") || channel.starts_with("presence-") {
+        let to_sign = match &channel_data {
+            Some(cd) => format!("{socket_id}:{channel}:{cd}"),
+            None => format!("{socket_id}:{channel}"),
+        };
+        data["auth"] = json!(format!("{APP_KEY}:{}", hmac_sha256(SECRET, &to_sign)));
+    }
+    if let Some(cd) = channel_data {
+        data["channel_data"] = json!(cd);
+    }
+    send(ws, json!({ "event": "pusher:subscribe", "data": data })).await;
+    next_event(ws, "pusher_internal:subscription_succeeded").await
+}
+
+/// Start a webhook receiver; every delivered event arrives on the channel.
+pub async fn webhook_sink() -> (String, mpsc::UnboundedReceiver<Value>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/hook",
+        post(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                for e in v["events"].as_array().unwrap() {
+                    let _ = tx.send(e.clone());
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/hook"), rx)
+}
+
+pub async fn next_hook(rx: &mut mpsc::UnboundedReceiver<Value>, name: &str) -> Value {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let e = rx.recv().await.unwrap();
+            if e["name"] == name {
+                return e;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for webhook {name}"))
 }

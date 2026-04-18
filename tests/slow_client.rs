@@ -34,8 +34,8 @@ async fn slow_client_is_closed_with_4100() {
     // Publish ~5 MB while the client isn't reading: socket buffers fill,
     // the writer stalls, and the 4-slot channel buffer overflows.
     let path = format!("/apps/{APP_ID}/events");
-    let body = json!({ "name": "big", "channel": "firehose", "data": "x".repeat(50 * 1024) })
-        .to_string();
+    let body =
+        json!({ "name": "big", "channel": "firehose", "data": "x".repeat(50 * 1024) }).to_string();
     for _ in 0..100 {
         assert_eq!(post_signed(addr, &path, &body).await, 200);
     }
@@ -88,7 +88,8 @@ async fn keeping_up_client_gets_everything() {
         got
     });
     for i in 0..50 {
-        let body = json!({ "name": "tick", "channel": "steady", "data": i.to_string() }).to_string();
+        let body =
+            json!({ "name": "tick", "channel": "steady", "data": i.to_string() }).to_string();
         assert_eq!(post_signed(addr, &path, &body).await, 200);
     }
     assert_eq!(reader.await.unwrap(), 50);

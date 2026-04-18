@@ -53,6 +53,19 @@ impl ChannelType {
         }
     }
 
+    /// Cache channels (`cache-`, `private-cache-`, `private-encrypted-cache-`,
+    /// `presence-cache-`) remember their last event for new subscribers.
+    pub fn is_cache(name: &str) -> bool {
+        [
+            "cache-",
+            "private-cache-",
+            "private-encrypted-cache-",
+            "presence-cache-",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+    }
+
     pub fn requires_auth(&self) -> bool {
         matches!(
             self,

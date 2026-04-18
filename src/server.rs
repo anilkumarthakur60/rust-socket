@@ -51,6 +51,16 @@ pub async fn build(
     admin::init();
 
     let channel_manager = Arc::new(ChannelManager::new(config.channel_capacity));
+    {
+        let cm = channel_manager.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                cm.evict_expired_cache();
+            }
+        });
+    }
     let connection_tracker = Arc::new(ConnectionTracker::new(
         config.max_total_connections,
         config.max_connections_per_ip,

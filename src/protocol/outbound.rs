@@ -84,6 +84,15 @@ impl ServerEvent {
         }
     }
 
+    /// Sent instead of a cached event when a cache channel has none.
+    pub fn cache_miss(channel: &str) -> Self {
+        Self {
+            event: "pusher:cache_miss".into(),
+            channel: Some(channel.into()),
+            data: None,
+        }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
