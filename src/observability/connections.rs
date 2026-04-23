@@ -50,6 +50,8 @@ pub struct ConnectionView {
     pub app_id: String,
     pub remote_ip: Option<String>,
     pub connected_at_ms: i64,
+    /// Set when the socket signed in (`pusher:signin`).
+    pub user_id: Option<String>,
     /// Convenience for the UI: server-current age in seconds.
     pub age_secs: i64,
     pub subscription_count: usize,
@@ -84,6 +86,15 @@ impl ConnectionRegistry {
         self.inner.len()
     }
 
+    /// Live sockets of `app_id` signed in as `user_id`.
+    pub fn for_user(&self, app_id: &str, user_id: &str) -> Vec<Arc<ConnectionEntry>> {
+        self.inner
+            .iter()
+            .filter(|r| r.app_id == app_id && r.user_id().as_deref() == Some(user_id))
+            .map(|r| r.value().clone())
+            .collect()
+    }
+
     /// Paginated view, optionally filtered by app. Output is newest-first
     /// (most recently connected at the top — usually what you want).
     pub fn list(&self, app_id: Option<&str>, limit: usize, offset: usize) -> Vec<ConnectionView> {
@@ -100,6 +111,7 @@ impl ConnectionRegistry {
                 app_id: r.app_id.clone(),
                 remote_ip: r.remote_ip.map(|ip| ip.to_string()),
                 connected_at_ms: r.connected_at_ms,
+                user_id: r.user_id(),
                 age_secs: ((now_ms - r.connected_at_ms) / 1000).max(0),
                 subscription_count: r.subscription_count.load(Ordering::Relaxed),
             })

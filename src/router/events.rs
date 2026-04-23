@@ -112,11 +112,20 @@ pub(super) fn validate_broadcast(
         return Err(AppError::TooManyChannels);
     }
 
+    if let Some(bad) = channels
+        .iter()
+        .find(|c| ChannelType::from_name(c) == ChannelType::Reserved || c.is_empty())
+    {
+        return Err(AppError::InvalidChannelName(bad.clone()));
+    }
+
     // Per-app channel-name allowlist applies to publish too. We reject the
     // whole batch if any channel is outside the allowlist so partial-publish
-    // semantics stay simple.
+    // semantics stay simple. Send-to-user channels are always allowed.
     if let Some(app) = state.apps.get_by_id(app_id) {
-        if let Some(bad) = channels.iter().find(|c| !app.channel_allowed(c)) {
+        if let Some(bad) = channels.iter().find(|c| {
+            ChannelType::from_name(c) != ChannelType::ServerToUser && !app.channel_allowed(c)
+        }) {
             state.recorder.record_error(
                 crate::observability::ErrorKind::SubscribeFailed,
                 app_id,

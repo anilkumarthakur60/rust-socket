@@ -7,4 +7,5 @@ pub mod observability;
 mod signature;
 pub mod sse;
 pub mod state;
+pub mod users;
 pub mod ws;

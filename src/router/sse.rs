@@ -42,7 +42,10 @@ pub async fn sse_handler(
         .filter(|a| a.enabled)
         .ok_or_else(|| AppError::AppNotFound(app_key))?;
 
-    if ChannelType::from_name(&channel_name).requires_auth() || !app.channel_allowed(&channel_name)
+    // SSE has no auth or sign-in, so private, presence and `#` channels are out.
+    if ChannelType::from_name(&channel_name).requires_auth()
+        || channel_name.starts_with('#')
+        || !app.channel_allowed(&channel_name)
     {
         return Err(AppError::Unauthorized);
     }

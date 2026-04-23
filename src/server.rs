@@ -16,6 +16,7 @@ use crate::{
         observability::{health_handler, metrics_handler, stats_handler, version_handler},
         sse::sse_handler,
         state::AppState,
+        users,
         ws::ws_handler,
     },
 };
@@ -160,6 +161,10 @@ pub async fn build(
             get(get_channel_users),
         )
         .route("/apps/{app_id}/auth", post(auth_handler))
+        .route(
+            "/apps/{app_id}/users/{user_id}/terminate_connections",
+            post(users::terminate_user_connections),
+        )
         // ── Observability ─────────────────────────────────────────────────────
         .route("/stats", get(stats_handler))
         .route("/metrics", get(metrics_handler))

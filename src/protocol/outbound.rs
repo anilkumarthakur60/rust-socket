@@ -84,6 +84,15 @@ impl ServerEvent {
         }
     }
 
+    /// Successful `pusher:signin`; pusher-js reads `user_data` back.
+    pub fn signin_success(user_data: &str) -> Self {
+        Self {
+            event: "pusher:signin_success".into(),
+            channel: None,
+            data: encoded(serde_json::json!({ "user_data": user_data })),
+        }
+    }
+
     /// Sent instead of a cached event when a cache channel has none.
     pub fn cache_miss(channel: &str) -> Self {
         Self {

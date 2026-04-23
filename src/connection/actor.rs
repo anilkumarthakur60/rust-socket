@@ -5,11 +5,12 @@ use crate::{
         tracker::{ConnectionTracker, RejectReason},
         writer::{spawn_writer, unix_secs, CloseReason, SubCmd, WriterConfig, WRITE_TIMEOUT_SECS},
     },
-    crypto::{constant_time_eq, sign_channel_auth},
+    crypto::{constant_time_eq, hmac_sha256, sign_channel_auth},
     metrics,
     observability::{ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder},
     protocol::{
-        ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent, SubscribeData,
+        ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent,
+        SubscribeData, SERVER_TO_USER_PREFIX,
     },
     pubsub::webhook::{WebhookEvent, WebhookJob},
     rate_limiter::{new_limiter, Limiter},
@@ -208,6 +209,7 @@ pub async fn run(
         webhook_tx,
         config,
         sub_tx,
+        user_id: None,
         subscribed: HashSet::new(),
         limiter,
         recorder: recorder.clone(),
@@ -338,6 +340,8 @@ struct ConnectionActor {
     config: Arc<Config>,
     /// Subscribe / unsubscribe commands for the writer task.
     sub_tx: mpsc::UnboundedSender<SubCmd>,
+    /// Set by a successful `pusher:signin`.
+    user_id: Option<String>,
     subscribed: HashSet<String>,
     limiter: Option<Limiter>,
     recorder: Arc<Recorder>,
@@ -401,6 +405,7 @@ impl ConnectionActor {
                 let _ = self.personal_tx.send(ServerEvent::pong().to_frame()).await;
             }
             "pusher:subscribe" => self.on_subscribe(&event).await,
+            "pusher:signin" => self.on_signin(&event).await,
             "pusher:unsubscribe" => {
                 // pusher-js sends `{"data":{"channel":…}}`; accept a
                 // top-level `channel` too.
@@ -487,8 +492,42 @@ impl ConnectionActor {
             return;
         }
 
+        // ── `#` channels: only your own #server-to-user-{id} ─────────────────
+        match ChannelType::from_name(&channel) {
+            ChannelType::ServerToUser => {
+                let id = ChannelType::server_to_user_id(&channel);
+                if id.is_none() || id != self.user_id.as_deref() {
+                    let _ = self
+                        .personal_tx
+                        .send(
+                            ServerEvent::subscription_error(
+                                &channel,
+                                "Sign in as this user to subscribe",
+                            )
+                            .to_frame(),
+                        )
+                        .await;
+                    return;
+                }
+            }
+            ChannelType::Reserved => {
+                let _ = self
+                    .personal_tx
+                    .send(
+                        ServerEvent::subscription_error(&channel, "Reserved channel name")
+                            .to_frame(),
+                    )
+                    .await;
+                return;
+            }
+            _ => {}
+        }
+
         // ── Per-app channel-name allowlist ────────────────────────────────────
-        if !self.app.channel_allowed(&channel) {
+        // (A signed-in user's own channel is always allowed.)
+        if ChannelType::from_name(&channel) != ChannelType::ServerToUser
+            && !self.app.channel_allowed(&channel)
+        {
             self.recorder.record_error(
                 ErrorKind::SubscribeFailed,
                 &self.app.id,
@@ -714,6 +753,78 @@ impl ConnectionActor {
         }
     }
 
+    /// `pusher:signin` (Pusher user authentication). `data.auth` must be
+    /// `key:HMAC-SHA256(secret, "{socket_id}::user::{user_data}")`, signed by
+    /// the app's backend, and `user_data` must be JSON with a non-empty `id`.
+    async fn on_signin(&mut self, event: &ClientEvent) {
+        let data = match event.data.as_ref() {
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).unwrap_or_default(),
+            Some(v) => v.clone(),
+            None => Value::Null,
+        };
+        let auth = data["auth"].as_str().unwrap_or("");
+        let user_data = data["user_data"].as_str().unwrap_or("");
+
+        let expected = format!(
+            "{}:{}",
+            self.app.key,
+            hmac_sha256(
+                &self.app.secret,
+                &format!("{}::user::{user_data}", self.socket_id)
+            )
+        );
+        let user_id = serde_json::from_str::<Value>(user_data)
+            .ok()
+            .and_then(|v| match &v["id"] {
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+
+        let user_id = match user_id {
+            Some(id) if constant_time_eq(expected.as_bytes(), auth.as_bytes()) => id,
+            _ => {
+                metrics::AUTH_FAILURES
+                    .with_label_values(&[&self.app.id])
+                    .inc();
+                self.recorder.record_error(
+                    ErrorKind::AuthFailure,
+                    &self.app.id,
+                    "bad pusher:signin (signature or user_data)",
+                    None,
+                    Some(&self.socket_id),
+                );
+                let _ = self
+                    .personal_tx
+                    .send(ServerEvent::error(4009, "Invalid user authentication").to_frame())
+                    .await;
+                self.entry.close_with(CloseReason::UNAUTHORIZED);
+                return;
+            }
+        };
+
+        // Signing in again as someone else drops the previous user channel.
+        if let Some(old) = self.user_id.take() {
+            if old != user_id {
+                self.unsubscribe_channel(&format!("{SERVER_TO_USER_PREFIX}{old}"));
+            }
+        }
+        if let Ok(mut slot) = self.entry.user_id.lock() {
+            *slot = Some(user_id.clone());
+        }
+        self.user_id = Some(user_id.clone());
+        crate::audit!(
+            "signin",
+            app_id = %self.app.id,
+            socket_id = %self.socket_id,
+            user_id = %user_id,
+        );
+        let _ = self
+            .personal_tx
+            .send(ServerEvent::signin_success(user_data).to_frame())
+            .await;
+    }
+
     fn relay_client_event(&self, event: &ClientEvent) {
         let channel = match event.channel.as_deref() {
             Some(c) => c,
@@ -721,7 +832,7 @@ impl ConnectionActor {
         };
         // Client events are only valid on private / presence channels the
         // sender has actually (authenticated and) subscribed to.
-        if ChannelType::from_name(channel) == ChannelType::Public
+        if !ChannelType::from_name(channel).allows_client_events()
             || !self.subscribed.contains(channel)
         {
             self.recorder.record_error(

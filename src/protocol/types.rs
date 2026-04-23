@@ -38,11 +38,23 @@ pub enum ChannelType {
     Private,
     PrivateEncrypted,
     Presence,
+    /// `#server-to-user-{id}`: only the socket signed in as `{id}` may
+    /// subscribe; the app's backend publishes to it to reach that user.
+    ServerToUser,
+    /// Any other `#`-prefixed name: reserved, never subscribable.
+    Reserved,
 }
+
+/// Prefix of the per-user channel used by `pusher:signin` / send-to-user.
+pub const SERVER_TO_USER_PREFIX: &str = "#server-to-user-";
 
 impl ChannelType {
     pub fn from_name(name: &str) -> Self {
-        if name.starts_with("presence-") {
+        if name.starts_with(SERVER_TO_USER_PREFIX) {
+            Self::ServerToUser
+        } else if name.starts_with('#') {
+            Self::Reserved
+        } else if name.starts_with("presence-") {
             Self::Presence
         } else if name.starts_with("private-encrypted-") {
             Self::PrivateEncrypted
@@ -51,6 +63,20 @@ impl ChannelType {
         } else {
             Self::Public
         }
+    }
+
+    /// The user id of a `#server-to-user-{id}` channel.
+    pub fn server_to_user_id(name: &str) -> Option<&str> {
+        name.strip_prefix(SERVER_TO_USER_PREFIX)
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Channels that accept `client-*` events.
+    pub fn allows_client_events(&self) -> bool {
+        matches!(
+            self,
+            Self::Private | Self::PrivateEncrypted | Self::Presence
+        )
     }
 
     /// Cache channels (`cache-`, `private-cache-`, `private-encrypted-cache-`,
@@ -79,6 +105,8 @@ impl ChannelType {
             Self::Public => "public",
             Self::Private | Self::PrivateEncrypted => "private",
             Self::Presence => "presence",
+            Self::ServerToUser => "user",
+            Self::Reserved => "reserved",
         }
     }
 }

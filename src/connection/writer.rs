@@ -53,6 +53,11 @@ impl CloseReason {
         code: 4100,
         reason: "Client too slow, reconnect",
     };
+    /// `pusher:signin` failed.
+    pub const UNAUTHORIZED: Self = Self {
+        code: 4009,
+        reason: "Invalid user authentication",
+    };
     /// The app's backend terminated this user's connections.
     pub const TERMINATED: Self = Self {
         code: 4009,
@@ -174,6 +179,14 @@ pub fn spawn_writer(
                         "disconnecting slow client socket={} app={}",
                         cfg.socket_id, cfg.app_id
                     );
+                }
+                // Deliver frames the actor already queued (e.g. the
+                // pusher:error explaining the close) before the close code.
+                if let Ok(f) = frames.try_recv() {
+                    let _ = write_batch(&mut sink, Message::Text(f), || {
+                        frames.try_recv().ok().map(Message::Text)
+                    })
+                    .await;
                 }
                 let frame = Message::Close(Some(CloseFrame {
                     code: reason.code,
