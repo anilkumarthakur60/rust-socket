@@ -69,14 +69,21 @@ impl ChannelManager {
         format!("{app_id}\x00{channel}")
     }
 
-    fn get_or_create(&self, app_id: &str, channel: &str) -> Arc<Channel> {
-        self.channels
+    /// Look up or create the channel and count one more subscriber on it.
+    ///
+    /// The count is taken while holding the map entry's lock: `unsubscribe`
+    /// only removes a channel whose count is zero *under that same lock*, so
+    /// a joiner can never end up attached to a channel that is being removed.
+    fn get_or_create_counted(&self, app_id: &str, channel: &str) -> Arc<Channel> {
+        let entry = self
+            .channels
             .entry(Self::key(app_id, channel))
             .or_insert_with(|| {
                 metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).inc();
                 Arc::new(Channel::new(self.capacity))
-            })
-            .clone()
+            });
+        entry.subscriber_count.fetch_add(1, Ordering::AcqRel);
+        entry.clone()
     }
 
     pub fn get(&self, app_id: &str, channel: &str) -> Option<Arc<Channel>> {
@@ -97,8 +104,7 @@ impl ChannelManager {
         socket_id: &str,
         presence_member: Option<PresenceMember>,
     ) -> (broadcast::Receiver<ChannelMessage>, Option<String>) {
-        let ch = self.get_or_create(app_id, channel);
-        ch.subscriber_count.fetch_add(1, Ordering::Relaxed);
+        let ch = self.get_or_create_counted(app_id, channel);
 
         let mut member_added = None;
         if let Some(member) = presence_member {
@@ -138,7 +144,11 @@ impl ChannelManager {
                     member_removed = Some(member.user_id);
                 }
             }
-            let prev = ch.subscriber_count.fetch_sub(1, Ordering::AcqRel);
+            // Saturating: an unbalanced unsubscribe must not wrap the count.
+            let prev = ch
+                .subscriber_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+                .unwrap_or(0);
             debug!(
                 "unsubscribed socket={socket_id} channel={app_id}/{channel} remaining={}",
                 prev.saturating_sub(1)
@@ -148,13 +158,21 @@ impl ChannelManager {
             false
         };
 
-        if should_drop {
-            self.channels.remove(&key);
+        // Re-check under the entry's write lock: a subscriber that joined
+        // after our decrement keeps the channel alive.
+        let vacant = should_drop
+            && self
+                .channels
+                .remove_if(&key, |_, ch| {
+                    ch.subscriber_count.load(Ordering::Acquire) == 0
+                })
+                .is_some();
+        if vacant {
             metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).dec();
         }
 
         Unsubscribed {
-            vacant: should_drop,
+            vacant,
             member_removed,
         }
     }
@@ -334,4 +352,61 @@ pub struct ChannelInfo {
     pub occupied: bool,
     pub subscriber_count: usize,
     pub presence: Option<Vec<PresenceMember>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(s: &str) -> ChannelMessage {
+        ChannelMessage::new(Frame::from(s.to_string()))
+    }
+
+    #[test]
+    fn last_unsubscribe_vacates_channel() {
+        let cm = ChannelManager::new(16);
+        let (_rx, _) = cm.subscribe("app", "news", "a", None);
+        let out = cm.unsubscribe("app", "news", "a");
+        assert!(out.vacant);
+        assert!(cm.get("app", "news").is_none());
+        // A second unsubscribe of the same socket must not underflow.
+        assert!(!cm.unsubscribe("app", "news", "a").vacant);
+    }
+
+    /// The last subscriber leaving while a new one joins must never leave
+    /// the joiner attached to a removed channel (it would silently receive
+    /// nothing from then on). One thread churns subscriber "a" while the
+    /// other repeatedly joins as "b" and checks its own publish arrives.
+    #[test]
+    fn join_racing_last_leave_still_receives() {
+        use std::sync::atomic::AtomicBool;
+        let cm = ChannelManager::new(16);
+        let done = AtomicBool::new(false);
+        let orphaned = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _rx = cm.subscribe("app", "race", "a", None);
+                    cm.unsubscribe("app", "race", "a");
+                }
+            });
+            let checker = s.spawn(|| {
+                let mut orphaned = 0;
+                for _ in 0..200_000 {
+                    let (mut rx, _) = cm.subscribe("app", "race", "b", None);
+                    cm.publish("app", "race", frame("ping"));
+                    if rx.try_recv().is_err() {
+                        orphaned += 1;
+                    }
+                    cm.unsubscribe("app", "race", "b");
+                }
+                done.store(true, Ordering::Relaxed);
+                orphaned
+            });
+            checker.join().unwrap()
+        });
+        assert_eq!(
+            orphaned, 0,
+            "joiner attached to a removed channel {orphaned} times"
+        );
+    }
 }
