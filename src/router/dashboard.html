@@ -1077,13 +1077,14 @@
               <th>Socket ID</th>
               <th>App</th>
               <th>IP</th>
+              <th>User</th>
               <th class="num" style="width:90px;">Age</th>
               <th class="num" style="width:90px;">Subs</th>
               <th>Connected at</th>
             </tr></thead>
             <tbody>
               <tr x-show="conns.items.length===0">
-                <td colspan="6" style="text-align:center;color:var(--muted);padding:30px 0;">
+                <td colspan="7" style="text-align:center;color:var(--muted);padding:30px 0;">
                   No active connections.
                 </td>
               </tr>
@@ -1092,6 +1093,7 @@
                   <td class="mono" x-text="c.socket_id"></td>
                   <td x-text="c.app_id"></td>
                   <td class="mono" x-text="c.remote_ip || '—'"></td>
+                  <td class="mono" x-text="c.user_id || '—'" title="Signed in with pusher:signin"></td>
                   <td class="num" x-text="ageHuman(c.age_secs)"></td>
                   <td class="num" x-text="fmt(c.subscription_count)"></td>
                   <td class="mono" style="opacity:0.7;" x-text="hhmmss(c.connected_at_ms)"></td>

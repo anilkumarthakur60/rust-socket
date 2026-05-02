@@ -208,17 +208,18 @@
       <div class="card">
         <h2>Active connections (this app)</h2>
         <table>
-          <thead><tr><th>Socket</th><th>IP</th><th class="text-right">Age</th><th class="text-right">Subs</th></tr></thead>
+          <thead><tr><th>Socket</th><th>IP</th><th>User</th><th class="text-right">Age</th><th class="text-right">Subs</th></tr></thead>
           <tbody>
             <template x-for="c in connections.slice(0, 30)" :key="c.socket_id">
               <tr>
                 <td class="mono" x-text="(c.socket_id || '').slice(0,16)"></td>
                 <td class="mono" x-text="c.remote_ip || '—'"></td>
+                <td class="mono" x-text="c.user_id || '—'"></td>
                 <td class="text-right mono" x-text="fmtAge(c.connected_at_ms)"></td>
                 <td class="text-right mono" x-text="c.subscription_count ?? 0"></td>
               </tr>
             </template>
-            <tr x-show="connections.length === 0"><td colspan="4" class="muted text-center">no live connections</td></tr>
+            <tr x-show="connections.length === 0"><td colspan="5" class="muted text-center">no live connections</td></tr>
           </tbody>
         </table>
       </div>
