@@ -13,7 +13,11 @@ use tokio_tungstenite::tungstenite::{protocol::frame::coding::CloseCode, Message
 
 #[tokio::test]
 async fn slow_client_is_closed_with_4100() {
-    let addr = start_with(test_app(), r#""channel_capacity": 4"#).await;
+    let addr = start_with(
+        test_app(),
+        r#""channel_capacity": 4, "admin": { "enabled": true, "key": "k" }"#,
+    )
+    .await;
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/app/{APP_KEY}"))
         .await
         .unwrap();
@@ -53,6 +57,25 @@ async fn slow_client_is_closed_with_4100() {
     .await
     .expect("no close frame within 20s");
     assert_eq!(code, Some(CloseCode::from(4100)));
+
+    // The disconnect is logged as `message_dropped` (Errors tab, app health).
+    let errors: serde_json::Value = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/dashboard/api/recent-errors?kind=message_dropped"
+        ))
+        .header("x-admin-key", "k")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = &errors["errors"][0];
+    assert_eq!(entry["channel"], "firehose", "{errors}");
+    assert!(
+        entry["detail"].as_str().unwrap().contains("4100"),
+        "{errors}"
+    );
 }
 
 #[tokio::test]

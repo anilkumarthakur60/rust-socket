@@ -10,6 +10,7 @@
 
 use crate::{
     metrics,
+    observability::{ErrorKind, Recorder},
     protocol::{ChannelMessage, Frame},
 };
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -76,6 +77,9 @@ pub struct WriterConfig {
     pub socket_id: Arc<str>,
     pub last_activity: Arc<AtomicU64>,
     pub stale_secs: u64,
+    /// Slow-client disconnects are logged here (`message_dropped`), which
+    /// also feeds the app's health status on the dashboard.
+    pub recorder: Arc<Recorder>,
 }
 
 pub fn spawn_writer(
@@ -91,6 +95,8 @@ pub fn spawn_writer(
         hb.tick().await; // discard the immediate first tick
         let mut close_with: Option<CloseReason> = None;
         let mut subs_open = true;
+        // Channel the client fell behind on, and how many messages it missed.
+        let mut lagged: Option<(String, u64)> = None;
 
         loop {
             tokio::select! {
@@ -128,29 +134,29 @@ pub fn spawn_writer(
                     }
                 },
 
-                Some((_, item)) = channels.next(), if !channels.is_empty() => {
+                Some((ch, item)) = channels.next(), if !channels.is_empty() => {
                     let first = match deliverable(item, &cfg) {
                         Ok(Some(m)) => m,
                         Ok(None) => continue,
-                        Err(()) => {
+                        Err(missed) => {
+                            lagged = Some((ch, missed));
                             close_with = Some(CloseReason::SLOW_CLIENT);
                             break;
                         }
                     };
-                    let mut lagged = false;
                     let ok = write_batch(&mut sink, first, || loop {
-                        let (_, item) = channels.next().now_or_never().flatten()?;
+                        let (ch, item) = channels.next().now_or_never().flatten()?;
                         match deliverable(item, &cfg) {
                             Ok(Some(m)) => return Some(m),
                             Ok(None) => continue,
-                            Err(()) => {
-                                lagged = true;
+                            Err(missed) => {
+                                lagged = Some((ch, missed));
                                 return None;
                             }
                         }
                     })
                     .await;
-                    if lagged {
+                    if lagged.is_some() {
                         close_with = Some(CloseReason::SLOW_CLIENT);
                         break;
                     }
@@ -171,13 +177,22 @@ pub fn spawn_writer(
 
         match close_with {
             Some(reason) => {
-                if reason == CloseReason::SLOW_CLIENT {
+                if let Some((channel, missed)) = &lagged {
                     metrics::SLOW_CLIENT_DISCONNECTS
                         .with_label_values(&[&cfg.app_id])
                         .inc();
                     info!(
-                        "disconnecting slow client socket={} app={}",
+                        "disconnecting slow client socket={} app={} channel={channel} missed={missed}",
                         cfg.socket_id, cfg.app_id
+                    );
+                    cfg.recorder.record_error(
+                        ErrorKind::MessageDropped,
+                        &cfg.app_id,
+                        format!(
+                            "slow client disconnected (4100) after missing {missed} message(s)"
+                        ),
+                        Some(channel),
+                        Some(&cfg.socket_id),
                     );
                 }
                 // Deliver frames the actor already queued (e.g. the
@@ -202,11 +217,11 @@ pub fn spawn_writer(
 }
 
 /// A broadcast item as a frame to write: `Ok(None)` for one this socket must
-/// skip (its own client event), `Err(())` when the socket has lagged.
+/// skip (its own client event), `Err(missed)` when the socket has lagged.
 fn deliverable(
     item: Result<ChannelMessage, BroadcastStreamRecvError>,
     cfg: &WriterConfig,
-) -> Result<Option<Message>, ()> {
+) -> Result<Option<Message>, u64> {
     match item {
         Ok(msg) => {
             if msg
@@ -222,7 +237,7 @@ fn deliverable(
             metrics::MESSAGES_DROPPED
                 .with_label_values(&[&cfg.app_id])
                 .inc_by(n);
-            Err(())
+            Err(n)
         }
     }
 }

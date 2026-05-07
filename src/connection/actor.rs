@@ -181,6 +181,7 @@ pub async fn run(
             socket_id: socket_id_arc.clone(),
             last_activity: last_activity.clone(),
             stale_secs: config.activity_timeout_secs * STALE_MULTIPLIER,
+            recorder: recorder.clone(),
         },
     );
     let mut writer_done = false;
