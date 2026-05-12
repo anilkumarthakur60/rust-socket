@@ -114,7 +114,7 @@ pub(super) fn validate_broadcast(
 
     if let Some(bad) = channels
         .iter()
-        .find(|c| ChannelType::from_name(c) == ChannelType::Reserved || c.is_empty())
+        .find(|c| !ChannelType::is_valid_name(c) || c.len() > state.config.max_channel_name_length)
     {
         return Err(AppError::InvalidChannelName(bad.clone()));
     }

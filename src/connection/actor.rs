@@ -9,7 +9,7 @@ use crate::{
     metrics,
     observability::{ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder},
     protocol::{
-        ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent,
+        is_valid_id, ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent,
         SubscribeData, SERVER_TO_USER_PREFIX,
     },
     pubsub::webhook::{WebhookEvent, WebhookJob},
@@ -493,6 +493,21 @@ impl ConnectionActor {
             return;
         }
 
+        if !ChannelType::is_valid_name(&channel) {
+            self.recorder.record_error(
+                ErrorKind::SubscribeFailed,
+                &self.app.id,
+                "invalid channel name",
+                Some(&channel),
+                Some(&self.socket_id),
+            );
+            let _ = self
+                .personal_tx
+                .send(ServerEvent::subscription_error(&channel, "Invalid channel name").to_frame())
+                .await;
+            return;
+        }
+
         // ── `#` channels: only your own #server-to-user-{id} ─────────────────
         match ChannelType::from_name(&channel) {
             ChannelType::ServerToUser => {
@@ -777,10 +792,12 @@ impl ConnectionActor {
         let user_id = serde_json::from_str::<Value>(user_data)
             .ok()
             .and_then(|v| match &v["id"] {
-                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                Value::String(s) => Some(s.clone()),
                 Value::Number(n) => Some(n.to_string()),
                 _ => None,
-            });
+            })
+            // The id becomes part of `#server-to-user-{id}`.
+            .filter(|id| is_valid_id(id));
 
         let user_id = match user_id {
             Some(id) if constant_time_eq(expected.as_bytes(), auth.as_bytes()) => id,

@@ -48,6 +48,14 @@ pub enum ChannelType {
 /// Prefix of the per-user channel used by `pusher:signin` / send-to-user.
 pub const SERVER_TO_USER_PREFIX: &str = "#server-to-user-";
 
+/// Non-empty and only characters Pusher allows in channel names and user
+/// ids: ASCII letters, digits and `_ - = @ , . ;`.
+pub fn is_valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-=@,.;".contains(&b))
+}
+
 impl ChannelType {
     pub fn from_name(name: &str) -> Self {
         if name.starts_with(SERVER_TO_USER_PREFIX) {
@@ -63,6 +71,14 @@ impl ChannelType {
         } else {
             Self::Public
         }
+    }
+
+    /// Pusher's naming rule: letters, digits and `_ - = @ , . ;` only, plus
+    /// the `#server-to-user-` prefix for per-user channels. Also keeps `\0`
+    /// (the internal key separator) and control characters out.
+    pub fn is_valid_name(name: &str) -> bool {
+        let body = name.strip_prefix(SERVER_TO_USER_PREFIX).unwrap_or(name);
+        is_valid_id(body)
     }
 
     /// The user id of a `#server-to-user-{id}` channel.
@@ -116,4 +132,35 @@ impl ChannelType {
 pub struct PresenceMember {
     pub user_id: String,
     pub user_info: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_name_rules() {
+        for ok in [
+            "news",
+            "private-App.Models.User.1",
+            "presence-room_1=a@b,c;d",
+            "private-encrypted-cache-x",
+            "#server-to-user-42",
+            "#server-to-user-a.b@c",
+        ] {
+            assert!(ChannelType::is_valid_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "has space",
+            "slash/name",
+            "nul\0byte",
+            "#internal",
+            "#server-to-user-",
+            "#server-to-user-a b",
+            "emoji-\u{1F600}",
+        ] {
+            assert!(!ChannelType::is_valid_name(bad), "{bad:?}");
+        }
+    }
 }

@@ -49,7 +49,9 @@ pub async fn sse_handler(
     {
         return Err(AppError::Unauthorized);
     }
-    if channel_name.is_empty() || channel_name.len() > state.config.max_channel_name_length {
+    if !ChannelType::is_valid_name(&channel_name)
+        || channel_name.len() > state.config.max_channel_name_length
+    {
         return Err(AppError::InvalidChannelName(channel_name));
     }
 

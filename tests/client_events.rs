@@ -139,3 +139,41 @@ async fn rest_publish_does_not_fire_client_event_webhook() {
     let got = timeout(Duration::from_millis(300), hooks.recv()).await;
     assert!(got.is_err(), "unexpected webhook: {got:?}");
 }
+
+#[tokio::test]
+async fn invalid_channel_names_are_rejected() {
+    let addr = start_with(test_app(), "").await;
+    let (mut ws, _) = connect(addr).await;
+    for bad in ["has space", "slash/name", "emoji-\u{1F600}"] {
+        send(
+            &mut ws,
+            json!({ "event": "pusher:subscribe", "data": { "channel": bad } }),
+        )
+        .await;
+        let err = next_event(&mut ws, "pusher:subscription_error").await;
+        assert_eq!(err["channel"], bad);
+    }
+
+    let path = format!("/apps/{APP_ID}/events");
+    for bad in ["has space".to_string(), "x".repeat(201)] {
+        let body = json!({ "name": "e", "channel": bad, "data": "{}" }).to_string();
+        assert_eq!(common::post_signed(addr, &path, &body).await, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn signin_with_invalid_user_id_is_rejected() {
+    let addr = start_with(test_app(), "").await;
+    let (mut ws, sid) = connect(addr).await;
+    let user_data = json!({ "id": "has space" }).to_string();
+    let sig =
+        pusher_server::crypto::hmac_sha256(common::SECRET, &format!("{sid}::user::{user_data}"));
+    send(
+        &mut ws,
+        json!({ "event": "pusher:signin",
+                "data": { "auth": format!("{}:{sig}", common::APP_KEY), "user_data": user_data } }),
+    )
+    .await;
+    let err = next_event(&mut ws, "pusher:error").await;
+    assert_eq!(err["data"]["code"], 4009);
+}
