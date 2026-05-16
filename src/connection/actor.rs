@@ -402,9 +402,11 @@ impl ConnectionActor {
         debug!("event={} socket={}", event.event, self.socket_id);
 
         match event.event.as_str() {
-            "pusher:ping" | "pusher:pong" => {
+            "pusher:ping" => {
                 let _ = self.personal_tx.send(ServerEvent::pong().to_frame()).await;
             }
+            // A client's answer to our ping: activity is already recorded.
+            "pusher:pong" => {}
             "pusher:subscribe" => self.on_subscribe(&event).await,
             "pusher:signin" => self.on_signin(&event).await,
             "pusher:unsubscribe" => {

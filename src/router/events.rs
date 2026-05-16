@@ -52,7 +52,18 @@ pub async fn broadcast_event(
     let req: BroadcastRequest = serde_json::from_slice(&body)?;
     let channels = validate_broadcast(&state, &app_id, &req)?;
     publish_broadcast(&state, &app_id, &req, &channels);
-    Ok(Json(json!({})))
+
+    // `info=subscription_count,user_count` → per-channel counts, as Pusher.
+    match req.info.as_deref().filter(|i| !i.is_empty()) {
+        Some(info) => {
+            let attrs: serde_json::Map<String, Value> = channels
+                .iter()
+                .map(|ch| (ch.clone(), channel_attributes(&state, &app_id, info, ch)))
+                .collect();
+            Ok(Json(json!({ "channels": attrs })))
+        }
+        None => Ok(Json(json!({}))),
+    }
 }
 
 // ── POST /apps/{app_id}/batch_events ─────────────────────────────────────────
@@ -85,7 +96,46 @@ pub async fn broadcast_batch(
     for (req, channels) in &validated {
         publish_broadcast(&state, &app_id, req, channels);
     }
-    Ok(Json(json!({})))
+
+    // With `info` on any event, return attributes per event, in order.
+    if !validated
+        .iter()
+        .any(|(req, _)| req.info.as_deref().is_some_and(|i| !i.is_empty()))
+    {
+        return Ok(Json(json!({})));
+    }
+    let attrs: Vec<Value> = validated
+        .iter()
+        .map(
+            |(req, channels)| match (req.info.as_deref(), channels.first()) {
+                (Some(info), Some(ch)) if !info.is_empty() => {
+                    channel_attributes(&state, &app_id, info, ch)
+                }
+                _ => json!({}),
+            },
+        )
+        .collect();
+    Ok(Json(json!({ "batch": attrs })))
+}
+
+/// The attributes named in a comma-separated `info` (`subscription_count`,
+/// `user_count`) for one channel. `user_count` applies to presence channels
+/// only, as in Pusher.
+fn channel_attributes(state: &AppState, app_id: &str, info: &str, channel: &str) -> Value {
+    let wanted: Vec<&str> = info.split(',').map(str::trim).collect();
+    let ch = state.channels.channel_info(app_id, channel);
+    let mut out = serde_json::Map::new();
+    if wanted.contains(&"subscription_count") {
+        out.insert("subscription_count".into(), json!(ch.subscriber_count));
+    }
+    if wanted.contains(&"user_count") {
+        if let Some(members) = &ch.presence {
+            out.insert("user_count".into(), json!(members.len()));
+        } else if ChannelType::from_name(channel) == ChannelType::Presence {
+            out.insert("user_count".into(), json!(0));
+        }
+    }
+    Value::Object(out)
 }
 
 // ── Broadcast helpers ─────────────────────────────────────────────────────────
@@ -100,7 +150,13 @@ pub(super) fn validate_broadcast(
     app_id: &str,
     req: &BroadcastRequest,
 ) -> Result<Vec<String>, AppError> {
-    if req.name.len() > state.config.max_event_name_length {
+    // `pusher:` / `pusher_internal:` are protocol events; letting a publish
+    // use them would let it spoof subscriptions or presence members.
+    if req.name.is_empty()
+        || req.name.len() > state.config.max_event_name_length
+        || req.name.starts_with("pusher:")
+        || req.name.starts_with("pusher_internal:")
+    {
         return Err(AppError::InvalidEventName(req.name.clone()));
     }
     if req.data.len() > state.config.max_event_payload_kb * 1024 {
