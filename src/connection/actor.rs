@@ -36,8 +36,8 @@ use tracing::{debug, info, warn};
 
 const STALE_MULTIPLIER: u64 = 2; // stale after activity_timeout_secs × 2
 
-/// Pusher protocol error 4200 — server is shutting down or asking the client
-/// to reconnect to another node. Generated once at startup.
+/// Pusher protocol error 4200 — the server is restarting (or the app was
+/// removed) and the client should reconnect. Generated once at startup.
 static SHUTDOWN_FRAME: Lazy<Frame> =
     Lazy::new(|| ServerEvent::error(4200, "Server is restarting, please reconnect").to_frame());
 
@@ -222,7 +222,7 @@ pub async fn run(
     // The `shutdown` branch fires either when the watch value flips to `true`
     // or when the sender is dropped. Either case means "exit the connection
     // gracefully": we send the Pusher 4200 frame so the client knows to
-    // reconnect (potentially to another node), then break. Dropping the
+    // reconnect once the server is back, then break. Dropping the
     // reader's `personal_tx` causes the writer task to drain its queue,
     // send a Close frame, and exit.
     loop {
@@ -864,13 +864,24 @@ impl ConnectionActor {
             );
             return;
         }
-        let payload_str = serde_json::json!({
+        // On presence channels Pusher tells receivers who sent the event
+        // (`user_id`, surfaced by pusher-js as `metadata.user_id`).
+        let sender_user_id =
+            self.channel_manager
+                .presence_user_id(&self.app.id, channel, &self.socket_id);
+        let mut frame = serde_json::json!({
             "event":   event.event,
             "channel": channel,
             "data":    event.data,
-        })
-        .to_string();
+        });
+        if let Some(uid) = &sender_user_id {
+            frame["user_id"] = Value::String(uid.clone());
+        }
+        let payload_str = frame.to_string();
         let size = payload_str.len();
+        metrics::MESSAGES_PUBLISHED
+            .with_label_values(&[&self.app.id, ChannelType::from_name(channel).label()])
+            .inc();
         self.recorder.record_event(
             &self.app.id,
             channel,
@@ -891,9 +902,7 @@ impl ConnectionActor {
                 other => other.to_string(),
             }),
             socket_id: Some(self.socket_id.clone()),
-            user_id: self
-                .channel_manager
-                .presence_user_id(&self.app.id, channel, &self.socket_id),
+            user_id: sender_user_id,
             ..WebhookEvent::new("client_event", channel)
         });
     }

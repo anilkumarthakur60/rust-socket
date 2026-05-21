@@ -107,6 +107,10 @@ async fn presence_integer_ids_and_one_member_per_user() {
     assert_eq!(ce["event"], "client-hi");
     assert_eq!(ce["user_id"], "2");
     assert_eq!(ce["socket_id"], b_id);
+    // Receivers learn the sender (pusher-js `metadata.user_id`).
+    let got = next_event(&mut a, "client-hi").await;
+    assert_eq!(got["user_id"], "2", "{got}");
+    assert_eq!(got["data"]["m"], 1);
 
     // User 1 closes one of two tabs: still present, no member_removed.
     drop(a2);
