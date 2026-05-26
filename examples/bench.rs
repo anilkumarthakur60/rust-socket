@@ -121,7 +121,8 @@ async fn main() {
     let gate = Arc::new(Semaphore::new(a.connect_concurrency));
     let stop = Arc::new(AtomicBool::new(false));
     let received = Arc::new(AtomicU64::new(0));
-    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    // Ok(()) when a subscriber is ready, Err(reason) when it failed.
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
     let mut readers = Vec::with_capacity(a.subs);
 
     for i in 0..a.subs {
@@ -138,8 +139,8 @@ async fn main() {
             let permit = gate.acquire_owned().await.unwrap();
             let ws = match tokio_tungstenite::connect_async(&url).await {
                 Ok((ws, _)) => ws,
-                Err(_) => {
-                    let _ = ready_tx.send(false);
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("connect: {e}")));
                     return lat;
                 }
             };
@@ -152,13 +153,13 @@ async fn main() {
                     Ok(Some(Ok(Message::Text(t)))) if t.contains("subscription_succeeded") => break,
                     Ok(Some(Ok(_))) => continue,
                     _ => {
-                        let _ = ready_tx.send(false);
+                        let _ = ready_tx.send(Err("no subscription_succeeded within 10s".into()));
                         return lat;
                     }
                 }
             }
             drop(permit);
-            let _ = ready_tx.send(true);
+            let _ = ready_tx.send(Ok(()));
 
             while !stop.load(Ordering::Relaxed) {
                 let frame = match tokio::time::timeout(Duration::from_millis(500), rx.next()).await
@@ -198,10 +199,14 @@ async fn main() {
 
     let mut ok = 0usize;
     let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
     while ok + failed < a.subs {
         match ready_rx.recv().await {
-            Some(true) => ok += 1,
-            Some(false) => failed += 1,
+            Some(Ok(())) => ok += 1,
+            Some(Err(e)) => {
+                failed += 1;
+                first_error.get_or_insert(e);
+            }
             None => break,
         }
     }
@@ -211,6 +216,9 @@ async fn main() {
         a.subs,
         ok as f64 / connect_secs
     );
+    if let Some(e) = &first_error {
+        println!("first failure: {e}");
+    }
     if ok == 0 {
         std::process::exit(1);
     }

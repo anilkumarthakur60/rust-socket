@@ -112,7 +112,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # ── Test-only dependencies ────────────────────────────────────────────────────
 [dev-dependencies]
 # In-process WebSocket client for the protocol integration test.
-tokio-tungstenite = "0.24"
+# native-tls so examples/bench.rs can reach wss:// deployments (the crate is
+# already in the tree via reqwest).
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 # REST API integration test signs requests with the same HMAC helpers
 # the server uses, so we re-export them via the lib.
 url = "2"
