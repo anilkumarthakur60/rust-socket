@@ -91,7 +91,7 @@ If the server sends `pusher:ping` (heartbeat), the dashboard automatically respo
 
 The Debug Console is for **manual** ad-hoc testing during development. It is not:
 
-- **A load test.** Use [`scripts/loadtest.js`](/guide/operations#load-testing) with k6 for that.
+- **A load test.** Use the bundled `examples/bench.rs` (or the k6 script) for that: see [load testing](/guide/operations#load-testing).
 - **A persistent client.** It's a single browser tab; refresh the page and the connection drops.
 - **An audit log.** Use the `recorder` ring buffers (Events / Errors tabs) for that — they capture every event regardless of which client sent it.
 

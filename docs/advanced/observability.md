@@ -24,13 +24,14 @@ curl http://localhost:6001/metrics
 | `pusher_messages_published_total` | `app_id`, `channel_type` | Events published via REST API or client events |
 | `pusher_messages_received_total` | `app_id` | Raw inbound WebSocket frames from clients |
 | `pusher_messages_delivered_total` | `app_id` | Frames delivered to subscribers (broadcast fan-out count) |
-| `pusher_messages_dropped_total` | `app_id` | Frames dropped because a subscriber's buffer was full |
+| `pusher_messages_dropped_total` | `app_id` | Messages slow clients missed: a client that falls more than `channel_capacity` messages behind on a channel loses those and is disconnected (4100) |
+| `pusher_slow_client_disconnects_total` | `app_id` | Connections closed with code 4100 because the client couldn't keep up |
 | `pusher_subscriptions_total` | `app_id`, `channel_type` | Total channel subscription events |
 | `pusher_auth_failures_total` | `app_id` | Failed private/presence channel auth attempts |
 | `pusher_rate_limit_hits_total` | `app_id` | Inbound messages rejected by the rate limiter |
 | `pusher_webhook_deliveries_total` | `status` (`success`\|`failed`) | Webhook delivery attempts |
 | `pusher_webhook_queue_overflows_total` | `app_id` | Webhook jobs dropped because the bounded queue was full. Sustained non-zero rate ⇒ raise `webhook_queue_depth` or scale your webhook receiver |
-| `pusher_connections_shed_total` | `reason` | Connections refused for capacity reasons. `reason` values: `global_cap` (post-upgrade), `upgrade_refused` (pre-upgrade by `max_total_connections`), `shutting_down` (during drain) |
+| `pusher_connections_shed_total` | `reason` | Connections refused for capacity reasons. `reason` values: `global_cap` (post-upgrade), `upgrade_refused` (pre-upgrade by `max_total_connections`), `per_ip_cap` (`max_connections_per_ip`), `shutting_down` (during drain). SSE streams count too |
 
 `channel_type` label values: `public`, `private`, `presence`.
 
@@ -57,16 +58,16 @@ The Errors tab classifies failures into the following kinds. Each is recorded wi
 
 | Kind | When it fires |
 |---|---|
-| `auth_failure` | HMAC mismatch on private/presence channel subscribe |
+| `auth_failure` | HMAC mismatch on private/presence channel subscribe, or a failed `pusher:signin` |
 | `rate_limit` | Per-connection inbound message rate exceeded |
 | `payload_too_large` | Inbound WS frame > `max_event_payload_kb` |
 | `invalid_json` | Inbound WS frame couldn't be parsed |
 | `app_limit_reached` | Per-app `max_connections` exceeded at upgrade time |
 | `global_limit_reached` | Process-wide `max_total_connections` exceeded |
-| `subscribe_failed` | Bad subscribe data, name too long, presence full, or per-conn sub cap |
+| `subscribe_failed` | Bad subscribe data, invalid or too-long name, channel not allowed, presence full, per-conn sub cap, or a client event on a channel the socket isn't subscribed to |
 | `webhook_failed` | Webhook delivery failed all 3 retry attempts |
 | `webhook_overflow` | Webhook job queue was full, job dropped |
-| `message_dropped` | Slow consumer's per-connection mpsc was full (also counted in `pusher_messages_dropped_total`) |
+| `message_dropped` | A slow client was disconnected (4100); the entry names the channel and how many messages it missed. More than 50 in the recent window marks the app `degraded` on the dashboard |
 
 ### Memory cost
 
@@ -97,9 +98,8 @@ pusher_connections_active
 # Message delivery rate (last 1m)
 rate(pusher_messages_delivered_total[1m])
 
-# Drop rate (slow consumers)
-rate(pusher_messages_dropped_total[1m])
-/ rate(pusher_messages_delivered_total[1m])
+# Slow clients disconnected per minute
+rate(pusher_slow_client_disconnects_total[1m]) * 60
 
 # Auth failure rate
 rate(pusher_auth_failures_total[5m])
@@ -219,7 +219,7 @@ Per-app connection and channel counts. Reflects the local node only.
 
 | Alert | Expression | Severity |
 |---|---|---|
-| High drop rate | `rate(pusher_messages_dropped_total[5m]) > 100` | Warning |
+| Slow clients being disconnected | `rate(pusher_slow_client_disconnects_total[5m]) > 1` | Warning |
 | Connections near limit | `pusher_connections_active / {max_connections} > 0.9` | Warning |
 | Auth failures spike | `rate(pusher_auth_failures_total[5m]) > 10` | Warning |
 | Webhook failures | `rate(pusher_webhook_deliveries_total{status="failed"}[5m]) > 1` | Warning |

@@ -117,8 +117,43 @@ channel.bind('client-typing', (data) => {
 ```
 
 ::: warning
-`enable_client_messages: true` must be set in the app config.
+`enable_client_messages: true` must be set in the app config, and the sender must have finished subscribing (`pusher:subscription_succeeded`); the server drops client events on channels the socket isn't subscribed to.
 :::
+
+## Cache channels
+
+A `cache-` channel (or `private-cache-` / `presence-cache-`) delivers its last event, if published within the last 30 minutes, right after you subscribe:
+
+```js
+const price = pusher.subscribe('cache-btc-usd')
+
+price.bind('price-update', (data) => render(data))      // cached event first, then live ones
+price.bind('pusher:cache_miss', () => fetchCurrentPrice()) // nothing cached yet
+```
+
+## User authentication
+
+Sign the connection in as a user so your backend can send events to that user on every device, and terminate their connections. Your backend's endpoint signs the user data (see [User authentication](/api/authentication#user-authentication)).
+
+```js
+const pusher = new Pusher('YOUR_APP_KEY', {
+  wsHost: 'ws.example.com',
+  wssPort: 443,
+  forceTLS: true,
+  enabledTransports: ['ws', 'wss'],
+  disableStats: true,
+  cluster: 'mt1',
+  userAuthentication: {
+    endpoint: '/pusher/user-auth',   // your backend
+    transport: 'ajax',
+  },
+})
+
+pusher.signin()
+
+// Events your backend sends with sendToUser(userId, 'notification', data)
+pusher.user.bind('notification', (data) => showToast(data.text))
+```
 
 ## Connection state
 
@@ -141,6 +176,8 @@ pusher.connection.bind('error', (err) => {
 pusher.disconnect()
 pusher.connect()
 ```
+
+pusher-js reconnects by itself after network drops and server restarts. The server may also close a connection on purpose: code `4100` when the client is too slow to keep up (pusher-js reconnects with backoff), `4009` after a failed sign-in or when your backend terminates the user's connections (pusher-js stays disconnected). Events published while disconnected are not replayed, so refetch important state on `connected`.
 
 ## With Vue 3
 

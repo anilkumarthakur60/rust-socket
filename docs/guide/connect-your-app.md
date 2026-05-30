@@ -110,9 +110,30 @@ Laravel does all of this for you via `routes/channels.php`.
 Don't point `authEndpoint` at pusher-server's own `/apps/{id}/auth`. That endpoint only accepts signed server-to-server calls (it returns 403 to browsers), and calling it from your backend is unnecessary when your Pusher library can sign locally.
 :::
 
+## Sending to a specific user
+
+To notify one user wherever they are connected (every tab and device), sign connections in with [user authentication](/api/authentication#user-authentication):
+
+1. Add a user-auth endpoint to your backend that returns `pusher.authenticateUser(socket_id, { id: String(user.id), ... })`.
+2. In the frontend, set `userAuthentication: { endpoint: '/pusher/user-auth' }`, call `pusher.signin()`, and listen with `pusher.user.bind('event', cb)`.
+3. From the backend, `pusher.sendToUser(userId, 'event', data)`.
+
+On logout or ban, `pusher.terminateUserConnections(userId)` closes all of that user's connections; Pusher SDKs won't reconnect them.
+
+## Current state on subscribe (cache channels)
+
+For data where a new subscriber needs the latest value immediately (a price, a score, a status), use a `cache-` channel (or `private-cache-`, `presence-cache-`). The last event is kept for 30 minutes and delivered right after subscribing. If there isn't one, the client receives `pusher:cache_miss`, which you can bind to: `channel.bind('pusher:cache_miss', () => fetchInitialState())`. See [cache channels](/api/channels#cache-channels).
+
+## Reconnects
+
+Pusher SDKs reconnect automatically after network drops and server restarts. Two cases to handle in your app:
+
+- **Missed messages.** Events published while a client was disconnected are not replayed. After a reconnect, refetch state that matters (pusher-js: `pusher.connection.bind('connected', ...)`), or use cache channels for "latest value" data.
+- **Slow clients.** A client that falls more than `channel_capacity` messages behind on a channel (a very slow device or network) is disconnected with code 4100 rather than silently skipping messages. The SDK reconnects with backoff; treat it like any other reconnect.
+
 ## Client events
 
-`client-*` events (typing indicators, cursors) go directly from one client to the others on a private/presence channel. They are off by default. Enable them per app with `"enable_client_messages": true`. A client can only send them on channels it has successfully subscribed to.
+`client-*` events (typing indicators, cursors) go directly from one client to the others on a private/presence channel. They are allowed by default (`"enable_client_messages": true`); set it to `false` for apps that don't use them, as the example in `deploy/apps.d/` does. A client can only send them on channels it has successfully subscribed to.
 
 ## Webhooks
 
@@ -124,4 +145,7 @@ To get notified when channels become occupied or vacated, members join or leave,
 - [ ] Frontend uses the **key** only, with `forceTLS: true` and `wssPort: 443`
 - [ ] Backend uses id/key/secret with `https` and port `443`
 - [ ] Your backend authorizes private/presence channels
+- [ ] Channel names use only letters, digits and `_-=@,.;` ([naming rules](/api/channels#channel-naming-rules))
+- [ ] Your app refetches important state after a reconnect
+- [ ] Optional: user authentication, to send to users and terminate their connections
 - [ ] Optional: `channel_allow` to restrict which channel names an app may use

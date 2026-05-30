@@ -37,9 +37,10 @@ Each app can have multiple webhook entries with different URLs and event type fi
 |---|---|
 | `channel_occupied` | A channel transitions from 0 → 1 subscriber (first join) |
 | `channel_vacated` | A channel transitions from 1 → 0 subscribers (last leave) |
-| `member_added` | A user joins a presence channel |
-| `member_removed` | A user leaves a presence channel |
-| `client_event` | A `client-*` event is relayed from a WebSocket client |
+| `member_added` | A user joins a presence channel (their first connection; extra tabs don't fire it) |
+| `member_removed` | A user leaves a presence channel (their last connection) |
+| `client_event` | A `client-*` event is relayed from a WebSocket client (not for REST publishes) |
+| `cache_miss` | A client subscribed to a [cache channel](/api/channels#cache-channels) that has no cached event; publish the current state in response |
 
 ::: tip Only the transition fires
 `channel_occupied` fires once when the first subscriber joins — not on every subscribe. Similarly, `channel_vacated` fires once when the last subscriber leaves.
@@ -72,6 +73,17 @@ For `client_event`:
       "data": "{\"user\":\"Alice\",\"typing\":true}",
       "socket_id": "123456.654321"
     }
+  ]
+}
+```
+
+On a presence channel, `client_event` also carries the sender's `user_id`. `member_added` and `member_removed` carry the `user_id` of the member:
+
+```json
+{
+  "time_ms": 1715000000000,
+  "events": [
+    { "name": "member_added", "channel": "presence-room-1", "user_id": "42" }
   ]
 }
 ```

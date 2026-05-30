@@ -4,7 +4,7 @@ layout: home
 hero:
   name: pusher-server
   text: WebSocket at any scale
-  tagline: A drop-in Pusher-protocol server in Rust. Built-in Pulse-style telemetry, browser-based Debug Console, hot-reload of tenants — designed for 1M concurrent connections on a single node.
+  tagline: A drop-in Pusher-protocol server in Rust for any app's realtime features. One binary on one VPS, ~15 KB per connection, built-in telemetry and dashboard, hot-reload of tenants.
   image:
     src: /icon.svg
     alt: pusher-server
@@ -22,7 +22,7 @@ hero:
 features:
   - icon: ⚡
     title: Built for scale
-    details: Tokio multi-threaded runtime, mimalloc allocator, 1024-shard DashMap channel routing, per-connection bounded mpsc backpressure, and Arc-shared zero-copy broadcast payloads. 4.9 MB stripped binary.
+    details: Tokio multi-threaded runtime, mimalloc allocator, 1024-shard DashMap channel routing, zero-copy fan-out with one writer task per socket, and slow clients disconnected (4100) instead of holding anyone up. ~100 000 deliveries/s with 0% loss in the bundled benchmark on a laptop.
 
   - icon: 🔌
     title: Drop-in Pusher protocol
@@ -34,7 +34,7 @@ features:
 
   - icon: 🔧
     title: Browser-based Debug Console
-    details: Connect, subscribe, and publish without leaving the dashboard. Auth signing happens server-side so app secrets never reach the browser. The kind of console Pusher charges $99/month for, included.
+    details: Connect, subscribe, and publish without leaving the dashboard. Auth signing happens server-side so app secrets never reach the browser. Publishing and private-channel signing are opt-in (admin.debug_console).
 
   - icon: 🌐
     title: One binary, no dependencies
@@ -42,7 +42,11 @@ features:
 
   - icon: ♻️
     title: Hot-reload of tenants
-    details: Add or remove apps via the dashboard API at runtime. Existing connections survive; new connections to a removed app are refused. No restart needed.
+    details: One JSON file per app in apps.d/. Add, change or remove a file and reload (SIGHUP or auto_reload); a removed app's sockets are closed and its new connections refused. No restart needed.
+
+  - icon: 🧩
+    title: The full Pusher feature set
+    details: Public, private, presence, encrypted and cache channels; client events; user authentication with send-to-user and terminate-connections; webhooks. Works with pusher-js, Laravel Echo and the official server libraries.
 
   - icon: 🛡️
     title: Production hardening
@@ -50,11 +54,11 @@ features:
 
   - icon: 🪝
     title: Reliable webhooks
-    details: channel_occupied, channel_vacated, member_added, member_removed, and client_event hooks with concurrent delivery, exponential-backoff retry, and observable queue overflow.
+    details: channel_occupied, channel_vacated, member_added, member_removed, client_event and cache_miss hooks with concurrent delivery, exponential-backoff retry, and observable queue overflow.
 
   - icon: 🐳
     title: Single-binary deploy
-    details: 4.9 MB stripped Rust binary or a 25 MB distroless Docker image. systemd unit, Kubernetes manifest, and reverse-proxy configs ready to copy from the docs.
+    details: ~5 MB stripped Rust binary or a 25 MB distroless Docker image. The deploy/ kit gives you Docker Compose + Caddy with automatic HTTPS, or systemd + nginx, plus a smoke test for the live server.
 ---
 
 <div style="max-width: 960px; margin: 80px auto 0; padding: 0 24px;">
@@ -78,12 +82,14 @@ docker run -p 6001:6001 ghcr.io/anilkumarthakur60/pusher-server:0.5.0
 | | pusher-server | Soketi (Node.js) | Reverb (PHP) | Pusher Cloud |
 |---|:---:|:---:|:---:|:---:|
 | Self-hosted              | ✅ | ✅ | ✅ | ❌ |
-| Single binary deploy     | ✅ (4.9 MB)  | ❌ | ❌ | n/a |
+| Single binary deploy     | ✅ (~5 MB)  | ❌ | ❌ | n/a |
 | Built-in dashboard       | ✅ | partial | ❌ | ✅ |
 | In-app Debug Console     | ✅ | ❌ | ❌ | ✅ ($) |
 | Live event tail          | ✅ | ❌ | ❌ | ✅ ($) |
 | Hot-reload of tenants    | ✅ | partial | ❌ | n/a |
 | Prometheus metrics       | ✅ | ✅ | partial | ❌ |
-| Memory per idle conn     | ~10 KB | ~25 KB | ~50 KB | n/a |
+| Memory per connection ¹  | ~15 KB | ~25 KB | ~50 KB | n/a |
+
+¹ pusher-server measured with `examples/bench.rs` (10 000 subscribed sockets ≈ 160 MB); other columns are rough published figures, not measured here.
 
 </div>

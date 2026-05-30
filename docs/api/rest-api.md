@@ -61,25 +61,48 @@ Broadcast a single event to one or more channels.
 
 | Field | Type | Required | Description |
 |---|---|:---:|---|
-| `name` | string | ✅ | Event name. Must not start with `pusher:` |
+| `name` | string | ✅ | Event name, at most `max_event_name_length` (200). Must not start with `pusher:` or `pusher_internal:` |
 | `data` | string | ✅ | Event payload. Must be a JSON string, at most `max_event_payload_kb` (default 100 KB) |
-| `channel` | string | one of | Target channel name |
+| `channel` | string | one of | Target channel name (see [naming rules](/api/channels#channel-naming-rules)) |
 | `channels` | string[] | one of | Target multiple channels (max `max_event_channels_at_once`) |
 | `socket_id` | string | No | Exclude this socket from receiving the event |
-| `info` | string | No | Comma-separated extra fields to return (`subscription_count`, `user_count`) |
+| `info` | string | No | Comma-separated attributes to return per channel: `subscription_count`, `user_count` (presence channels only) |
 
 ### Response
 
+`{}`, or with `info`:
+
 ```json
-{}
+{
+  "channels": {
+    "presence-room-1": { "subscription_count": 3, "user_count": 2 },
+    "news": { "subscription_count": 120 }
+  }
+}
 ```
+
+### Send to a user
+
+Publish to `#server-to-user-{user_id}` to reach every connection [signed in](/api/authentication#user-authentication) as that user, whatever channels they are subscribed to. This is what the Pusher server libraries' `sendToUser(userId, event, data)` does:
+
+```json
+{ "name": "notification", "channel": "#server-to-user-42", "data": "{\"text\":\"Your order shipped\"}" }
+```
+
+User channels are always allowed, even when the app has a `channel_allow` list. Other `#`-prefixed names are rejected.
+
+### Cache channels
+
+Publishing to a [cache channel](/api/channels#cache-channels) (`cache-`, `private-cache-`, …) also stores the event for 30 minutes, so later subscribers receive it on subscribe.
 
 ### Errors
 
 | Status | Error | Cause |
 |---|---|---|
-| `400` | `Invalid event name` | Event name too long |
+| `400` | `Invalid event name` | Empty, too long, or a reserved `pusher:` / `pusher_internal:` name |
+| `400` | `Invalid channel name` | Breaks the [naming rules](/api/channels#channel-naming-rules) or is longer than `max_channel_name_length` |
 | `400` | `Too many channels` | `channels` array exceeds `max_event_channels_at_once` |
+| `401` | `Unauthorized` | A channel is outside the app's `channel_allow` list |
 | `413` | `Event data exceeds N KB` | `data` is larger than `max_event_payload_kb` |
 | `403` | `Invalid signature` | HMAC mismatch or `body_md5` mismatch |
 | `401` | `Unauthorized` | `auth_timestamp` outside ±600 s window |
@@ -117,8 +140,10 @@ Every event is validated before any is published: if one event is invalid, the w
 
 ### Response
 
+`{}`, or, when any event has `info`, one attribute object per event in order (`{}` for events without `info`):
+
 ```json
-{}
+{ "batch": [ { "user_count": 2 }, {} ] }
 ```
 
 ---
@@ -203,7 +228,7 @@ Returns `400` for public or private channels.
 
 Sign a channel auth token for a private or presence channel.
 
-This endpoint is called by the Pusher JS SDK automatically when a client subscribes to a private or presence channel. You do **not** need to sign this request with the Pusher REST auth scheme — it is an internal server endpoint called by the server-side auth callback.
+This is a **server-to-server** call and must be signed like every other REST request (`auth_key`, `auth_timestamp`, `auth_version`, `body_md5`, `auth_signature`); unsigned requests get `403`. pusher-js never calls it: the browser calls **your** backend's auth endpoint, which checks the user and then signs. Most backends sign locally with their Pusher library and don't need this endpoint at all. See [Authentication](/api/authentication).
 
 ### Request body
 
@@ -241,6 +266,22 @@ For presence channels:
   "channel_data": "{\"user_id\":\"user-42\",\"user_info\":{\"name\":\"Alice\"}}"
 }
 ```
+
+---
+
+## POST /apps/{app_id}/users/{user_id}/terminate_connections
+
+Close every connection [signed in](/api/authentication#user-authentication) as `user_id`, for example on logout, password change or ban. Each socket is closed with code `4009`, which tells Pusher SDKs not to reconnect. Signed like any REST request; the body is `{}`.
+
+This is the Pusher server libraries' `terminateUserConnections(userId)`.
+
+### Response
+
+```json
+{}
+```
+
+Connections that never signed in are not affected; to cut those off, stop authorizing their private channels.
 
 ---
 
@@ -289,6 +330,8 @@ Server-Sent Events fallback for environments that cannot use WebSockets (e.g. HT
 - Each SSE connection counts as one subscriber
 - Each SSE connection counts toward `max_total_connections`, the app's `max_connections`, and `max_connections_per_ip`. Over a cap → `503` with `Retry-After`
 - The app's `channel_allow` list applies (`401` if the channel isn't allowed)
+- No user sign-in, so `#server-to-user-` channels are refused (`401`); invalid channel names get `400`
+- On a [cache channel](/api/channels#cache-channels) the stream starts with the cached event, if there is one
 
 ```js
 const source = new EventSource('http://localhost:6001/sse/my-app-key/my-channel')

@@ -1,15 +1,16 @@
 # Authentication
 
-There are two separate authentication systems in pusher-server:
+There are three authentication systems in pusher-server, all based on the app secret, which only your backend and pusher-server know:
 
-1. **REST API auth** — HMAC-SHA256 signature on every HTTP request (server → server)
-2. **Channel auth** — signature for subscribing to private/presence channels (client → your server → pusher-server)
+1. **REST API auth** — HMAC-SHA256 signature on every HTTP request (your backend → pusher-server)
+2. **Channel auth** — a signature that lets one connection subscribe to one private/presence channel (signed by your backend, checked by pusher-server)
+3. **User authentication** — a signature that signs a connection in as a user, so your backend can send to that user and terminate their connections
 
 ---
 
 ## REST API authentication
 
-Every call to `/apps/{app_id}/events`, `/apps/{app_id}/batch_events`, and `/apps/{app_id}/channels*` must be signed.
+Every call under `/apps/{app_id}/` must be signed: `events`, `batch_events`, `channels*`, `auth`, and `users/{user_id}/terminate_connections`.
 
 ### Signing algorithm
 
@@ -19,16 +20,19 @@ SIGNATURE      = HMAC-SHA256(app_secret, STRING_TO_SIGN)
 ```
 
 The sorted query string is built by:
-1. Collecting all auth params: `auth_key`, `auth_timestamp`, `auth_version`, `body_md5` (POST only)
-2. Sorting them **alphabetically by key**
-3. Joining as `key=value&key=value`
+1. Collecting **every** query parameter except `auth_signature`: `auth_key`, `auth_timestamp`, `auth_version`, `body_md5` (when there is a body), plus any others such as `filter_by_prefix` or `info`
+2. Lower-casing the keys and sorting them **alphabetically**
+3. Joining as `key=value&key=value` (values not URL-encoded)
+
+This is what every official Pusher server library does, so you only need it when writing your own client.
 
 ### Security validations
 
 The server enforces:
 
-- **`auth_timestamp` within ±600 seconds** — prevents indefinite replay attacks
-- **`body_md5` matches actual request body** — prevents body substitution
+- **`auth_key` equals the app's key**
+- **`auth_timestamp` present and within ±600 seconds** — prevents indefinite replay attacks
+- **`body_md5` present for any non-empty body, and matching it** — prevents body substitution
 - **Constant-time HMAC comparison** — prevents timing attacks
 
 ### Reference implementation (Node.js)
@@ -103,11 +107,11 @@ Private (`private-*`) and presence (`presence-*`) channels require the connectin
 1. Client connects via WebSocket → receives socket_id
 2. Client tries to subscribe to private-channel
 3. Pusher SDK sends POST to your auth endpoint (e.g. /broadcasting/auth)
-4. Your backend verifies the user is authorized, then calls pusher-server /apps/{id}/auth
-5. pusher-server returns a signed auth token
-6. Your backend forwards the token to the client
-7. Client sends pusher:subscribe with the token
-8. pusher-server verifies the token and completes the subscription
+4. Your backend verifies the user is authorized, then signs a token — locally with its
+   Pusher library, or with a signed call to pusher-server's POST /apps/{id}/auth
+5. Your backend returns the token to the client
+6. Client sends pusher:subscribe with the token
+7. pusher-server verifies the token and completes the subscription
 ```
 
 ### Auth signature format
@@ -196,11 +200,83 @@ The `channel_data` in the response is echoed back to be sent by the client with 
 
 ---
 
+## User authentication
+
+Channel auth answers "may this connection join this channel?". User authentication answers "**who** is this connection?". Once a connection is signed in, your backend can:
+
+- **send to the user**: publish to `#server-to-user-{id}`; it reaches every connection of that user (all tabs and devices), whatever channels they're on
+- **terminate the user's connections**: `POST /apps/{app_id}/users/{id}/terminate_connections` closes them all with code `4009` (no reconnect), e.g. on logout or ban
+
+The signed-in user also shows up in the dashboard's connection list.
+
+### Flow
+
+```
+1. Client connects → receives socket_id
+2. Client calls pusher.signin(); pusher-js POSTs socket_id to your user-auth endpoint
+3. Your backend checks the session and signs user_data (must include a string "id")
+4. Client sends pusher:signin { auth, user_data }
+5. pusher-server verifies → pusher:signin_success; pusher-js subscribes to #server-to-user-{id}
+```
+
+A bad signature, missing `id`, or an `id` with characters other than letters, digits and `_-=@,.;` gets `pusher:error` 4009 and the connection is closed with code 4009.
+
+### Signature format
+
+```
+user_data = JSON string, e.g. {"id":"42","name":"Ada"}
+auth      = app_key + ":" + HMAC-SHA256(app_secret, socket_id + "::user::" + user_data)
+```
+
+Your endpoint returns `{ "auth": ..., "user_data": ... }` with `user_data` exactly as signed.
+
+### Backend (Node.js)
+
+The Pusher server libraries do the signing (`authenticateUser` in pusher-http-node; equivalents exist in the other official libraries):
+
+```js
+import Pusher from 'pusher'
+
+const pusher = new Pusher({
+  appId: 'my-app', key: 'my-app-key', secret: process.env.PUSHER_SECRET,
+  host: 'ws.example.com', port: '443', useTLS: true,
+})
+
+// User authentication endpoint (pusher-js `userAuthentication.endpoint`)
+app.post('/pusher/user-auth', requireLogin, (req, res) => {
+  res.send(pusher.authenticateUser(req.body.socket_id, {
+    id: String(req.user.id),   // pusher-js requires a string id
+    name: req.user.name,
+  }))
+})
+
+// Anywhere in your backend:
+await pusher.sendToUser('42', 'notification', { text: 'Your order shipped' })
+await pusher.terminateUserConnections('42')
+```
+
+### Frontend (pusher-js)
+
+```js
+const pusher = new Pusher('my-app-key', {
+  wsHost: 'ws.example.com', wssPort: 443, forceTLS: true,
+  enabledTransports: ['ws', 'wss'], disableStats: true, cluster: 'mt1',
+  userAuthentication: { endpoint: '/pusher/user-auth', transport: 'ajax' },
+})
+
+pusher.signin()
+pusher.user.bind('notification', (data) => console.log(data.text))
+```
+
+---
+
 ## Error codes
 
 | HTTP | Meaning |
 |---|---|
 | `401` | auth_timestamp outside ±600 s window |
-| `403` | Invalid HMAC signature |
-| `403` | body_md5 does not match request body |
+| `403` | Invalid HMAC signature, `auth_key` not the app's key, or missing `auth_timestamp` |
+| `403` | body_md5 missing (non-empty body) or not matching the request body |
 | `404` | App ID not found |
+
+Over the WebSocket, a bad channel signature gets `pusher:subscription_error`, and a bad user signature gets `pusher:error` 4009 followed by a 4009 close.

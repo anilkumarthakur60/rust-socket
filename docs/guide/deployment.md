@@ -307,20 +307,19 @@ cargo test --release
 ```
 
 The included GitHub Actions workflow (`.github/workflows/ci.yml`) runs it on every push and PR.
+
+For a **live** deployment, `scripts/deploy_smoke.py` (Python 3, no dependencies) checks HTTPS, a WebSocket round-trip, signed publishing, private-channel auth, that `/metrics` isn't public, and that the server sees real client IPs. See [`deploy/README.md`](https://github.com/anilkumarthakur60/rust-socket/blob/main/deploy/README.md).
 :::
 
 ## Load testing
 
-A k6 script lives in `scripts/loadtest.js`. It runs N concurrent WebSocket subscribers against your server while a publisher publishes signed REST events, then asserts a p99 broadcast-latency threshold.
+Run the bundled load tester from another machine against your deployment:
 
 ```bash
-# Baseline
-APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
-  k6 run --duration 60s scripts/loadtest.js
-
-# Heavier
-APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
-  k6 run -e SUBS=10000 -e PUB_RATE=20 --duration 120s scripts/loadtest.js
+ulimit -n 65536
+cargo run --release --example bench -- \
+  --url https://ws.example.com --app-id my-app --key my-app-key --secret "$MY_APP_SECRET" \
+  --subs 5000 --channels 10 --rate 200 --duration 30
 ```
 
-See [Production checklist](/guide/operations#load-testing) for what to expect and how to interpret results.
+It reports delivery rate, message loss and end-to-end latency. The k6 script `scripts/loadtest.js` is an alternative. See [load testing](/guide/operations#load-testing) for all flags, reference numbers and how to read the results.

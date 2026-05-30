@@ -44,13 +44,13 @@ The reverse proxy must:
 
 - Pass through the `Upgrade: websocket` and `Connection: Upgrade` headers
 - Set a long `proxy_read_timeout` (recommended `3600 s`)
-- Set `X-Real-IP` / `X-Forwarded-For` so client IPs in the Connections tab are accurate
+- Set `X-Real-IP` / `X-Forwarded-For`, and list the proxy's address in `trusted_proxies`, so client IPs in the Connections tab and the per-IP cap are accurate
 
 ## 4. Monitoring
 
 Two layers, used together:
 
-**In-process dashboard** (`/dashboard`) — for live operations. Per-node only, non-persistent. Use during incident response.
+**In-process dashboard** (`/dashboard`) — for live operations. In-memory only, reset on restart. Use during incident response.
 
 **Prometheus** (`/metrics`) — for retention and alerting. Scrape every 15 s:
 
@@ -59,7 +59,7 @@ scrape_configs:
   - job_name: pusher-server
     metrics_path: /metrics
     static_configs:
-      - targets: ['pusher-1:6001', 'pusher-2:6001', 'pusher-3:6001']
+      - targets: ['localhost:6001']   # scrape from the VPS itself; /metrics is not public
 ```
 
 The full metric reference and recommended alerting rules are in [Observability](/advanced/observability). At a minimum, alert on:
@@ -69,29 +69,53 @@ The full metric reference and recommended alerting rules are in [Observability](
 - `rate(pusher_auth_failures_total[1m]) > 10` — likely misconfigured client or attack
 - `pusher_connections_active` flat-lining at zero unexpectedly — the server is up but no one's connecting
 
-## 5. Load testing
+## 5. Load testing {#load-testing}
 
-Run the included k6 script against your environment:
+The repo ships a Rust load tester, `examples/bench.rs`; it needs nothing but Cargo. It opens N WebSocket subscribers spread over a number of channels, publishes signed REST events at a fixed rate, and reports delivery rate, loss and end-to-end latency (publish → received):
 
 ```bash
-# Baseline: 1 000 subscribers + 5 publishes/s
-APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
-  k6 run --duration 60s scripts/loadtest.js
-
-# Bigger: 10 000 subscribers + 20 publishes/s
-APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
-  k6 run -e SUBS=10000 -e PUB_RATE=20 --duration 120s scripts/loadtest.js
+ulimit -n 65536   # one file descriptor per socket, on both machines
+cargo run --release --example bench -- \
+  --url https://ws.example.com --app-id my-app --key my-app-key --secret "$MY_APP_SECRET" \
+  --subs 5000 --channels 10 --rate 200 --duration 30 --admin-key "$ADMIN_KEY"
 ```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--subs` | `1000` | WebSocket subscribers |
+| `--channels` | `10` | Public channels they are spread over |
+| `--rate` | `100` | Events published per second (total) |
+| `--duration` | `20` | Seconds of publishing |
+| `--payload` | `100` | Approximate event size in bytes |
+| `--connect-concurrency` | `200` | Sockets opened in parallel |
+| `--admin-key` | — | Also print the server's RSS / CPU / FDs at the end |
+
+Run it from a different machine than the server: on the same machine the client competes for CPU, and its latency numbers include its own work.
 
 What to look for:
 
-- `frame_latency_ms` `p(99) < 250` — broadcast fan-out delivery latency. The script asserts this as a threshold; k6 returns non-zero exit if it's exceeded.
-- `http_req_failed` `< 1%` — REST publish error rate.
-- The `Connections` tab in the dashboard climbing to your configured `SUBS` count, then plateauing.
-- The `Throughput` tab showing the publish rate.
-- `pusher_messages_dropped_total` should stay zero unless you intentionally chose `client_message_buffer` too low.
+- `0.000% lost`. Any loss means clients were disconnected as too slow (`pusher_slow_client_disconnects_total`) or connections failed.
+- End-to-end p99 latency at the rates you expect in production.
+- Server RSS ÷ connections, to size `max_total_connections` for your RAM.
 
-If you publish a load-tested headline number ("we ran 50 k subscribers on a 4-vCPU box at p99 < 100 ms") it goes in your README, not ours.
+For reference, on one laptop (Apple M4, 10 cores, 16 GB, macOS; server and bench on the same machine, so pessimistic). Ranges are across repeated runs:
+
+| Load | Delivered | Loss | Latency p50 | Latency p99 | Server RSS |
+|---|---|---|---|---|---|
+| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.4–0.9 ms | 2–3 ms ¹ | 27–31 MB |
+| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 21–24 ms | 80–280 ms | ~157 MB |
+| 10 000 subs, 1 channel, 50 events/s | 495 000 msg/s | 0% | 110–150 ms | 1.2–1.4 s | ~187 MB |
+
+¹ One run of five showed a 76 ms p99 from a stall on the laptop.
+
+A 10 000-subscriber channel means every event is 10 000 socket writes, so latency there is the time to reach the last subscriber. Profiling shows the server's time going almost entirely to the operating system's socket writes; the last row is this laptop's limit, not a target. Expect better on a Linux VPS with the bench running elsewhere.
+
+The older k6 script (`scripts/loadtest.js`) still works if you prefer k6:
+
+```bash
+APP_ID=my-app APP_KEY=my-app-key APP_SECRET=my-app-secret \
+  k6 run -e SUBS=10000 -e PUB_RATE=20 --duration 120s scripts/loadtest.js
+```
 
 ## 6. Graceful shutdown verification
 
@@ -145,5 +169,5 @@ If your compliance regime requires retained audit logs, the in-process recorder 
 ## After launch
 
 - Watch the dashboard's Errors tab during the first few hours of real traffic. New error categories show up quickly here that you wouldn't see in metrics aggregates.
-- Check `pusher_messages_dropped_total` daily for the first week. Sustained drops mean a client's `client_message_buffer` is too small or it's genuinely too slow — diagnose with the Connections tab.
+- Check `pusher_slow_client_disconnects_total` daily for the first week. A steady rate means some clients can't keep up with a channel's message rate: look at the `message_dropped` entries in the Errors tab (they name the channel), then publish less often, batch updates, or raise `channel_capacity`.
 - Run the load test again after every meaningful infrastructure change (kernel upgrade, instance class change, reverse-proxy change).

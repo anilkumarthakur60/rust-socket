@@ -163,11 +163,24 @@ sudo sysctl --system
 
 | Setting | Shipped value | Notes |
 |---|---|---|
-| `max_total_connections` | `50000` | Keep below the fd limit (1 048 576 here) and what RAM allows (~10 KB per idle socket). |
+| `max_total_connections` | `50000` | Keep below the fd limit (1 048 576 here) and what RAM allows: ~15 KB per connection, so 50 000 ≈ 750 MB. |
 | `max_connections_per_ip` | `100` | Stops one client from opening thousands of sockets. Raise it if many of your users share an IP (offices, mobile carrier NAT). `0` disables. |
 | `trusted_proxies` | `["172.30.0.2"]` | Caddy's fixed address on the compose network. Must match the proxy, or every client appears to share one IP. |
 | `admin.debug_console` | `false` | Turn on to publish / sign private subscribes from the dashboard. Leave off in production unless you need it. |
 | `auto_reload` | `true` | Watch `apps.d/` for changes. |
+
+## Load-test your VPS
+
+From another machine (your laptop is fine), point the bundled load tester at the deployment to see what this VPS handles:
+
+```bash
+ulimit -n 65536
+cargo run --release --example bench -- \
+  --url "https://$PUSHER_DOMAIN" --app-id my-app --key my-app-key --secret "$MY_APP_SECRET" \
+  --subs 2000 --channels 10 --rate 100 --duration 30 --admin-key "$ADMIN_KEY"
+```
+
+Raise `--subs` and `--rate` until loss rises above 0% or latency gets too high for you, then set `max_total_connections` comfortably below that point. Remember `max_connections_per_ip` (100 in the shipped config): the bench's sockets all come from one IP, so raise it temporarily for the test. See [load testing](../docs/guide/operations.md) for reading the results.
 
 ## Security notes
 

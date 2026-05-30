@@ -2,16 +2,39 @@
 
 ## Unreleased (next)
 
-### Changed
-- **Wire format:** `pusher:connection_established`, `pusher_internal:subscription_succeeded`, `member_added`, `member_removed` and `pusher:pong` now carry `data` as a JSON-encoded string, as the Pusher protocol specifies. Native mobile SDKs (Swift, Android, Flutter) expect this; pusher-js accepts both. Error events still carry an object.
-
-### Fixed
-- Per-IP connection counters are removed when they reach zero, so memory no longer grows with every distinct client IP.
-- `GET /version` reports `git_sha` and `build_time` (via `build.rs`; Docker builds take `--build-arg GIT_SHA=…`).
+### Breaking
+- **Channel names** must follow Pusher's rule: ASCII letters, digits and `_ - = @ , . ;` (plus the `#server-to-user-` prefix). Enforced on subscribe, REST publish and SSE; REST also applies `max_channel_name_length`. The docs always stated this rule; it is now enforced.
+- **Event names** starting with `pusher:` or `pusher_internal:` (or empty) are rejected on publish, so a publish can't spoof subscriptions or presence members.
+- **Slow clients are disconnected** with close code `4100` (SDKs reconnect with backoff) when they fall more than `channel_capacity` messages behind on a channel, instead of silently missing messages. `client_message_buffer` now only sizes the queue for the server's own replies.
+- **WebSocket frames** more than 16 KB over `max_event_payload_kb` are refused by the WebSocket layer (it used to accept up to 64 MB before the size check).
 
 ### Added
+- **Cache channels** (`cache-`, `private-cache-`, `private-encrypted-cache-`, `presence-cache-`): the last event is kept for 30 minutes and sent to new subscribers (WebSocket and SSE), or `pusher:cache_miss` plus a `cache_miss` webhook.
+- **User authentication**: `pusher:signin`, per-user `#server-to-user-{id}` channels (send to a user on every device), and `POST /apps/{id}/users/{user_id}/terminate_connections` (closes with `4009`). Signed-in users appear in the dashboard's connection lists.
+- **`info` on publish**: `/events` and `/batch_events` return `subscription_count` / `user_count` when asked, as in Pusher.
+- Client events on presence channels carry the sender's `user_id` (pusher-js `metadata.user_id`).
+- `examples/bench.rs`: load tester reporting delivery rate, loss and end-to-end latency; works against `wss://` deployments.
+- `pusher_slow_client_disconnects_total` metric; slow-client disconnects are logged as `message_dropped` errors (Errors tab, app health), naming the channel and the messages missed.
 - `scripts/deploy_smoke.py`: dependency-free end-to-end check of a live deployment.
 - CI `deploy` job: validates the compose file, Caddyfile, nginx site and systemd unit, then builds and starts the Compose + Caddy stack and runs the smoke test through HTTPS.
+
+### Performance
+- Each event is serialized once into a reference-counted frame and written to every subscriber without copying.
+- One writer task per socket reads its channel subscriptions directly (the relay task per subscription is gone) and batches ready frames into one flush.
+- Per-socket WebSocket buffers cut from 128 KB to 4 KB: memory per connection went from ~100 KB to ~15 KB (10 000 sockets: 1 092 MB → ~160 MB).
+- Measured on a laptop (server and bench together): 10 000 subscribers on one channel at ~100 000 deliveries/s, 0% loss, p50 ~22 ms; up to ~495 000 deliveries/s, 0% loss. See [load testing](/guide/operations#load-testing).
+
+### Changed
+- **Wire format:** `pusher:connection_established`, `pusher_internal:subscription_succeeded`, `member_added`, `member_removed` and `pusher:pong` now carry `data` as a JSON-encoded string, as the Pusher protocol specifies. Native mobile SDKs (Swift, Android, Flutter) expect this; pusher-js accepts both. Error events still carry an object.
+- Client events count toward `pusher_messages_published_total` (and the dashboard's throughput chart).
+- The server no longer answers a client's `pusher:pong` with another pong.
+
+### Fixed
+- A subscriber joining a channel just as its last subscriber left could stay attached to the removed channel and silently receive nothing (about 7% of such joins under churn in the new stress test).
+- The `message_dropped` error kind was never recorded, so the dashboard's dropped counts and app "degraded" status could not fire.
+- Per-IP connection counters are removed when they reach zero, so memory no longer grows with every distinct client IP.
+- `GET /version` reports `git_sha` and `build_time` (via `build.rs`; Docker builds take `--build-arg GIT_SHA=…`).
+- Docs: README config defaults (`channel_capacity` 128, `client_message_buffer` 32), the rate-limit metric name (`pusher_rate_limit_hits_total`), memory-per-connection figures, the `/apps/{id}/auth` description, and remaining multi-node wording.
 
 ## Previous release (single-instance focus)
 

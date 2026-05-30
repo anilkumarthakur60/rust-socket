@@ -40,7 +40,17 @@ await pusher.triggerBatch([
   { channel: 'ch-1', name: 'event-a', data: { value: 1 } },
   { channel: 'ch-2', name: 'event-b', data: { value: 2 } },
 ])
+
+// Ask for subscriber counts in the response
+const res = await pusher.trigger('presence-room', 'ping', {}, { info: 'subscription_count,user_count' })
+console.log(await res.json()) // { channels: { 'presence-room': { subscription_count: 3, user_count: 2 } } }
+
+// Users signed in with pusher.signin() (see User authentication)
+await pusher.sendToUser('42', 'notification', { text: 'Your order shipped' })
+await pusher.terminateUserConnections('42')
 ```
+
+Other official libraries expose the same operations under their own names; any library that can call the REST API works, since `sendToUser` is a publish to the `#server-to-user-{id}` channel. See [User authentication](/api/authentication#user-authentication).
 
 ## Python
 

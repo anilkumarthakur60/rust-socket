@@ -50,7 +50,7 @@ Four headline cards across the top — connections, channels, published, deliver
 
 Below that:
 
-**Error & Rate Metrics** — auth failures, rate-limit hits, connections rejected (per-app cap), messages dropped (slow consumers). Sustained non-zero rates here are usually misconfigured clients.
+**Error & Rate Metrics** — auth failures, rate-limit hits, connections rejected (per-app cap), messages dropped (missed by slow clients before they were disconnected with 4100). Sustained non-zero rates here are usually misconfigured clients.
 
 **Webhook Deliveries** — success / failed / success rate %. The progress bar shows long-term success ratio.
 
@@ -109,7 +109,7 @@ Classified log of the last 500 errors. Each row is timestamped and labelled with
 | `subscribe_failed`     | Bad subscribe data, name too long, presence full, or per-conn cap |
 | `webhook_failed`       | Webhook delivery exhausted all 3 retries |
 | `webhook_overflow`     | Webhook queue was full, job dropped |
-| `message_dropped`      | Slow consumer's mpsc was full |
+| `message_dropped`      | A slow client fell more than `channel_capacity` messages behind and was disconnected (4100); names the channel and the count missed |
 
 The breakdown row at the top shows kind counts across the retained window — sort of a mini-histogram. Filter dropdowns let you drill into one kind or one app at a time.
 
@@ -123,7 +123,8 @@ Paginated list of every live WebSocket. 50 rows per page, newest first.
 |---|---|
 | **Socket ID**  | Pusher-format socket id (`123456789.987654321`) |
 | **App**        | Which app this socket belongs to |
-| **IP**         | Client's remote address (captured via `ConnectInfo<SocketAddr>`) |
+| **IP**         | Client's address; behind a reverse proxy, taken from `X-Forwarded-For` / `X-Real-IP` when the proxy is listed in `trusted_proxies` |
+| **User**       | The user id the socket signed in as with `pusher:signin` (user authentication), or `—` |
 | **Age**        | Time since the upgrade succeeded |
 | **Subs**       | Current number of subscribed channels |
 | **Connected at** | Wall-clock connect time |
@@ -131,7 +132,7 @@ Paginated list of every live WebSocket. 50 rows per page, newest first.
 Combined with the Events tab, this answers questions like "is socket X still connected?" and "how many channels has client Y subscribed to?". Filter by app to narrow to a single tenant.
 
 ::: tip Memory footprint
-The connection registry holds ~150 bytes per socket (id + app + IP + atomics). At 1 M connections that's ~150 MB — significant but intentional, because operators expect "show me who's connected" to actually work. If you don't need this, the only place that uses it is the Connections tab; you can remove it locally or skip the tab.
+The connection registry holds a few hundred bytes per socket (id, app, IP, signed-in user, counters): around 25 MB per 100 000 connections, a small part of the ~15 KB each connection costs in total. It also backs `terminate_connections` for signed-in users, so it is always on.
 :::
 
 ## Applications

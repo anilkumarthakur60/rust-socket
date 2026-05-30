@@ -6,15 +6,15 @@
 - [Soketi](https://soketi.app/)
 - [Pusher Channels](https://pusher.com/channels) (hosted)
 
-It is written entirely in Rust on Tokio + Axum and ships as a single 4.9 MB stripped binary. The architecture is designed to handle **1 million concurrent WebSocket connections on a single node** — the design assumptions (1024-shard DashMap routing, atomic counters, lock-free channel registration, mimalloc) all support that target. Production users with that scale should still load-test on their own hardware before counting on it.
+It is written entirely in Rust on Tokio + Axum and ships as a single ~5 MB stripped binary that runs as **one instance** — no Redis, no database. Measured with the bundled load tester, it uses about **15 KB per connection** (10 000 subscribed sockets ≈ 160 MB) and fans out ~100 000 messages/s with 0% loss on a laptop. Larger figures, such as 1M connections in ~15 GB, are extrapolations: load-test your own hardware ([load testing](/guide/operations#load-testing)) before counting on them.
 
 ## What sets it apart
 
 | | pusher-server | Soketi (Node.js) | Laravel Reverb (PHP) |
 |---|:---:|:---:|:---:|
 | Language                       | Rust    | Node.js | PHP    |
-| Memory per idle connection     | ~10 KB  | ~25 KB  | ~50 KB |
-| Stripped binary size           | 4.9 MB  | n/a     | n/a    |
+| Memory per connection ¹        | ~15 KB  | ~25 KB  | ~50 KB |
+| Stripped binary size           | ~5 MB   | n/a     | n/a    |
 | Built-in admin dashboard       | ✅      | partial | ❌     |
 | In-browser Debug Console       | ✅      | ❌      | ❌     |
 | Pulse-style event tail         | ✅      | ❌      | ❌     |
@@ -22,8 +22,10 @@ It is written entirely in Rust on Tokio + Axum and ships as a single 4.9 MB stri
 | Hot-reload of tenants          | ✅      | partial | ❌     |
 | Prometheus metrics             | ✅      | ✅      | partial |
 | Structured JSON logs           | ✅      | partial | ❌     |
-| Zero-copy `Arc<str>` broadcast | ✅      | ❌      | ❌     |
+| Zero-copy broadcast (refcounted frames) | ✅ | ❌ | ❌ |
 | WebSocket-aware graceful shutdown | ✅   | ❌      | ❌     |
+
+¹ pusher-server's figure is measured with `examples/bench.rs`; the other columns are rough published figures, not measured here.
 
 ## Core concepts
 
@@ -52,17 +54,17 @@ Every WebSocket connection is an isolated **`ConnectionActor`**. It owns its sub
 REST API call
       │
       ▼
- ChannelManager.publish()           Arc<str> — one allocation, refcounted
+ ChannelManager.publish()           serialized once into a refcounted frame
       │
       ▼
  broadcast::Sender<ChannelMessage>  Tokio broadcast ring buffer per channel
-      │
-      ├── bridge task (socket A) ──► personal mpsc ─► writer ─► WS frame
-      ├── bridge task (socket B) ──► personal mpsc ─► writer ─► WS frame
-      └── bridge task (socket C) ──► personal mpsc ─► writer ─► WS frame
+      │                             (channel_capacity slots)
+      ├──► writer task (socket A) ─► WS frame
+      ├──► writer task (socket B) ─► WS frame
+      └──► writer task (socket C) ─► WS frame
 ```
 
-One bridge task per `(connection, channel)` pair. Bridges use `try_send` so a slow client never stalls fan-out — its messages are dropped and counted in `pusher_messages_dropped_total`.
+Each connection has one writer task that reads all of its channel subscriptions directly and writes frames without copying the payload, batching whatever is ready into one flush. Publishing never waits for slow clients. A client that falls more than `channel_capacity` messages behind on a channel is disconnected with code 4100 (SDKs reconnect with backoff); the messages it missed are counted in `pusher_messages_dropped_total`.
 
 ### Operational telemetry
 
@@ -77,26 +79,27 @@ src/
 ├── server.rs             Router + state assembly, sampler spawn
 ├── config.rs             Config loading (file / env / inline JSON, ${VAR} indirection)
 ├── crypto.rs             HMAC-SHA256 signing, constant-time verification
+├── client_ip.rs          Real client IP behind a trusted reverse proxy
 ├── error.rs              Typed AppError → HTTP responses
 ├── metrics.rs            Prometheus counters and gauges
 ├── rate_limiter.rs       Per-connection GCRA rate limiter (governor)
 │
 ├── protocol/
 │   ├── inbound.rs        ClientEvent, SubscribeData
-│   ├── outbound.rs       ServerEvent constructors + to_arc_str()
-│   └── types.rs          ChannelMessage, ChannelType, PresenceMember
+│   ├── outbound.rs       ServerEvent constructors + to_frame()
+│   └── types.rs          Frame, ChannelMessage, ChannelType, naming rules
 │
 ├── app/
 │   └── registry.rs       AppRegistry — dual-indexed DashMap, hot-reload
 │
 ├── channel/
-│   └── manager.rs        ChannelManager — 1024-shard, top_channels()
+│   └── manager.rs        ChannelManager — 1024-shard map, presence, cache channels
 │
 ├── connection/
 │   ├── actor.rs          ConnectionActor — per-connection state machine,
 │   │                     graceful shutdown, error recording
-│   ├── bridge.rs         spawn_bridge() — broadcast → mpsc fan-out
-│   └── tracker.rs        ConnectionTracker — atomic counts + global cap
+│   ├── writer.rs         Per-socket writer: broadcasts + own frames + close codes
+│   └── tracker.rs        ConnectionTracker — app / per-IP / global caps
 │
 ├── observability/        Pulse-style operational telemetry
 │   ├── recorder.rs       Recent-events / recent-errors ring buffers
@@ -113,9 +116,12 @@ src/
     ├── events.rs         POST /apps/{id}/events, /batch_events
     ├── channels.rs       GET /apps/{id}/channels[/{name}[/users]]
     ├── auth.rs           POST /apps/{id}/auth
+    ├── users.rs          POST /apps/{id}/users/{user_id}/terminate_connections
+    ├── signature.rs      Pusher REST signature verification
     ├── sse.rs            GET /sse/{key}/{channel} — SSE fallback
     ├── observability.rs  GET /health, /metrics, /stats
     ├── admin.rs          /dashboard/* — admin API (key-gated)
+    ├── debug_console.rs  Opt-in Debug Console sign / publish
     └── dashboard.html    Embedded dashboard (Alpine + Chart.js)
 ```
 
@@ -127,7 +133,7 @@ The 0.5.0 release went through:
 - An integration test (`tests/protocol.rs`) that boots the router, opens a real WebSocket, signs a real REST request, and asserts the broadcast round-trips
 - A live smoke test of every dashboard API endpoint
 - A multi-stage Dockerfile producing a 25 MB distroless image
-- A k6 load-test script (`scripts/loadtest.js`) you can run against your own hardware
+- A load tester (`examples/bench.rs`, plus the older k6 script `scripts/loadtest.js`) you can run against your own hardware
 - A GitHub Actions CI workflow that runs all of the above on every PR
 
 What's *not* covered: long-haul soak testing, audit-grade security review, and SDK compatibility against every published `pusher-js` version (the integration test covers the wire protocol; specific SDK quirks are spot-checked manually). See [the production checklist](/guide/operations) before going live.

@@ -104,9 +104,9 @@ Each entry in the `apps` array represents an isolated application.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `channel_capacity` | number | `128` | Broadcast ring-buffer depth per channel. Lower = less memory, higher drop rate for slow consumers |
-| `client_message_buffer` | number | `32` | Outbound mpsc queue depth per connection. Slow clients whose buffer fills have messages dropped (never stalled) |
-| `activity_timeout_secs` | number | `120` | Seconds of silence before the server sends `pusher:ping`. Connection is closed after `2 × activity_timeout_secs` with no activity |
+| `channel_capacity` | number | `128` | How many messages a client may fall behind on one channel. Past that it is disconnected with code 4100 (SDKs reconnect with backoff) instead of silently missing messages. Raise it for bursty channels or slow networks; slots hold references to shared payloads, so it costs little memory |
+| `client_message_buffer` | number | `32` | Queue for the server's own replies to one connection (subscription results, errors, pongs, cached events). Channel messages don't go through it |
+| `activity_timeout_secs` | number | `120` | Told to clients in `connection_established` as the silence after which they should ping. A connection that sends nothing for `2 × activity_timeout_secs` is closed. The server itself pings every 60 s |
 
 ### Protocol limits
 
@@ -156,13 +156,12 @@ When no config file is present, the server reads individual environment variable
 | `CONFIG_PATH` | Path to a JSON config file |
 | `RUST_LOG` | Log filter (e.g. `info`, `pusher_server=debug`) |
 
-## Tuning for 1 million connections
+## Tuning for large connection counts
 
 ```json
 {
   "worker_threads": 16,
-  "channel_capacity": 128,
-  "client_message_buffer": 32,
+  "max_total_connections": 500000,
   "max_subscriptions_per_connection": 50,
   "activity_timeout_secs": 120
 }
@@ -180,4 +179,4 @@ sysctl -w net.ipv4.tcp_max_syn_backlog=65535
 sysctl -w net.ipv4.ip_local_port_range="1024 65535"
 ```
 
-**Memory estimate:** ~2 KB per idle connection. 1M connections ≈ 2 GB RAM for connection state, plus channel ring buffers.
+**Memory estimate:** about **15 KB per connection** in the server process, measured with `examples/bench.rs` (10,000 sockets, each subscribed to a channel: ~160 MB RSS). Extrapolated, 100,000 connections need ~1.5 GB and 1M ~15 GB, plus kernel socket buffers; the 1M figure is an extrapolation, not a tested result. Load-test your own hardware before relying on it: see [load testing](/guide/operations#load-testing).
