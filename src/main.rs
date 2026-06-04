@@ -1,4 +1,5 @@
 use config::{Config, LogFormat};
+use axum::serve::ListenerExt;
 use pusher_server::{app::AppRegistry, config, server};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -156,7 +157,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
     }
 
     let addr = config.addr();
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // TCP_NODELAY on every accepted socket: realtime frames are small, and
+    // with Nagle's algorithm on, a frame can wait for the previous one's ACK
+    // (up to the client's delayed-ACK timer, typically 40 ms or more).
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await?
+        .tap_io(|tcp| {
+            if let Err(e) = tcp.set_nodelay(true) {
+                tracing::debug!("could not set TCP_NODELAY: {e}");
+            }
+        });
     info!("Listening on {addr}");
 
     // `into_make_service_with_connect_info::<SocketAddr>()` is what makes
