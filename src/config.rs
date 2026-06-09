@@ -49,25 +49,26 @@ pub struct Config {
     pub worker_threads: Option<usize>,
 
     // ── Memory tuning ─────────────────────────────────────────────────────────
-    /// broadcast ring-buffer capacity per channel.
-    /// Lower = less memory, higher drop rate on slow consumers.
-    /// 128 is a good balance for 1M-connection deployments.
+    /// Messages a channel buffers for its subscribers. A client that falls
+    /// further behind than this on a channel is disconnected with 4100
+    /// (SDKs reconnect with backoff). Slots hold references to shared
+    /// payloads, so raising it costs little memory. 1..=65536.
     #[serde(default = "default_channel_capacity")]
     pub channel_capacity: usize,
 
-    /// Bounded outbound mpsc buffer per WebSocket connection (messages).
-    /// Slow clients that fill this buffer get messages dropped (not stalled).
-    /// Keep low (≤32) to bound per-connection heap to ~6 KB.
+    /// Per-connection queue for the server's own replies (subscription
+    /// results, errors, pongs, cached events). Channel messages don't use it.
     #[serde(default = "default_client_buffer")]
     pub client_message_buffer: usize,
 
     // ── Connection lifecycle ──────────────────────────────────────────────────
-    /// Seconds of total silence before we send a pusher:ping.
+    /// Sent to clients in `connection_established` as their ping interval.
+    /// A connection silent for twice this long is closed; the server itself
+    /// pings every 60 s.
     #[serde(default = "default_activity_timeout")]
     pub activity_timeout_secs: u64,
 
     /// Max channels a single connection may subscribe to.
-    /// Prevents a single client from creating thousands of bridge tasks.
     #[serde(default = "default_max_subs_per_conn")]
     pub max_subscriptions_per_connection: usize,
 
@@ -220,6 +221,33 @@ impl AppConfig {
     }
 }
 
+/// Webhook event types the server can fire.
+pub const WEBHOOK_EVENT_TYPES: [&str; 6] = [
+    "channel_occupied",
+    "channel_vacated",
+    "member_added",
+    "member_removed",
+    "client_event",
+    "cache_miss",
+];
+
+const MAX_ID_LEN: usize = 128;
+
+/// App ids and keys: URL-path safe (RFC 3986 unreserved characters).
+fn is_url_safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_ID_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+}
+
+fn check_rate_limit(rl: &RateLimitConfig, field: &str) -> Result<()> {
+    if rl.enabled && rl.max_messages_per_second == 0 {
+        anyhow::bail!("{field}.max_messages_per_second must be at least 1 when enabled");
+    }
+    Ok(())
+}
+
 /// Minimal `*`-glob matcher. No `?`, no character classes, no escape — just
 /// substring matching split on `*`. Sufficient for channel-name patterns and
 /// avoids pulling in `glob` for one expression.
@@ -228,11 +256,12 @@ fn glob_match(pattern: &str, s: &str) -> bool {
     if parts.len() == 1 {
         return pattern == s;
     }
-    if !s.starts_with(parts[0]) {
+    let last = parts[parts.len() - 1];
+    // Prefix and suffix must not overlap: "a*a" can't match "a".
+    if s.len() < parts[0].len() + last.len() {
         return false;
     }
-    let last = parts[parts.len() - 1];
-    if !s.ends_with(last) {
+    if !s.starts_with(parts[0]) || !s.ends_with(last) {
         return false;
     }
     // The middle parts must appear in order inside the remaining slice.
@@ -276,6 +305,10 @@ mod glob_tests {
     #[test]
     fn star_only() {
         assert!(glob_match("*", "anything"));
+        // Prefix and suffix may not share characters.
+        assert!(!glob_match("private-a*a", "private-a"));
+        assert!(glob_match("private-a*a", "private-aa"));
+        assert!(!glob_match("ab*ba", "aba"));
         assert!(glob_match("*", ""));
     }
 }
@@ -504,6 +537,7 @@ impl Config {
     /// keys (would silently route the wrong tenant), empty required strings.
     fn validate(&self) -> Result<()> {
         crate::client_ip::TrustedProxies::parse(&self.trusted_proxies)?;
+        self.validate_limits()?;
         if self.admin.enabled && self.admin.key.as_deref().is_none_or(str::is_empty) {
             anyhow::bail!(
                 "admin dashboard is enabled but admin.key is unset — set admin.key \
@@ -522,6 +556,51 @@ impl Config {
             if app.secret.is_empty() {
                 anyhow::bail!("app `{}` has empty secret", app.id);
             }
+            // id and key are URL path segments (`/apps/{id}/…`, `/app/{key}`)
+            // and part of every signed string.
+            for (field, v) in [("id", &app.id), ("key", &app.key)] {
+                if !is_url_safe_id(v) {
+                    anyhow::bail!(
+                        "app {field} `{v}` may only contain ASCII letters, digits and `._~-` \
+                         (max {MAX_ID_LEN} characters)"
+                    );
+                }
+            }
+            if app.viewer_key.as_deref() == Some("") {
+                anyhow::bail!(
+                    "app `{}` has an empty viewer_key; remove it or set a value",
+                    app.id
+                );
+            }
+            if let Some(rl) = &app.rate_limit {
+                check_rate_limit(rl, &format!("apps[{}].rate_limit", app.id))?;
+            }
+            if app.channel_allow.iter().any(|p| p.is_empty()) {
+                anyhow::bail!("app `{}` has an empty pattern in channel_allow", app.id);
+            }
+            for wh in &app.webhooks {
+                let url = reqwest::Url::parse(&wh.url).map_err(|e| {
+                    anyhow::anyhow!("app `{}` webhook url `{}` is invalid: {e}", app.id, wh.url)
+                })?;
+                if !matches!(url.scheme(), "http" | "https") {
+                    anyhow::bail!("app `{}` webhook url `{}` must be http(s)", app.id, wh.url);
+                }
+                if wh.event_types.is_empty() {
+                    anyhow::bail!("app `{}` webhook `{}` has no event_types", app.id, wh.url);
+                }
+                if let Some(bad) = wh
+                    .event_types
+                    .iter()
+                    .find(|t| !WEBHOOK_EVENT_TYPES.contains(&t.as_str()))
+                {
+                    anyhow::bail!(
+                        "app `{}` webhook `{}`: unknown event type `{bad}` (known: {})",
+                        app.id,
+                        wh.url,
+                        WEBHOOK_EVENT_TYPES.join(", ")
+                    );
+                }
+            }
             if !ids.insert(app.id.as_str()) {
                 anyhow::bail!("duplicate app id `{}`", app.id);
             }
@@ -533,6 +612,73 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Numeric settings must be positive (zero would crash: tokio panics on
+    /// zero-capacity channels and release builds abort on panic; or hang
+    /// webhooks; or close every connection) and below sane maximums (some
+    /// are preallocated per channel or multiplied without overflow checks).
+    fn validate_limits(&self) -> Result<()> {
+        let limits: [(&str, u64, u64); 12] = [
+            ("channel_capacity", self.channel_capacity as u64, 65_536),
+            (
+                "client_message_buffer",
+                self.client_message_buffer as u64,
+                65_536,
+            ),
+            ("activity_timeout_secs", self.activity_timeout_secs, 86_400),
+            (
+                "max_subscriptions_per_connection",
+                self.max_subscriptions_per_connection as u64,
+                100_000,
+            ),
+            (
+                "max_channel_name_length",
+                self.max_channel_name_length as u64,
+                1_024,
+            ),
+            (
+                "max_event_channels_at_once",
+                self.max_event_channels_at_once as u64,
+                10_000,
+            ),
+            (
+                "max_event_name_length",
+                self.max_event_name_length as u64,
+                1_024,
+            ),
+            (
+                "max_event_payload_kb",
+                self.max_event_payload_kb as u64,
+                10_240,
+            ),
+            (
+                "webhook_queue_depth",
+                self.webhook_queue_depth as u64,
+                1_000_000,
+            ),
+            (
+                "webhook_concurrency",
+                self.webhook_concurrency as u64,
+                1_024,
+            ),
+            (
+                "shutdown_grace_period_secs",
+                self.shutdown_grace_period_secs.max(1),
+                3_600,
+            ),
+            (
+                "worker_threads",
+                self.worker_threads.map_or(1, |n| n as u64),
+                1_024,
+            ),
+        ];
+        for (name, value, max) in limits {
+            if value == 0 || value > max {
+                anyhow::bail!("{name} must be between 1 and {max} (got {value})");
+            }
+        }
+        check_rate_limit(&self.rate_limit, "rate_limit")
     }
 
     fn from_env_fallback() -> Self {
@@ -676,5 +822,95 @@ fn redact(v: &mut Value, key_path: &[&str]) {
                 *val = Value::String("***".to_string());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    fn config(json: &str) -> Config {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn with_app(app: &str) -> String {
+        format!(r#"{{ "admin": {{ "enabled": false }}, "apps": [{app}] }}"#)
+    }
+
+    const APP: &str = r#"{ "id": "app-1", "key": "key-1", "secret": "s", "name": "n" }"#;
+
+    #[test]
+    fn defaults_are_valid() {
+        config(&with_app(APP)).validate().unwrap();
+    }
+
+    #[test]
+    fn zero_or_huge_limits_are_rejected() {
+        for field in [
+            r#""channel_capacity": 0"#,
+            r#""client_message_buffer": 0"#,
+            r#""activity_timeout_secs": 0"#,
+            r#""webhook_queue_depth": 0"#,
+            r#""webhook_concurrency": 0"#,
+            r#""max_event_payload_kb": 0"#,
+            r#""worker_threads": 0"#,
+            r#""channel_capacity": 10000000"#,
+            r#""rate_limit": { "enabled": true, "max_messages_per_second": 0 }"#,
+        ] {
+            let json = format!(r#"{{ "admin": {{ "enabled": false }}, {field} }}"#);
+            let err = config(&json).validate().unwrap_err().to_string();
+            assert!(!err.is_empty(), "{field} should be rejected");
+        }
+        // Zero grace period is a valid choice (exit immediately).
+        config(r#"{ "admin": { "enabled": false }, "shutdown_grace_period_secs": 0 }"#)
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn app_ids_and_keys_must_be_url_safe() {
+        for app in [
+            r#"{ "id": "a/b", "key": "k", "secret": "s", "name": "n" }"#,
+            r#"{ "id": "a b", "key": "k", "secret": "s", "name": "n" }"#,
+            r#"{ "id": "a", "key": "k?x", "secret": "s", "name": "n" }"#,
+        ] {
+            assert!(config(&with_app(app)).validate().is_err(), "{app}");
+        }
+    }
+
+    #[test]
+    fn webhooks_are_validated() {
+        let hook = |url: &str, types: &str| {
+            format!(
+                r#"{{ "id": "a", "key": "k", "secret": "s", "name": "n",
+                      "webhooks": [{{ "url": "{url}", "event_types": {types} }}] }}"#
+            )
+        };
+        assert!(
+            config(&with_app(&hook("not a url", r#"["channel_occupied"]"#)))
+                .validate()
+                .is_err()
+        );
+        assert!(config(&with_app(&hook(
+            "ftp://x.example",
+            r#"["channel_occupied"]"#
+        )))
+        .validate()
+        .is_err());
+        assert!(config(&with_app(&hook(
+            "https://x.example/h",
+            r#"["channel_ocupied"]"#
+        )))
+        .validate()
+        .is_err());
+        assert!(config(&with_app(&hook("https://x.example/h", "[]")))
+            .validate()
+            .is_err());
+        config(&with_app(&hook(
+            "https://x.example/h",
+            r#"["channel_occupied", "cache_miss"]"#,
+        )))
+        .validate()
+        .unwrap();
     }
 }
