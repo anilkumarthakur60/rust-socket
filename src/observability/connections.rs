@@ -95,30 +95,80 @@ impl ConnectionRegistry {
             .collect()
     }
 
-    /// Paginated view, optionally filtered by app. Output is newest-first
-    /// (most recently connected at the top — usually what you want).
+    /// Paginated view, optionally filtered by app, newest first.
+    ///
+    /// Sorts cheap `Arc` handles and only builds display rows for the
+    /// requested page, so a poll costs O(n) pointer copies plus a partial
+    /// selection instead of allocating a view of every connection.
     pub fn list(&self, app_id: Option<&str>, limit: usize, offset: usize) -> Vec<ConnectionView> {
-        let now_ms = Utc::now().timestamp_millis();
-        let mut rows: Vec<ConnectionView> = self
+        let mut entries: Vec<Arc<ConnectionEntry>> = self
             .inner
             .iter()
-            .filter(|r| match app_id {
-                Some(id) => r.app_id == id,
-                None => true,
-            })
-            .map(|r| ConnectionView {
-                socket_id: r.socket_id.as_ref().to_string(),
-                app_id: r.app_id.clone(),
-                remote_ip: r.remote_ip.map(|ip| ip.to_string()),
-                connected_at_ms: r.connected_at_ms,
-                user_id: r.user_id(),
-                age_secs: ((now_ms - r.connected_at_ms) / 1000).max(0),
-                subscription_count: r.subscription_count.load(Ordering::Relaxed),
-            })
+            .filter(|r| app_id.is_none_or(|id| r.app_id == id))
+            .map(|r| r.value().clone())
             .collect();
 
-        // Newest first.
-        rows.sort_by_key(|r| std::cmp::Reverse(r.connected_at_ms));
-        rows.into_iter().skip(offset).take(limit).collect()
+        let newest_first = |a: &Arc<ConnectionEntry>, b: &Arc<ConnectionEntry>| {
+            b.connected_at_ms.cmp(&a.connected_at_ms)
+        };
+        let wanted = offset.saturating_add(limit);
+        if wanted < entries.len() {
+            // Keep only the newest `wanted`, unordered, then sort just those.
+            entries.select_nth_unstable_by(wanted, newest_first);
+            entries.truncate(wanted);
+        }
+        entries.sort_unstable_by(newest_first);
+
+        let now_ms = Utc::now().timestamp_millis();
+        entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|e| ConnectionView {
+                socket_id: e.socket_id.as_ref().to_string(),
+                app_id: e.app_id.clone(),
+                remote_ip: e.remote_ip.map(|ip| ip.to_string()),
+                connected_at_ms: e.connected_at_ms,
+                user_id: e.user_id(),
+                age_secs: ((now_ms - e.connected_at_ms) / 1000).max(0),
+                subscription_count: e.subscription_count.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, app: &str, at: i64) -> ConnectionEntry {
+        ConnectionEntry {
+            socket_id: Arc::from(id),
+            app_id: app.to_string(),
+            remote_ip: None,
+            connected_at_ms: at,
+            subscription_count: AtomicUsize::new(0),
+            user_id: Mutex::new(None),
+            close: watch::channel(None).0,
+        }
+    }
+
+    #[test]
+    fn list_pages_newest_first() {
+        let reg = ConnectionRegistry::new();
+        for (i, at) in [30, 10, 50, 20, 40].into_iter().enumerate() {
+            reg.insert(entry(&format!("s{i}"), "a", at));
+        }
+        reg.insert(entry("other", "b", 60));
+        let ids = |rows: Vec<ConnectionView>| {
+            rows.into_iter()
+                .map(|r| r.connected_at_ms)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(reg.list(Some("a"), 2, 0)), vec![50, 40]);
+        assert_eq!(ids(reg.list(Some("a"), 2, 2)), vec![30, 20]);
+        assert_eq!(ids(reg.list(Some("a"), 10, 4)), vec![10]);
+        assert_eq!(ids(reg.list(None, 2, 0)), vec![60, 50]);
+        assert!(reg.list(Some("a"), 5, 99).is_empty());
     }
 }

@@ -181,3 +181,39 @@ async fn signin_with_invalid_user_id_is_rejected() {
     let err = next_event(&mut ws, "pusher:error").await;
     assert_eq!(err["data"]["code"], 4009);
 }
+
+#[tokio::test]
+async fn concurrent_first_subscribers_fire_exactly_one_occupied() {
+    let (hook_url, mut hooks) = webhook_sink().await;
+    let mut app = test_app();
+    app.webhooks = vec![WebhookConfig {
+        url: hook_url,
+        event_types: vec!["channel_occupied".into()],
+        secret: None,
+    }];
+    let addr = start_with(app, "").await;
+
+    let mut sockets = Vec::new();
+    for _ in 0..20 {
+        sockets.push(connect(addr).await);
+    }
+    // Fire all subscribes at once.
+    let subs = sockets.iter_mut().map(|(ws, _)| {
+        send(
+            ws,
+            json!({ "event": "pusher:subscribe", "data": { "channel": "busy" } }),
+        )
+    });
+    futures_util::future::join_all(subs).await;
+    for (ws, _) in sockets.iter_mut() {
+        next_event(ws, "pusher_internal:subscription_succeeded").await;
+    }
+
+    let mut occupied = 0;
+    while let Ok(Some(e)) = timeout(Duration::from_millis(500), hooks.recv()).await {
+        if e["name"] == "channel_occupied" {
+            occupied += 1;
+        }
+    }
+    assert_eq!(occupied, 1);
+}

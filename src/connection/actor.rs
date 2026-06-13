@@ -581,7 +581,7 @@ impl ConnectionActor {
                 .subscriber_count
                 > 0;
             if !already_live {
-                let current = self.channel_manager.app_channels(&self.app.id).len();
+                let current = self.channel_manager.app_channel_count(&self.app.id);
                 if current >= self.app.max_channels {
                     self.recorder.record_error(
                         ErrorKind::SubscribeFailed,
@@ -691,16 +691,14 @@ impl ConnectionActor {
         }
 
         // ── Subscribe ────────────────────────────────────────────────
-        let (broadcast_rx, member_added) = self.channel_manager.subscribe(
+        let sub = self.channel_manager.subscribe(
             &self.app.id,
             &channel,
             &self.socket_id,
             presence_member,
         );
 
-        let _ = self
-            .sub_tx
-            .send(SubCmd::Subscribe(channel.clone(), broadcast_rx));
+        let _ = self.sub_tx.send(SubCmd::Subscribe(channel.clone(), sub.rx));
         self.subscribed.insert(channel.clone());
         self.entry
             .subscription_count
@@ -758,12 +756,11 @@ impl ConnectionActor {
             }
         }
 
-        // ── channel_occupied webhook (first subscriber only) ──────────────────
-        let info = self.channel_manager.channel_info(&self.app.id, &channel);
-        if info.subscriber_count == 1 {
+        // ── channel_occupied webhook (exactly one subscriber sees `occupied`) ─
+        if sub.occupied {
             self.fire_lifecycle_webhook("channel_occupied", &channel);
         }
-        if let Some(user_id) = member_added {
+        if let Some(user_id) = sub.member_added {
             self.fire_webhook(WebhookEvent {
                 user_id: Some(user_id),
                 ..WebhookEvent::new("member_added", &channel)

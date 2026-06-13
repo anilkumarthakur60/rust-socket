@@ -52,6 +52,9 @@ pub struct ChannelManager {
     capacity: usize,
     /// Last event per cache channel, kept even while nobody is subscribed.
     cache: Arc<DashMap<String, (Frame, Instant)>>,
+    /// Live channels per app, so counting them doesn't scan every channel.
+    /// Updated after the channel map's entry lock is released.
+    app_counts: Arc<DashMap<String, AtomicUsize>>,
 }
 
 impl ChannelManager {
@@ -60,6 +63,7 @@ impl ChannelManager {
             channels: Arc::new(DashMap::with_shard_amount(1024)),
             capacity,
             cache: Arc::new(DashMap::new()),
+            app_counts: Arc::new(DashMap::new()),
         }
     }
 
@@ -74,16 +78,27 @@ impl ChannelManager {
     /// The count is taken while holding the map entry's lock: `unsubscribe`
     /// only removes a channel whose count is zero *under that same lock*, so
     /// a joiner can never end up attached to a channel that is being removed.
-    fn get_or_create_counted(&self, app_id: &str, channel: &str) -> Arc<Channel> {
-        let entry = self
-            .channels
-            .entry(Self::key(app_id, channel))
-            .or_insert_with(|| {
-                metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).inc();
-                Arc::new(Channel::new(self.capacity))
-            });
-        entry.subscriber_count.fetch_add(1, Ordering::AcqRel);
-        entry.clone()
+    fn get_or_create_counted(&self, app_id: &str, channel: &str) -> (Arc<Channel>, bool) {
+        let mut created = false;
+        let ch = {
+            let entry = self
+                .channels
+                .entry(Self::key(app_id, channel))
+                .or_insert_with(|| {
+                    created = true;
+                    Arc::new(Channel::new(self.capacity))
+                });
+            entry.subscriber_count.fetch_add(1, Ordering::AcqRel);
+            entry.clone()
+        };
+        if created {
+            metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).inc();
+            self.app_counts
+                .entry(app_id.to_string())
+                .or_insert_with(|| AtomicUsize::new(0))
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        (ch, created)
     }
 
     pub fn get(&self, app_id: &str, channel: &str) -> Option<Arc<Channel>> {
@@ -94,17 +109,15 @@ impl ChannelManager {
 
     // ── Subscribe ─────────────────────────────────────────────────────────────
 
-    /// Subscribe a socket. Returns the receiver and, for presence channels,
-    /// the `user_id` if this is that user's first socket in the channel
-    /// (Pusher only announces `member_added` once per user, not per tab).
+    /// Subscribe a socket. See [`Subscribed`] for what it reports.
     pub fn subscribe(
         &self,
         app_id: &str,
         channel: &str,
         socket_id: &str,
         presence_member: Option<PresenceMember>,
-    ) -> (broadcast::Receiver<ChannelMessage>, Option<String>) {
-        let ch = self.get_or_create_counted(app_id, channel);
+    ) -> Subscribed {
+        let (ch, occupied) = self.get_or_create_counted(app_id, channel);
 
         let mut member_added = None;
         if let Some(member) = presence_member {
@@ -121,7 +134,11 @@ impl ChannelManager {
         }
 
         debug!("subscribed socket={socket_id} channel={app_id}/{channel}");
-        (ch.tx.subscribe(), member_added)
+        Subscribed {
+            rx: ch.tx.subscribe(),
+            member_added,
+            occupied,
+        }
     }
 
     // ── Unsubscribe ───────────────────────────────────────────────────────────
@@ -169,6 +186,9 @@ impl ChannelManager {
                 .is_some();
         if vacant {
             metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).dec();
+            if let Some(n) = self.app_counts.get(app_id) {
+                let _ = n.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
+            }
         }
 
         Unsubscribed {
@@ -271,6 +291,14 @@ impl ChannelManager {
         }
     }
 
+    /// Number of live channels of `app_id`, without scanning.
+    pub fn app_channel_count(&self, app_id: &str) -> usize {
+        self.app_counts
+            .get(app_id)
+            .map(|n| n.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
     pub fn app_channels(&self, app_id: &str) -> Vec<String> {
         let prefix = format!("{app_id}\x00");
         self.channels
@@ -336,6 +364,17 @@ pub struct ChannelStats {
     pub messages_published: u64,
 }
 
+/// Result of `ChannelManager::subscribe`.
+pub struct Subscribed {
+    pub rx: broadcast::Receiver<ChannelMessage>,
+    /// Presence user whose first socket just joined (Pusher announces
+    /// `member_added` once per user, not per tab).
+    pub member_added: Option<String>,
+    /// This subscribe created the channel (0 → 1 subscribers), decided under
+    /// the entry lock, so exactly one subscriber fires `channel_occupied`.
+    pub occupied: bool,
+}
+
 /// Result of `ChannelManager::unsubscribe`.
 #[derive(Debug)]
 pub struct Unsubscribed {
@@ -365,9 +404,14 @@ mod tests {
     #[test]
     fn last_unsubscribe_vacates_channel() {
         let cm = ChannelManager::new(16);
-        let (_rx, _) = cm.subscribe("app", "news", "a", None);
+        let sub = cm.subscribe("app", "news", "a", None);
+        assert!(sub.occupied);
+        assert!(!cm.subscribe("app", "news", "b", None).occupied);
+        assert_eq!(cm.app_channel_count("app"), 1);
+        cm.unsubscribe("app", "news", "b");
         let out = cm.unsubscribe("app", "news", "a");
         assert!(out.vacant);
+        assert_eq!(cm.app_channel_count("app"), 0);
         assert!(cm.get("app", "news").is_none());
         // A second unsubscribe of the same socket must not underflow.
         assert!(!cm.unsubscribe("app", "news", "a").vacant);
@@ -385,14 +429,14 @@ mod tests {
         let orphaned = std::thread::scope(|s| {
             s.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    let _rx = cm.subscribe("app", "race", "a", None);
+                    let _sub = cm.subscribe("app", "race", "a", None);
                     cm.unsubscribe("app", "race", "a");
                 }
             });
             let checker = s.spawn(|| {
                 let mut orphaned = 0;
                 for _ in 0..200_000 {
-                    let (mut rx, _) = cm.subscribe("app", "race", "b", None);
+                    let mut rx = cm.subscribe("app", "race", "b", None).rx;
                     cm.publish("app", "race", frame("ping"));
                     if rx.try_recv().is_err() {
                         orphaned += 1;

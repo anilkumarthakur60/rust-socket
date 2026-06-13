@@ -285,7 +285,7 @@ pub async fn list_apps(State(state): State<Arc<AppState>>) -> Json<Value> {
         .into_iter()
         .map(|app| AppSummary {
             connections: state.connections.count(&app.id),
-            channels: state.channels.app_channels(&app.id).len(),
+            channels: state.channels.app_channel_count(&app.id),
             id: app.id,
             name: app.name,
             key: app.key,
@@ -328,7 +328,7 @@ pub async fn app_detail(
         "enable_client_messages": app.enable_client_messages,
         "max_connections":        app.max_connections,
         "connections":            state.connections.count(&app.id),
-        "channels":               state.channels.app_channels(&app.id).len(),
+        "channels":               state.channels.app_channel_count(&app.id),
         "webhooks":               app.webhooks.len(),
         "viewer_key_set":         app.viewer_key.is_some(),
         "config":                 config,
@@ -558,7 +558,7 @@ pub async fn app_health(
         "auth_failures":     auth_failures,
         "rate_limit_hits":   rate_limit_hits,
         "messages_dropped":  dropped,
-        "channels":          state.channels.app_channels(&app_id).len(),
+        "channels":          state.channels.app_channel_count(&app_id),
     }))
     .into_response()
 }
@@ -809,7 +809,7 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
         .into_iter()
         .map(|app| AppSnap {
             connections: state.connections.count(&app.id),
-            channels: state.channels.app_channels(&app.id).len(),
+            channels: state.channels.app_channel_count(&app.id),
             enabled: app.enabled,
             id: app.id,
         })

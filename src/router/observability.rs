@@ -71,7 +71,7 @@ pub async fn stats_handler(State(state): State<Arc<AppState>>) -> Json<StatsResp
         .into_iter()
         .map(|app| AppStats {
             app_id: app.id.clone(),
-            channels: state.channels.app_channels(&app.id).len(),
+            channels: state.channels.app_channel_count(&app.id),
             connections: state.connections.count(&app.id),
         })
         .collect();

@@ -1,2 +1,2 @@
 mod manager;
-pub use manager::{ChannelManager, TopBy, Unsubscribed};
+pub use manager::{ChannelManager, Subscribed, TopBy, Unsubscribed};

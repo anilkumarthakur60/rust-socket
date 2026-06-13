@@ -98,9 +98,10 @@ pub async fn sse_handler(
         format!("sse-{}.{}", rng.gen::<u32>(), rng.gen::<u32>())
     };
 
-    let (rx, _) = state
+    let rx = state
         .channels
-        .subscribe(&app.id, &channel_name, &socket_id, None);
+        .subscribe(&app.id, &channel_name, &socket_id, None)
+        .rx;
 
     let guard = SseCleanup {
         connections: state.connections.clone(),
