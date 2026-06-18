@@ -1,4 +1,5 @@
 use crate::{
+    config::AppConfig,
     crypto::hmac_sha256,
     metrics,
     observability::{ErrorKind, Recorder},
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{sleep, Duration};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -54,6 +55,56 @@ pub struct WebhookJob {
     /// because lifecycle webhooks (channel_occupied / channel_vacated) are
     /// sometimes fired before we can plumb the app id through.
     pub app_id: Option<String>,
+    /// When the event happened (ms since epoch). Sent as `time_ms` so
+    /// receivers can order webhooks even if delivery was queued or retried.
+    pub time_ms: i64,
+}
+
+/// Queue `event` for every webhook of `app` that subscribes to its name.
+///
+/// Never blocks: if the queue is full the job is dropped and counted
+/// (metric + the dashboard's Errors tab). No per-job log line, so a
+/// saturated queue can't flood the logs.
+pub fn dispatch(
+    app: &AppConfig,
+    tx: &mpsc::Sender<WebhookJob>,
+    recorder: &Recorder,
+    event: WebhookEvent,
+    socket_id: Option<&str>,
+) {
+    let time_ms = Utc::now().timestamp_millis();
+    for hook in app
+        .webhooks
+        .iter()
+        .filter(|h| h.event_types.contains(&event.name))
+    {
+        // Per-hook signing secret wins; otherwise the app secret (Pusher
+        // default), so a receiver's key can rotate without the app's.
+        let job = WebhookJob {
+            url: hook.url.clone(),
+            app_key: app.key.clone(),
+            app_secret: hook.secret.clone().unwrap_or_else(|| app.secret.clone()),
+            events: vec![event.clone()],
+            app_id: Some(app.id.clone()),
+            time_ms,
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(job) {
+            metrics::WEBHOOK_QUEUE_OVERFLOWS
+                .with_label_values(&[&app.id])
+                .inc();
+            recorder.record_error(
+                ErrorKind::WebhookOverflow,
+                &app.id,
+                format!("queue full, dropped {}", event.name),
+                Some(&event.channel),
+                socket_id,
+            );
+            debug!(
+                "webhook queue full, dropped {} for {}/{}",
+                event.name, app.id, event.channel
+            );
+        }
+    }
 }
 
 // ── Worker ────────────────────────────────────────────────────────────────────
@@ -132,7 +183,7 @@ struct Payload<'a> {
 
 async fn deliver(client: &Client, job: WebhookJob) -> Result<()> {
     let body = serde_json::to_string(&Payload {
-        time_ms: Utc::now().timestamp_millis(),
+        time_ms: job.time_ms,
         events: &job.events,
     })?;
     let sig = hmac_sha256(&job.app_secret, &body);

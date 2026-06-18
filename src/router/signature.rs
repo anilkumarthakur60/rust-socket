@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{
     config::AppConfig, crypto::verify_pusher_signature, error::AppError, router::state::AppState,
 };
@@ -25,7 +27,7 @@ pub(super) fn verify_signed(
     path: &str,
     raw_query: Option<&str>,
     body: &[u8],
-) -> Result<AppConfig, AppError> {
+) -> Result<Arc<AppConfig>, AppError> {
     let app = state
         .apps
         .get_by_id(app_id)

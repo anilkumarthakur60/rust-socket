@@ -45,6 +45,12 @@ pub fn test_app() -> AppConfig {
 /// Start a server for `app`. `extra` is spliced into the root config JSON
 /// (e.g. `r#""max_connections_per_ip": 1"#`).
 pub async fn start_with(app: AppConfig, extra: &str) -> SocketAddr {
+    start_with_registry(app, extra).await.0
+}
+
+/// Like `start_with`, also returning the app registry so a test can reload
+/// apps (`replace_apps`) while connections are open.
+pub async fn start_with_registry(app: AppConfig, extra: &str) -> (SocketAddr, Arc<AppRegistry>) {
     // Dashboard off unless the caller configures `admin` itself.
     let admin = if extra.contains("\"admin\"") {
         ""
@@ -65,7 +71,7 @@ pub async fn start_with(app: AppConfig, extra: &str) -> SocketAddr {
     // Keep the sender alive for the whole test process.
     std::mem::forget(tx);
     let registry = Arc::new(AppRegistry::new(config.apps.clone()));
-    let router = server::build(config, registry, rx).await.unwrap();
+    let router = server::build(config, registry.clone(), rx).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -76,7 +82,7 @@ pub async fn start_with(app: AppConfig, extra: &str) -> SocketAddr {
         .await
         .unwrap();
     });
-    addr
+    (addr, registry)
 }
 
 pub async fn start() -> SocketAddr {
@@ -246,4 +252,22 @@ pub async fn next_hook(rx: &mut mpsc::UnboundedReceiver<Value>, name: &str) -> V
     })
     .await
     .unwrap_or_else(|_| panic!("timeout waiting for webhook {name}"))
+}
+
+/// Like `webhook_sink`, but yields whole request bodies (with `time_ms`).
+pub async fn webhook_sink_raw() -> (String, mpsc::UnboundedReceiver<Value>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/hook",
+        post(move |body: String| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(serde_json::from_str::<Value>(&body).unwrap());
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/hook"), rx)
 }

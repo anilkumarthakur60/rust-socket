@@ -15,11 +15,17 @@ use tokio::sync::watch;
 /// as a per-app drain signal: removing an app from `apps.d/` cleanly closes
 /// every socket for *that* tenant with a Pusher 4200 reconnect frame, while
 /// leaving every other tenant untouched.
+///
+/// Entries are `Arc<AppConfig>`: lookups are a refcount bump, and a reload
+/// replaces an app's `Arc` only when its config actually changed, so live
+/// connections can cheaply notice (`Arc::ptr_eq`) and pick up the new one.
 #[derive(Clone)]
 pub struct AppRegistry {
-    by_id: Arc<DashMap<String, AppConfig>>,
-    by_key: Arc<DashMap<String, AppConfig>>,
+    by_id: Arc<DashMap<String, Arc<AppConfig>>>,
+    by_key: Arc<DashMap<String, Arc<AppConfig>>>,
     drain: Arc<DashMap<String, watch::Sender<bool>>>,
+    /// Serializes reloads (SIGHUP and the file watcher can fire together).
+    reload_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl AppRegistry {
@@ -30,6 +36,7 @@ impl AppRegistry {
         for app in apps {
             let (tx, _rx) = watch::channel(false);
             drain.insert(app.id.clone(), tx);
+            let app = Arc::new(app);
             by_id.insert(app.id.clone(), app.clone());
             by_key.insert(app.key.clone(), app);
         }
@@ -37,20 +44,21 @@ impl AppRegistry {
             by_id: Arc::new(by_id),
             by_key: Arc::new(by_key),
             drain: Arc::new(drain),
+            reload_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
-    pub fn get_by_id(&self, app_id: &str) -> Option<AppConfig> {
+    pub fn get_by_id(&self, app_id: &str) -> Option<Arc<AppConfig>> {
         self.by_id.get(app_id).map(|r| r.clone())
     }
 
-    pub fn get_by_key(&self, app_key: &str) -> Option<AppConfig> {
+    pub fn get_by_key(&self, app_key: &str) -> Option<Arc<AppConfig>> {
         self.by_key.get(app_key).map(|r| r.clone())
     }
 
     /// All apps sorted by id — used by the admin dashboard.
-    pub fn all_apps(&self) -> Vec<AppConfig> {
-        let mut apps: Vec<AppConfig> = self.by_id.iter().map(|r| r.value().clone()).collect();
+    pub fn all_apps(&self) -> Vec<Arc<AppConfig>> {
+        let mut apps: Vec<Arc<AppConfig>> = self.by_id.iter().map(|r| r.value().clone()).collect();
         apps.sort_by(|a, b| a.id.cmp(&b.id));
         apps
     }
@@ -74,6 +82,7 @@ impl AppRegistry {
     /// failing with `AppNotFound` immediately. Other apps are untouched.
     /// Adds and updates take effect on the next operation.
     pub fn replace_apps(&self, new_apps: Vec<AppConfig>) -> RegistryDiff {
+        let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let old_ids: std::collections::HashSet<String> =
             self.by_id.iter().map(|r| r.key().clone()).collect();
         let new_ids: std::collections::HashSet<String> =
@@ -90,7 +99,7 @@ impl AppRegistry {
         };
         for id in &removed {
             if let Some((_, old)) = self.by_id.remove(id) {
-                self.by_key.remove(&old.key);
+                self.by_key.remove_if(&old.key, |_, v| v.id == *id);
             }
             if let Some((_, tx)) = self.drain.remove(id) {
                 let _ = tx.send(true);
@@ -105,13 +114,19 @@ impl AppRegistry {
         for app in new_apps {
             let existing = self.by_id.get(&app.id).map(|r| r.value().clone());
             let was_present = existing.is_some();
-            let changed = existing.as_ref().map(|e| e != &app).unwrap_or(false);
-            // by_key may need rebinding if the key rotated.
+            let changed = existing.as_ref().is_some_and(|e| **e != app);
+            if was_present && !changed {
+                continue;
+            }
+            // by_key may need rebinding if the key rotated. Only drop the old
+            // key if it still points at *this* app: when two apps swap keys,
+            // the other app may already own it.
             if let Some(ref e) = existing {
                 if e.key != app.key {
-                    self.by_key.remove(&e.key);
+                    self.by_key.remove_if(&e.key, |_, v| v.id == app.id);
                 }
             }
+            let app = Arc::new(app);
             self.by_id.insert(app.id.clone(), app.clone());
             self.by_key.insert(app.key.clone(), app.clone());
             if !was_present {
@@ -119,8 +134,8 @@ impl AppRegistry {
                 let (tx, _) = watch::channel(false);
                 self.drain.insert(app.id.clone(), tx);
             }
-            if was_present && changed {
-                updated.push(app.id);
+            if was_present {
+                updated.push(app.id.clone());
             }
         }
         updated.sort();
@@ -151,5 +166,38 @@ pub struct RegistryDiff {
 impl RegistryDiff {
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty() && self.updated.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str, key: &str) -> AppConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "key": key, "secret": "s", "name": id
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn swapping_keys_between_apps_keeps_both() {
+        let reg = AppRegistry::new(vec![app("a", "k1"), app("b", "k2")]);
+        let diff = reg.replace_apps(vec![app("a", "k2"), app("b", "k1")]);
+        assert_eq!(diff.updated, vec!["a", "b"]);
+        assert_eq!(reg.get_by_key("k1").unwrap().id, "b");
+        assert_eq!(reg.get_by_key("k2").unwrap().id, "a");
+    }
+
+    #[test]
+    fn unchanged_apps_keep_their_arc() {
+        let reg = AppRegistry::new(vec![app("a", "k1"), app("b", "k2")]);
+        let before = reg.get_by_id("a").unwrap();
+        let mut b = app("b", "k2");
+        b.enable_client_messages = false;
+        let diff = reg.replace_apps(vec![app("a", "k1"), b]);
+        assert_eq!(diff.updated, vec!["b"]);
+        assert!(Arc::ptr_eq(&before, &reg.get_by_id("a").unwrap()));
+        assert!(!reg.get_by_id("b").unwrap().enable_client_messages);
     }
 }

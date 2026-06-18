@@ -1,9 +1,9 @@
 use crate::{
-    channel::ChannelManager,
-    connection::{ConnectionTracker, RejectReason},
+    connection::RejectReason,
     error::{ApiResult, AppError},
     metrics,
     protocol::ChannelType,
+    pubsub::webhook::{self, WebhookEvent},
     router::state::AppState,
 };
 use axum::{
@@ -98,15 +98,23 @@ pub async fn sse_handler(
         format!("sse-{}.{}", rng.gen::<u32>(), rng.gen::<u32>())
     };
 
-    let rx = state
+    let sub = state
         .channels
-        .subscribe(&app.id, &channel_name, &socket_id, None)
-        .rx;
+        .subscribe(&app.id, &channel_name, &socket_id, None);
+    if sub.occupied {
+        webhook::dispatch(
+            &app,
+            &state.webhook_tx,
+            &state.recorder,
+            WebhookEvent::new("channel_occupied", &channel_name),
+            Some(&socket_id),
+        );
+    }
+    let rx = sub.rx;
 
     let guard = SseCleanup {
-        connections: state.connections.clone(),
+        state: state.clone(),
         remote_ip,
-        channel_manager: state.channels.clone(),
         app_id: app.id.clone(),
         channel_name: channel_name.clone(),
         socket_id,
@@ -136,11 +144,11 @@ pub async fn sse_handler(
 // ── SSE cleanup guard ─────────────────────────────────────────────────────────
 
 /// Unsubscribes and releases the connection slot when the SSE connection is
-/// dropped, keeping `subscriber_count` and the connection caps accurate.
+/// dropped, keeping `subscriber_count` and the connection caps accurate, and
+/// fires `channel_vacated` if this was the last subscriber.
 struct SseCleanup {
-    connections: Arc<ConnectionTracker>,
+    state: Arc<AppState>,
     remote_ip: IpAddr,
-    channel_manager: Arc<ChannelManager>,
     app_id: String,
     channel_name: String,
     socket_id: String,
@@ -148,11 +156,24 @@ struct SseCleanup {
 
 impl Drop for SseCleanup {
     fn drop(&mut self) {
-        let _ = self
-            .channel_manager
-            .unsubscribe(&self.app_id, &self.channel_name, &self.socket_id);
-        self.connections
+        let outcome =
+            self.state
+                .channels
+                .unsubscribe(&self.app_id, &self.channel_name, &self.socket_id);
+        self.state
+            .connections
             .unregister(&self.app_id, Some(self.remote_ip));
+        if outcome.vacant {
+            if let Some(app) = self.state.apps.get_by_id(&self.app_id) {
+                webhook::dispatch(
+                    &app,
+                    &self.state.webhook_tx,
+                    &self.state.recorder,
+                    WebhookEvent::new("channel_vacated", &self.channel_name),
+                    Some(&self.socket_id),
+                );
+            }
+        }
     }
 }
 

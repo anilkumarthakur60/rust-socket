@@ -1,4 +1,5 @@
 use crate::{
+    app::AppRegistry,
     channel::{ChannelManager, Unsubscribed},
     config::{AppConfig, Config},
     connection::{
@@ -12,7 +13,7 @@ use crate::{
         is_valid_id, ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent,
         SubscribeData, SERVER_TO_USER_PREFIX,
     },
-    pubsub::webhook::{WebhookEvent, WebhookJob},
+    pubsub::webhook::{self, WebhookEvent, WebhookJob},
     rate_limiter::{new_limiter, Limiter},
 };
 use axum::extract::ws::{Message, WebSocket};
@@ -49,7 +50,8 @@ static SHUTDOWN_FRAME: Lazy<Frame> =
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     socket: WebSocket,
-    app: AppConfig,
+    app: Arc<AppConfig>,
+    apps: Arc<AppRegistry>,
     channel_manager: Arc<ChannelManager>,
     connection_tracker: Arc<ConnectionTracker>,
     webhook_tx: mpsc::Sender<WebhookJob>,
@@ -193,18 +195,13 @@ pub async fn run(
         )
         .await;
 
-    // Per-app `rate_limit` override wins over the global one. Falling back to
-    // the global means quiet apps don't have to declare anything; chatty apps
-    // get their own budget without affecting neighbors.
-    let effective_rate = app.rate_limit.as_ref().unwrap_or(&config.rate_limit);
-    let limiter = effective_rate
-        .enabled
-        .then(|| new_limiter(effective_rate.max_messages_per_second));
+    let limiter = build_limiter(&app, &config);
 
     let mut actor = ConnectionActor {
         socket_id: socket_id.clone(),
         socket_id_arc,
         app: app.clone(),
+        apps,
         personal_tx,
         channel_manager,
         webhook_tx,
@@ -288,6 +285,7 @@ pub async fn run(
                     }
                     last_activity.store(unix_secs(), Ordering::Relaxed);
                     metrics::MESSAGES_RECEIVED.with_label_values(&[&actor.app.id]).inc();
+                    actor.refresh_app();
                     if actor.rate_limited().await {
                         continue;
                     }
@@ -334,7 +332,9 @@ pub async fn run(
 struct ConnectionActor {
     socket_id: String,
     socket_id_arc: Arc<str>,
-    app: AppConfig,
+    /// This app's config as of the last inbound frame (see `refresh_app`).
+    app: Arc<AppConfig>,
+    apps: Arc<AppRegistry>,
     personal_tx: mpsc::Sender<Frame>,
     channel_manager: Arc<ChannelManager>,
     webhook_tx: mpsc::Sender<WebhookJob>,
@@ -352,6 +352,25 @@ struct ConnectionActor {
 }
 
 impl ConnectionActor {
+    /// Pick up a reloaded config for this app: a rotated secret, client
+    /// events toggled, `channel_allow`, `max_channels`, webhooks, the rate
+    /// limit. The registry swaps an app's `Arc` only when its config changed,
+    /// so this is one lookup and a pointer compare. A removed app keeps its
+    /// last config; the drain signal closes the socket.
+    fn refresh_app(&mut self) {
+        let Some(current) = self.apps.get_by_id(&self.app.id) else {
+            return;
+        };
+        if Arc::ptr_eq(&current, &self.app) {
+            return;
+        }
+        let rate_changed = current.rate_limit != self.app.rate_limit;
+        self.app = current;
+        if rate_changed {
+            self.limiter = build_limiter(&self.app, &self.config);
+        }
+    }
+
     async fn rate_limited(&self) -> bool {
         if let Some(ref lim) = self.limiter {
             if lim.check().is_err() {
@@ -924,6 +943,7 @@ impl ConnectionActor {
     }
 
     fn teardown(&mut self) {
+        self.refresh_app();
         // Collect first to release the mutable borrow on `subscribed` before
         // calling `fire_lifecycle_webhook` which needs an immutable `self`.
         let channels: Vec<String> = self.subscribed.drain().collect();
@@ -951,46 +971,15 @@ impl ConnectionActor {
         self.fire_webhook(WebhookEvent::new(event_name, channel));
     }
 
-    /// Queue `event` for every webhook subscribed to `event.name`.
+    /// Queue `event` for this app's webhooks that subscribe to it.
     fn fire_webhook(&self, event: WebhookEvent) {
-        let event_name = event.name.as_str();
-        let channel = event.channel.as_str();
-        for hook in &self.app.webhooks {
-            if hook.event_types.iter().any(|e| e == event_name) {
-                // Per-hook signing secret wins; otherwise fall back to the
-                // app's main secret (Pusher default). Lets operators rotate
-                // a webhook receiver's signing key without rotating the app.
-                let signing_secret = hook
-                    .secret
-                    .clone()
-                    .unwrap_or_else(|| self.app.secret.clone());
-                let job = WebhookJob {
-                    url: hook.url.clone(),
-                    app_key: self.app.key.clone(),
-                    app_secret: signing_secret,
-                    events: vec![event.clone()],
-                    app_id: Some(self.app.id.clone()),
-                };
-                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                    self.webhook_tx.try_send(job)
-                {
-                    metrics::WEBHOOK_QUEUE_OVERFLOWS
-                        .with_label_values(&[&self.app.id])
-                        .inc();
-                    self.recorder.record_error(
-                        ErrorKind::WebhookOverflow,
-                        &self.app.id,
-                        format!("queue full, dropped {event_name}"),
-                        Some(channel),
-                        Some(&self.socket_id),
-                    );
-                    warn!(
-                        "webhook queue full, dropped {event_name} for {}/{channel}",
-                        self.app.id
-                    );
-                }
-            }
-        }
+        webhook::dispatch(
+            &self.app,
+            &self.webhook_tx,
+            &self.recorder,
+            event,
+            Some(&self.socket_id),
+        );
     }
 }
 
@@ -1004,6 +993,14 @@ fn unsubscribe_channel_name(data: Option<&Value>) -> Option<String> {
         other => other.clone(),
     };
     obj.get("channel")?.as_str().map(str::to_string)
+}
+
+/// Per-app `rate_limit` override wins over the global one, so chatty apps get
+/// their own budget without affecting neighbors.
+fn build_limiter(app: &AppConfig, config: &Config) -> Option<Limiter> {
+    let rate = app.rate_limit.as_ref().unwrap_or(&config.rate_limit);
+    rate.enabled
+        .then(|| new_limiter(rate.max_messages_per_second))
 }
 
 fn new_socket_id() -> String {

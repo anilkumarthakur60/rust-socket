@@ -57,6 +57,7 @@ pub async fn ws_handler(
             .into_response();
     }
 
+    let apps = state.apps.clone();
     let channels = state.channels.clone();
     let connections = state.connections.clone();
     let webhook_tx = state.webhook_tx.clone();
@@ -81,6 +82,7 @@ pub async fn ws_handler(
             connection::run(
                 socket,
                 app,
+                apps,
                 channels,
                 connections,
                 webhook_tx,

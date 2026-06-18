@@ -227,7 +227,25 @@ pub struct AppSummary {
     pub max_connections: usize,
     pub connections: usize,
     pub channels: usize,
-    pub webhooks: Vec<WebhookConfig>,
+    pub webhooks: Vec<WebhookSummary>,
+}
+
+/// A webhook as the dashboard sees it: never the signing secret.
+#[derive(Serialize)]
+pub struct WebhookSummary {
+    pub url: String,
+    pub event_types: Vec<String>,
+    pub secret_set: bool,
+}
+
+impl From<&WebhookConfig> for WebhookSummary {
+    fn from(w: &WebhookConfig) -> Self {
+        Self {
+            url: w.url.clone(),
+            event_types: w.event_types.clone(),
+            secret_set: w.secret.is_some(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -286,13 +304,13 @@ pub async fn list_apps(State(state): State<Arc<AppState>>) -> Json<Value> {
         .map(|app| AppSummary {
             connections: state.connections.count(&app.id),
             channels: state.channels.app_channel_count(&app.id),
-            id: app.id,
-            name: app.name,
-            key: app.key,
+            id: app.id.clone(),
+            name: app.name.clone(),
+            key: app.key.clone(),
             enabled: app.enabled,
             enable_client_messages: app.enable_client_messages,
             max_connections: app.max_connections,
-            webhooks: app.webhooks,
+            webhooks: app.webhooks.iter().map(WebhookSummary::from).collect(),
         })
         .collect();
 
@@ -811,7 +829,7 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
             connections: state.connections.count(&app.id),
             channels: state.channels.app_channel_count(&app.id),
             enabled: app.enabled,
-            id: app.id,
+            id: app.id.clone(),
         })
         .collect();
 
