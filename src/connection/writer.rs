@@ -92,6 +92,8 @@ pub fn spawn_writer(
     tokio::spawn(async move {
         let mut channels: StreamMap<String, BroadcastStream<ChannelMessage>> = StreamMap::new();
         let mut hb = interval(Duration::from_secs(HEARTBEAT_SECS));
+        // After a long stall, send one ping, not a burst of missed ones.
+        hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // discard the immediate first tick
         let mut close_with: Option<CloseReason> = None;
         let mut subs_open = true;

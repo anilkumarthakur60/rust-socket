@@ -16,7 +16,7 @@ use crate::{
     pubsub::webhook::{self, WebhookEvent, WebhookJob},
     rate_limiter::{new_limiter, Limiter},
 };
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use once_cell::sync::Lazy;
@@ -33,7 +33,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{timeout, Duration},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const STALE_MULTIPLIER: u64 = 2; // stale after activity_timeout_secs × 2
 
@@ -65,7 +65,7 @@ pub async fn run(
     match connection_tracker.try_register(&app.id, app.max_connections, remote_ip) {
         Ok(()) => {}
         Err(RejectReason::AppLimit) => {
-            warn!(
+            debug!(
                 "connection limit {} reached app={}",
                 app.max_connections, app.id
             );
@@ -79,14 +79,11 @@ pub async fn run(
                 None,
                 None,
             );
-            let (mut sink, _) = socket.split();
-            let msg = ServerEvent::error(4004, "Connection limit exceeded").to_frame();
-            let _ = sink.send(Message::Text(msg)).await;
-            let _ = sink.close().await;
+            reject(socket, 4004, "Connection limit exceeded").await;
             return;
         }
         Err(RejectReason::PerIpLimit) => {
-            warn!(
+            debug!(
                 "per-IP connection cap reached ip={:?} app={}",
                 remote_ip, app.id
             );
@@ -103,15 +100,16 @@ pub async fn run(
                 None,
                 None,
             );
-            let (mut sink, _) = socket.split();
-            let msg =
-                ServerEvent::error(4004, "Connection limit exceeded for source IP").to_frame();
-            let _ = sink.send(Message::Text(msg)).await;
-            let _ = sink.close().await;
+            reject(
+                socket,
+                4100,
+                "Too many connections from this IP, retry later",
+            )
+            .await;
             return;
         }
         Err(RejectReason::GlobalLimit) => {
-            warn!("global connection cap reached, refusing app={}", app.id);
+            debug!("global connection cap reached, refusing app={}", app.id);
             metrics::CONNECTIONS_SHED
                 .with_label_values(&["global_cap"])
                 .inc();
@@ -122,10 +120,7 @@ pub async fn run(
                 None,
                 None,
             );
-            let (mut sink, _) = socket.split();
-            let msg = ServerEvent::error(4100, "Server over capacity, retry later").to_frame();
-            let _ = sink.send(Message::Text(msg)).await;
-            let _ = sink.close().await;
+            reject(socket, 4100, "Server over capacity, retry later").await;
             return;
         }
     }
@@ -196,6 +191,7 @@ pub async fn run(
         .await;
 
     let limiter = build_limiter(&app, &config);
+    let client_limiter = build_client_limiter(&app, &config);
 
     let mut actor = ConnectionActor {
         socket_id: socket_id.clone(),
@@ -210,6 +206,8 @@ pub async fn run(
         user_id: None,
         subscribed: HashSet::new(),
         limiter,
+        client_limiter,
+        last_limit_notice: None,
         recorder: recorder.clone(),
         entry: entry.clone(),
     };
@@ -291,9 +289,9 @@ pub async fn run(
                     }
                     actor.dispatch(&text).await;
                 }
+                // WebSocket-level pings: tungstenite answers them itself.
                 Some(Ok(Message::Ping(_))) => {
                     last_activity.store(unix_secs(), Ordering::Relaxed);
-                    let _ = actor.personal_tx.send(ServerEvent::pong().to_frame()).await;
                 }
                 Some(Ok(_)) => {} // Binary / Pong frames — ignore
             }
@@ -345,6 +343,11 @@ struct ConnectionActor {
     user_id: Option<String>,
     subscribed: HashSet<String>,
     limiter: Option<Limiter>,
+    /// `client-*` events per second (see `max_client_events_per_second`).
+    client_limiter: Limiter,
+    /// Last time a rate-limit error was sent/recorded for this socket; at
+    /// most one per second, so a flood doesn't get a reply per message.
+    last_limit_notice: Option<std::time::Instant>,
     recorder: Arc<Recorder>,
     /// Shared with the dashboard's connection registry — bumping this
     /// counter on subscribe makes the live view accurate without a callback.
@@ -365,38 +368,62 @@ impl ConnectionActor {
             return;
         }
         let rate_changed = current.rate_limit != self.app.rate_limit;
+        let client_rate_changed =
+            current.max_client_events_per_second != self.app.max_client_events_per_second;
         self.app = current;
         if rate_changed {
             self.limiter = build_limiter(&self.app, &self.config);
         }
+        if client_rate_changed {
+            self.client_limiter = build_client_limiter(&self.app, &self.config);
+        }
     }
 
-    async fn rate_limited(&self) -> bool {
-        if let Some(ref lim) = self.limiter {
-            if lim.check().is_err() {
-                metrics::RATE_LIMIT_HITS
-                    .with_label_values(&[&self.app.id])
-                    .inc();
-                let effective = self
-                    .app
-                    .rate_limit
-                    .as_ref()
-                    .unwrap_or(&self.config.rate_limit);
-                self.recorder.record_error(
-                    ErrorKind::RateLimit,
-                    &self.app.id,
-                    format!("limit = {}/s", effective.max_messages_per_second),
-                    None,
-                    Some(&self.socket_id),
-                );
-                let _ = self
-                    .personal_tx
-                    .send(ServerEvent::error(4200, "Rate limit exceeded").to_frame())
-                    .await;
-                return true;
-            }
+    /// Whether to send/record a rate-limit notice now (at most once a second).
+    fn limit_notice_due(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let due = self
+            .last_limit_notice
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+        if due {
+            self.last_limit_notice = Some(now);
         }
-        false
+        due
+    }
+
+    /// `true` if this frame is over the per-connection rate limit and must
+    /// be dropped. The client is told (and the error recorded) at most once
+    /// a second.
+    async fn rate_limited(&mut self) -> bool {
+        let limited = self
+            .limiter
+            .as_ref()
+            .is_some_and(|lim| lim.check().is_err());
+        if !limited {
+            return false;
+        }
+        metrics::RATE_LIMIT_HITS
+            .with_label_values(&[&self.app.id])
+            .inc();
+        if self.limit_notice_due() {
+            let effective = self
+                .app
+                .rate_limit
+                .as_ref()
+                .unwrap_or(&self.config.rate_limit);
+            self.recorder.record_error(
+                ErrorKind::RateLimit,
+                &self.app.id,
+                format!("limit = {}/s", effective.max_messages_per_second),
+                None,
+                Some(&self.socket_id),
+            );
+            let _ = self
+                .personal_tx
+                .send(ServerEvent::error(4200, "Rate limit exceeded").to_frame())
+                .await;
+        }
+        true
     }
 
     async fn dispatch(&mut self, text: &str) {
@@ -445,11 +472,35 @@ impl ConnectionActor {
                         .personal_tx
                         .send(ServerEvent::error(4301, "Client messages are disabled").to_frame())
                         .await;
+                } else if self.client_limiter.check().is_err() {
+                    // Each client event fans out to every subscriber, so it
+                    // has its own, lower limit (Pusher: 10/s, error 4301).
+                    metrics::RATE_LIMIT_HITS
+                        .with_label_values(&[&self.app.id])
+                        .inc();
+                    if self.limit_notice_due() {
+                        self.recorder.record_error(
+                            ErrorKind::RateLimit,
+                            &self.app.id,
+                            "client events over max_client_events_per_second",
+                            event.channel.as_deref(),
+                            Some(&self.socket_id),
+                        );
+                        let _ = self
+                            .personal_tx
+                            .send(
+                                ServerEvent::error(4301, "Client event rejected due to rate limit")
+                                    .to_frame(),
+                            )
+                            .await;
+                    }
                 } else {
                     self.relay_client_event(&event);
                 }
             }
-            _ => warn!("unknown event '{}' socket={}", event.event, self.socket_id),
+            // Unknown events are ignored (Pusher protocol); debug only, so
+            // clients can't flood the logs.
+            _ => debug!("unknown event '{}' socket={}", event.event, self.socket_id),
         }
     }
 
@@ -677,6 +728,26 @@ impl ConnectionActor {
         } else {
             None
         };
+
+        // Presence needs a member: without a valid `user_id` the socket would
+        // receive presence events while appearing in nobody's member list.
+        if ch_type == ChannelType::Presence && presence_member.is_none() {
+            self.recorder.record_error(
+                ErrorKind::SubscribeFailed,
+                &self.app.id,
+                "presence subscribe without valid channel_data.user_id",
+                Some(&channel),
+                Some(&self.socket_id),
+            );
+            let _ = self
+                .personal_tx
+                .send(
+                    ServerEvent::subscription_error(&channel, "Invalid presence channel_data")
+                        .to_frame(),
+                )
+                .await;
+            return;
+        }
 
         // ── Presence member cap ───────────────────────────────────────────────
         if ch_type == ChannelType::Presence {
@@ -993,6 +1064,28 @@ fn unsubscribe_channel_name(data: Option<&Value>) -> Option<String> {
         other => other.clone(),
     };
     obj.get("channel")?.as_str().map(str::to_string)
+}
+
+fn build_client_limiter(app: &AppConfig, config: &Config) -> Limiter {
+    new_limiter(
+        app.max_client_events_per_second
+            .unwrap_or(config.max_client_events_per_second),
+    )
+}
+
+/// Refuse a connection that is over a limit: a `pusher:error` for SDKs that
+/// surface it, then a close frame whose code tells Pusher SDKs whether to
+/// reconnect (4004: no, 4100: yes, with backoff). Without a close code SDKs
+/// reconnect promptly, which turns a server at capacity into a storm.
+async fn reject(socket: WebSocket, code: u16, message: &'static str) {
+    let (mut sink, _) = socket.split();
+    let error = ServerEvent::error(u32::from(code), message).to_frame();
+    let _ = sink.send(Message::Text(error)).await;
+    let close = Message::Close(Some(CloseFrame {
+        code,
+        reason: message.into(),
+    }));
+    let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), sink.send(close)).await;
 }
 
 /// Per-app `rate_limit` override wins over the global one, so chatty apps get

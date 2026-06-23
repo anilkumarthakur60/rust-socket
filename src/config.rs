@@ -39,6 +39,11 @@ pub struct Config {
 
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
+    /// Max `client-*` events per second per connection (on top of
+    /// `rate_limit`). Each client event fans out to every subscriber, so
+    /// this bounds amplification; Pusher's own limit is 10. 1..=10000.
+    #[serde(default = "default_client_events_per_sec")]
+    pub max_client_events_per_second: u32,
     #[serde(default)]
     pub tls: TlsConfig,
 
@@ -187,6 +192,9 @@ pub struct AppConfig {
     /// neighbors on the same node.
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
+    /// Per-app override of `max_client_events_per_second`.
+    #[serde(default)]
+    pub max_client_events_per_second: Option<u32>,
     /// Per-app cap on the number of distinct channels this app may have live
     /// at once. `0` (default) = unlimited. Protects against a single tenant
     /// exhausting RAM or metric-label cardinality by subscribing to unbounded
@@ -239,6 +247,13 @@ fn is_url_safe_id(s: &str) -> bool {
         && s.len() <= MAX_ID_LEN
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+}
+
+fn check_client_events(n: u32, field: &str) -> Result<()> {
+    if !(1..=10_000).contains(&n) {
+        anyhow::bail!("{field} must be between 1 and 10000 (got {n})");
+    }
+    Ok(())
 }
 
 fn check_rate_limit(rl: &RateLimitConfig, field: &str) -> Result<()> {
@@ -386,6 +401,9 @@ fn default_max_event_payload_kb() -> usize {
 }
 fn default_max_presence_members() -> usize {
     100
+}
+fn default_client_events_per_sec() -> u32 {
+    10
 }
 fn default_msg_per_sec() -> u32 {
     200
@@ -575,6 +593,9 @@ impl Config {
             if let Some(rl) = &app.rate_limit {
                 check_rate_limit(rl, &format!("apps[{}].rate_limit", app.id))?;
             }
+            if let Some(n) = app.max_client_events_per_second {
+                check_client_events(n, &format!("apps[{}].max_client_events_per_second", app.id))?;
+            }
             if app.channel_allow.iter().any(|p| p.is_empty()) {
                 anyhow::bail!("app `{}` has an empty pattern in channel_allow", app.id);
             }
@@ -678,6 +699,10 @@ impl Config {
                 anyhow::bail!("{name} must be between 1 and {max} (got {value})");
             }
         }
+        check_client_events(
+            self.max_client_events_per_second,
+            "max_client_events_per_second",
+        )?;
         check_rate_limit(&self.rate_limit, "rate_limit")
     }
 
@@ -698,6 +723,7 @@ impl Config {
                 enabled: true,
                 viewer_key: None,
                 rate_limit: None,
+                max_client_events_per_second: None,
                 max_channels: 0,
                 max_presence_members: None,
                 channel_allow: vec![],
@@ -706,6 +732,7 @@ impl Config {
             apps_dir: None,
             auto_reload: false,
             rate_limit: RateLimitConfig::default(),
+            max_client_events_per_second: default_client_events_per_sec(),
             tls: TlsConfig::default(),
             worker_threads: None,
             channel_capacity: default_channel_capacity(),

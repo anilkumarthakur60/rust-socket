@@ -65,6 +65,7 @@ async fn pusher_protocol_round_trip() {
         enabled: true,
         viewer_key: None,
         rate_limit: None,
+        max_client_events_per_second: None,
         max_channels: 0,
         max_presence_members: None,
         channel_allow: vec![],
@@ -201,6 +202,7 @@ async fn per_app_drain_on_removal_sends_4200() {
         enabled: true,
         viewer_key: None,
         rate_limit: None,
+        max_client_events_per_second: None,
         max_channels: 0,
         max_presence_members: None,
         channel_allow: vec![],
@@ -277,6 +279,7 @@ async fn per_ip_connection_cap_rejects_overflow() {
         enabled: true,
         viewer_key: None,
         rate_limit: None,
+        max_client_events_per_second: None,
         max_channels: 0,
         max_presence_members: None,
         channel_allow: vec![],
@@ -317,7 +320,8 @@ async fn per_ip_connection_cap_rejects_overflow() {
     tokio::time::sleep(Duration::from_millis(30)).await;
 
     // Third attempt should connect at the TCP/HTTP layer but immediately
-    // receive a Pusher 4004 error frame followed by a close.
+    // receive a Pusher 4100 error frame, then a close with code 4100 so
+    // SDKs back off instead of reconnecting straight away.
     let (s3, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     let (_t3, mut r3) = s3.split();
     let err = read_until(&mut r3, "pusher:error").await;
@@ -326,14 +330,23 @@ async fn per_ip_connection_cap_rejects_overflow() {
         None => err["data"].clone(),
     };
     assert_eq!(
-        data["code"], 4004,
-        "expected Pusher 4004 for per-IP cap, got: {data}"
+        data["code"], 4100,
+        "expected Pusher 4100 for per-IP cap, got: {data}"
     );
     let msg = data["message"].as_str().unwrap_or_default().to_lowercase();
-    assert!(
-        msg.contains("source ip") || msg.contains("source-ip") || msg.contains("ip"),
-        "expected source-IP wording in {data}"
-    );
+    assert!(msg.contains("ip"), "expected IP wording in {data}");
+    let close = timeout(Duration::from_secs(3), async {
+        loop {
+            match r3.next().await {
+                Some(Ok(Message::Close(f))) => return f.map(|f| u16::from(f.code)),
+                Some(Ok(_)) => continue,
+                _ => return None,
+            }
+        }
+    })
+    .await
+    .expect("no close frame");
+    assert_eq!(close, Some(4100));
 
     drop(s1);
     drop(s2);

@@ -5,7 +5,7 @@ use crate::{
 };
 
 /// Max allowed clock skew between the caller's `auth_timestamp` and ours.
-const MAX_TIMESTAMP_SKEW_SECS: i64 = 600;
+const MAX_TIMESTAMP_SKEW_SECS: u64 = 600;
 
 /// Verify a Pusher-signed REST request and return the app it targets.
 ///
@@ -55,7 +55,7 @@ pub(super) fn verify_signed(
         .ok_or(AppError::InvalidSignature)?
         .parse()
         .map_err(|_| AppError::InvalidSignature)?;
-    if (chrono::Utc::now().timestamp() - ts).abs() > MAX_TIMESTAMP_SKEW_SECS {
+    if chrono::Utc::now().timestamp().abs_diff(ts) > MAX_TIMESTAMP_SKEW_SECS {
         return Err(AppError::Unauthorized);
     }
 
