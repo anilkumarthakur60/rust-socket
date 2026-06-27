@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{sleep, Duration};
 use tracing::{debug, error, info, warn};
@@ -107,6 +107,9 @@ pub fn dispatch(
     }
 }
 
+/// Jobs a single destination may have waiting before new ones are dropped.
+const DESTINATION_QUEUE: usize = 1024;
+
 // ── Worker ────────────────────────────────────────────────────────────────────
 
 /// Bounded-queue async webhook delivery worker with concurrent delivery.
@@ -141,35 +144,75 @@ impl WebhookWorker {
         }
     }
 
+    /// Route jobs to a per-destination queue, so one slow or dead endpoint
+    /// can only tie up its own workers.
+    ///
+    /// Each destination URL gets a bounded queue and `concurrency / 4` (at
+    /// least 1) delivery workers; a shared semaphore still caps the total
+    /// in flight at `concurrency`. A job that finds its destination's queue
+    /// full is dropped and counted as an overflow for its app. Destinations
+    /// come from config, so their number is bounded.
     pub async fn run(mut self) {
         info!("Webhook worker started (concurrency={})", self.concurrency);
-        let sem = Arc::new(Semaphore::new(self.concurrency));
+        let global = Arc::new(Semaphore::new(self.concurrency));
+        let per_destination = (self.concurrency / 4).max(1);
+        let mut destinations: HashMap<String, mpsc::Sender<WebhookJob>> = HashMap::new();
         while let Some(job) = self.rx.recv().await {
-            let permit = Arc::clone(&sem)
-                .acquire_owned()
-                .await
-                .expect("semaphore closed");
-            let client = Arc::clone(&self.client);
-            let recorder = self.recorder.clone();
+            let tx = destinations
+                .entry(job.url.clone())
+                .or_insert_with(|| self.spawn_destination(per_destination, global.clone()));
+            if let Err(mpsc::error::TrySendError::Full(job)) = tx.try_send(job) {
+                let app_id = job.app_id.unwrap_or_default();
+                metrics::WEBHOOK_QUEUE_OVERFLOWS
+                    .with_label_values(&[&app_id])
+                    .inc();
+                self.recorder.record_error(
+                    ErrorKind::WebhookOverflow,
+                    &app_id,
+                    format!("{} is not keeping up; dropped a webhook", job.url),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn spawn_destination(
+        &self,
+        workers: usize,
+        global: Arc<Semaphore>,
+    ) -> mpsc::Sender<WebhookJob> {
+        let (tx, rx) = mpsc::channel::<WebhookJob>(DESTINATION_QUEUE);
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        for _ in 0..workers {
+            let (rx, global) = (rx.clone(), global.clone());
+            let (client, recorder) = (self.client.clone(), self.recorder.clone());
             tokio::spawn(async move {
-                let _permit = permit;
-                let url = job.url.clone();
-                let app_id = job.app_id.clone().unwrap_or_default();
-                if let Err(e) = deliver(&client, job).await {
-                    error!("Webhook delivery failed: {e}");
-                    metrics::WEBHOOK_DELIVERIES
-                        .with_label_values(&["failed"])
-                        .inc();
-                    recorder.record_error(
-                        ErrorKind::WebhookFailed,
-                        &app_id,
-                        format!("{url}: {e}"),
-                        None,
-                        None,
-                    );
+                loop {
+                    let job = rx.lock().await.recv().await;
+                    let Some(job) = job else { break };
+                    let Ok(_permit) = global.acquire().await else {
+                        break;
+                    };
+                    let url = job.url.clone();
+                    let app_id = job.app_id.clone().unwrap_or_default();
+                    if let Err(e) = deliver(&client, job).await {
+                        error!("Webhook delivery failed: {e}");
+                        metrics::WEBHOOK_DELIVERIES
+                            .with_label_values(&["failed"])
+                            .inc();
+                        recorder.record_error(
+                            ErrorKind::WebhookFailed,
+                            &app_id,
+                            format!("{url}: {e}"),
+                            None,
+                            None,
+                        );
+                    }
                 }
             });
         }
+        tx
     }
 }
 
