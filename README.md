@@ -673,7 +673,7 @@ Public, unauthenticated endpoints:
 
 ## Admin API reference
 
-Every dashboard view is a thin wrapper around a JSON endpoint. **All endpoints are `GET` and read-only — there is no runtime mutation API.** Authentication via `X-Admin-Key: <key>` (or `?key=...` for SSE, since `EventSource` can't set headers).
+Every dashboard view is a thin wrapper around a JSON endpoint. **All endpoints are `GET` and read-only — there is no runtime mutation API.** Authentication via the `X-Admin-Key: <key>` header only; a key in the URL is rejected, because proxies log URLs.
 
 **Pages (HTML):**
 

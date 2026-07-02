@@ -136,6 +136,7 @@ pub async fn build(
 
         Router::new()
             .route("/dashboard", get(admin::dashboard_page))
+            .route("/dashboard/assets/{file}", get(admin::dashboard_asset))
             .route("/dashboard/apps/{id}", get(admin::dashboard_app_page))
             .nest("/dashboard/api", api)
     } else {

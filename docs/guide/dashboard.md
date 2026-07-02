@@ -169,7 +169,7 @@ Every dashboard view is a thin wrapper over a JSON endpoint, so you can build yo
 | Sign auth        | `POST /dashboard/api/sign` |
 | Direct publish   | `POST /dashboard/api/publish` |
 
-All require `X-Admin-Key: <key>` (or `?key=...` for the SSE stream — `EventSource` can't set headers).
+All require the `X-Admin-Key: <key>` header. A key in the URL (`?key=`) is not accepted, since proxies and browsers log URLs; the dashboard reads the live `/stream` with `fetch()`, which can send the header.
 
 ## When to use the dashboard vs Prometheus
 

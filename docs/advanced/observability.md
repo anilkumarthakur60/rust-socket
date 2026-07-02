@@ -50,7 +50,7 @@ In addition to Prometheus, the server keeps bounded in-memory ring buffers and r
 | Throughput history | 60 × 1 s, 60 × 1 m, 24 × 1 h per-app message-rate buckets | `GET /dashboard/api/throughput` |
 | Process resources | CPU %, RSS, FD count via `sysinfo` | `GET /dashboard/api/process` |
 
-All endpoints require the admin key (sent via `X-Admin-Key` header or `?key=` query parameter for SSE).
+All endpoints require the admin key in the `X-Admin-Key` header (a key in the URL is not accepted).
 
 ### Error kinds
 

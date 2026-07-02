@@ -2,14 +2,13 @@ use crate::{
     channel::TopBy,
     config::WebhookConfig,
     crypto::constant_time_eq,
-    metrics,
     observability::{ErrorKind, ThroughputWindow},
     protocol::ChannelType,
     router::state::AppState,
 };
 use axum::{
     extract::{Path, Query, Request, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderName, StatusCode},
     middleware::Next,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -40,8 +39,64 @@ pub fn init() {
 static DASHBOARD_HTML: &str = include_str!("dashboard.html");
 static DASHBOARD_APP_HTML: &str = include_str!("dashboard_app.html");
 
-pub async fn dashboard_page() -> Html<&'static str> {
-    Html(DASHBOARD_HTML)
+/// Third-party scripts, vendored and pinned (see `assets/LICENSES.md`), so
+/// the dashboard runs no code from a CDN and works without internet access.
+static ALPINE_JS: &[u8] = include_bytes!("assets/alpine-3.17.4.min.js");
+static CHART_JS: &[u8] = include_bytes!("assets/chart-4.4.2.umd.js");
+
+/// `GET /dashboard/assets/{file}` — the vendored scripts. Versioned file
+/// names, so they can be cached forever.
+pub async fn dashboard_asset(Path(file): Path<String>) -> Response {
+    let body = match file.as_str() {
+        "alpine-3.17.4.min.js" => ALPINE_JS,
+        "chart-4.4.2.umd.js" => CHART_JS,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Security headers for the dashboard pages. The CSP allows scripts only
+/// from this server (Alpine needs `unsafe-eval` for its inline expressions),
+/// and network access only back to it (including the Debug Console's
+/// WebSocket), so even a tampered script couldn't send the admin key
+/// elsewhere. `frame-ancestors 'none'` stops clickjacking.
+fn page_headers(headers: &HeaderMap) -> [(HeaderName, String); 4] {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .filter(|h| {
+            h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
+        });
+    let ws = host
+        .map(|h| format!(" ws://{h} wss://{h}"))
+        .unwrap_or_default();
+    [
+        (
+            header::CONTENT_SECURITY_POLICY,
+            format!(
+                "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; \
+                 style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                 connect-src 'self'{ws}; base-uri 'none'; form-action 'none'; \
+                 frame-ancestors 'none'"
+            ),
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        (header::REFERRER_POLICY, "no-referrer".into()),
+        (header::X_FRAME_OPTIONS, "DENY".into()),
+    ]
+}
+
+pub async fn dashboard_page(headers: HeaderMap) -> Response {
+    (page_headers(&headers), Html(DASHBOARD_HTML)).into_response()
 }
 
 /// `GET /dashboard/apps/{id}` — dedicated single-tenant view. Self-contained
@@ -59,14 +114,14 @@ pub async fn dashboard_page() -> Html<&'static str> {
 /// itself handles 401/404 cleanly. That keeps this handler stateless and lets
 /// an app owner bookmark their URL even before the operator has merged the
 /// `apps.d/` file (they'll see a graceful auth gate, not a server error).
-pub async fn dashboard_app_page(Path(app_id): Path<String>) -> Html<String> {
+pub async fn dashboard_app_page(Path(app_id): Path<String>, headers: HeaderMap) -> Response {
     let id_json = js_string_literal(&app_id);
     let html = DASHBOARD_APP_HTML.replacen(
         "<script>",
         &format!("<script>window.APP_ID = {id_json};</script>\n<script>"),
         1,
     );
-    Html(html)
+    (page_headers(&headers), Html(html)).into_response()
 }
 
 /// Render `s` as a safe JavaScript string literal (including the surrounding
@@ -138,9 +193,9 @@ mod js_literal_tests {
 ///   2. A per-app `viewer_key` (declared inside an app's config file) — read
 ///      access scoped to `/dashboard/api/apps/{id}/*` for *that* app's id.
 ///
-/// The key may be passed via:
-///   - `X-Admin-Key: <key>` header  (API calls)
-///   - `?key=<key>` query parameter  (SSE stream — EventSource can't set headers)
+/// The key is passed in the `X-Admin-Key` header only — never in the URL,
+/// where reverse proxies and browsers would log it. (The dashboard reads the
+/// live stream with `fetch()`, which can set headers.)
 pub async fn require_admin_key(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -174,25 +229,11 @@ pub async fn require_admin_key(
         .into_response()
 }
 
-fn extract_provided_key(req: &Request) -> String {
-    let from_header = req
-        .headers()
+fn extract_provided_key(req: &Request) -> &str {
+    req.headers()
         .get("x-admin-key")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !from_header.is_empty() {
-        return from_header.to_string();
-    }
-    req.uri()
-        .query()
-        .and_then(|q| {
-            q.split('&').find_map(|p| {
-                let mut kv = p.splitn(2, '=');
-                (kv.next() == Some("key")).then(|| kv.next().unwrap_or(""))
-            })
-        })
         .unwrap_or("")
-        .to_string()
 }
 
 /// Pull the `{id}` segment from a per-app dashboard URL. Returns None for any
@@ -585,7 +626,12 @@ pub async fn app_health(
 
 pub async fn process_info(State(state): State<Arc<AppState>>) -> Json<Value> {
     let uptime_secs = START_TIME.elapsed().as_secs();
-    let snap = state.process.sample();
+    // Sampling reads /proc (on Linux, one entry per open fd), so keep it off
+    // the async worker threads.
+    let process = state.process.clone();
+    let snap = tokio::task::spawn_blocking(move || process.sample())
+        .await
+        .unwrap_or_default();
     Json(json!({
         "version":               env!("CARGO_PKG_VERSION"),
         "uptime_secs":           uptime_secs,
@@ -783,7 +829,17 @@ pub async fn throughput(
 // the middleware because the path doesn't contain `/apps/{id}/`).
 
 pub async fn config_redacted(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(state.config.redacted())
+    // Global settings are fixed at boot; apps come from the live registry so
+    // the view is current after a reload.
+    let mut config = state.config.redacted();
+    let apps: Vec<Value> = state
+        .apps
+        .all_apps()
+        .iter()
+        .map(|app| crate::config::redact_app(app))
+        .collect();
+    config["apps"] = Value::Array(apps);
+    Json(config)
 }
 
 fn humanize_secs(s: u64) -> String {
@@ -864,13 +920,6 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
             webhook_overflows: metric_sum(&families, "pusher_webhook_queue_overflows_total"),
         },
     }
-}
-
-// Unused — kept here to satisfy `metrics::MESSAGES_PUBLISHED` cross-reference
-// callers may have. Drop if rustc reports it dead.
-#[allow(dead_code)]
-fn _bind_metrics() {
-    let _ = &metrics::MESSAGES_PUBLISHED;
 }
 
 fn metric_sum(families: &[MetricFamily], name: &str) -> f64 {

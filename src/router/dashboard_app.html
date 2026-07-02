@@ -4,9 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>pusher-server · per-app</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<script src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+<link rel="icon" href="data:,">
+<!-- Vendored, pinned copies served by the server itself (see src/router/assets/). -->
+<script src="/dashboard/assets/alpine-3.17.4.min.js" defer></script>
+<script src="/dashboard/assets/chart-4.4.2.umd.js"></script>
 <style>
   :root {
     --bg: #07080f; --surface: #0d0e1a; --card: rgba(255,255,255,0.03);
@@ -50,9 +51,37 @@
   button:hover:not(.active) { background: rgba(255,255,255,0.05); }
   a { color: var(--cyan); text-decoration: none; }
   a:hover { text-decoration: underline; }
+  input { font: inherit; color: inherit; }
+  [x-cloak] { display: none !important; }
+
+  /* The few layout utilities this page uses (it used to load Tailwind's
+     in-browser compiler from a CDN, which Tailwind says not to use in
+     production). Values match Tailwind's. */
+  .flex { display: flex; } .flex-wrap { flex-wrap: wrap; }
+  .items-center { align-items: center; } .justify-between { justify-content: space-between; }
+  .grid { display: grid; } .grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (min-width: 768px) {
+    .md\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .md\:grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+  .gap-1 { gap: .25rem; } .gap-2 { gap: .5rem; } .gap-4 { gap: 1rem; } .gap-6 { gap: 1.5rem; }
+  .space-y-6 > :not([hidden]) ~ :not([hidden]) { margin-top: 1.5rem; }
+  .p-6 { padding: 1.5rem; } .px-3 { padding-left: .75rem; padding-right: .75rem; }
+  .py-2 { padding-top: .5rem; padding-bottom: .5rem; }
+  .mt-1 { margin-top: .25rem; } .mt-2 { margin-top: .5rem; } .mt-24 { margin-top: 6rem; }
+  .mb-1 { margin-bottom: .25rem; } .mb-3 { margin-bottom: .75rem; } .mb-4 { margin-bottom: 1rem; }
+  .mx-auto { margin-left: auto; margin-right: auto; }
+  .w-full { width: 100%; } .max-w-md { max-width: 28rem; } .max-w-7xl { max-width: 80rem; }
+  .text-xs { font-size: .75rem; line-height: 1rem; } .text-sm { font-size: .875rem; line-height: 1.25rem; }
+  .text-2xl { font-size: 1.5rem; line-height: 2rem; } .font-bold { font-weight: 700; }
+  .text-right { text-align: right; } .text-center { text-align: center; }
+  .text-red-400 { color: #f87171; }
+  .rounded { border-radius: .25rem; } .border { border-width: 1px; border-style: solid; }
+  .border-white\/10 { border-color: rgba(255, 255, 255, .1); } .bg-transparent { background-color: transparent; }
+  .chart-box { position: relative; height: 220px; }
 </style>
 </head>
-<body x-data="dashboardApp()" x-init="init()" class="p-6">
+<body x-data="dashboardApp()" class="p-6" x-cloak>
 
   <!-- ── Auth gate ───────────────────────────────────────────────────────── -->
   <template x-if="!authed">
@@ -136,7 +165,7 @@
             </template>
           </div>
         </div>
-        <canvas id="throughputChart" height="80"></canvas>
+        <div class="chart-box"><canvas id="throughputChart"></canvas></div>
       </div>
 
       <div class="grid md:grid-cols-2 gap-6">
@@ -228,9 +257,12 @@
   </template>
 
 <script>
-// The server-rendered handler injects window.APP_ID and window.AUTH_ENABLED
-// before this script runs. Both are JSON-escaped — never raw HTML.
+// The server-rendered handler injects window.APP_ID before this script
+// runs, as a JSON-escaped string literal — never raw HTML.
 function dashboardApp() {
+  // Kept out of Alpine's reactive state: its proxies break Chart.js.
+  let chart = null;
+  let timer = null;
   return {
     appId: window.APP_ID || '',
     authed: false,
@@ -244,7 +276,6 @@ function dashboardApp() {
     errors: [],
     connections: [],
     window: '1m',
-    chart: null,
     lastTick: '—',
 
     async init() {
@@ -285,23 +316,40 @@ function dashboardApp() {
     },
 
     startRefresh() {
+      clearInterval(timer);
       this.refresh();
       // Per-app refresh: 2 s is plenty for an at-a-glance tenant view.
-      setInterval(() => this.refresh(), 2000);
+      timer = setInterval(() => this.refresh(), 2000);
+    },
+
+    /// Key revoked or rotated while the page was open: back to the gate.
+    logout(message) {
+      clearInterval(timer);
+      chart?.destroy();
+      chart = null;
+      sessionStorage.removeItem('pusher_admin_key');
+      this.authed = false;
+      this.authError = message;
     },
 
     async refresh() {
       const id = encodeURIComponent(this.appId);
       const auth = { headers: { 'X-Admin-Key': this.key } };
+      let unauthorized = false;
+      const get = (path) => fetch(path, auth).then(r => {
+        if (r.status === 401) unauthorized = true;
+        return r.ok ? r.json() : null;
+      }).catch(() => null);
       const [d, h, c, e, er, cn, t] = await Promise.all([
-        fetch(`/dashboard/api/apps/${id}`,             auth).then(r => r.ok ? r.json() : null),
-        fetch(`/dashboard/api/apps/${id}/health`,      auth).then(r => r.ok ? r.json() : null),
-        fetch(`/dashboard/api/apps/${id}/channels`,    auth).then(r => r.ok ? r.json() : null),
-        fetch(`/dashboard/api/apps/${id}/events`,      auth).then(r => r.ok ? r.json() : null),
-        fetch(`/dashboard/api/apps/${id}/errors`,      auth).then(r => r.ok ? r.json() : null),
-        fetch(`/dashboard/api/apps/${id}/connections`, auth).then(r => r.ok ? r.json() : null),
-        fetch(`/dashboard/api/apps/${id}/throughput?window=${this.window}`, auth).then(r => r.ok ? r.json() : null),
+        get(`/dashboard/api/apps/${id}`),
+        get(`/dashboard/api/apps/${id}/health`),
+        get(`/dashboard/api/apps/${id}/channels`),
+        get(`/dashboard/api/apps/${id}/events`),
+        get(`/dashboard/api/apps/${id}/errors`),
+        get(`/dashboard/api/apps/${id}/connections`),
+        get(`/dashboard/api/apps/${id}/throughput?window=${this.window}`),
       ]);
+      if (unauthorized) { this.logout('key no longer valid'); return; }
       if (d)  this.detail = d;
       if (h)  this.health = h;
       if (c)  this.channels = (c.channels || []).sort((a,b) => b.subscribers - a.subscribers);
@@ -320,8 +368,8 @@ function dashboardApp() {
       const data = buckets.map(b => b.count);
       const ctx = document.getElementById('throughputChart');
       if (!ctx) return;
-      if (!this.chart) {
-        this.chart = new Chart(ctx, {
+      if (!chart) {
+        chart = new Chart(ctx, {
           type: 'line',
           data: { labels, datasets: [{
             label: 'msg/bucket', data, borderColor: '#f97316',
@@ -338,9 +386,9 @@ function dashboardApp() {
           },
         });
       } else {
-        this.chart.data.labels = labels;
-        this.chart.data.datasets[0].data = data;
-        this.chart.update('none');
+        chart.data.labels = labels;
+        chart.data.datasets[0].data = data;
+        chart.update('none');
       }
     },
 

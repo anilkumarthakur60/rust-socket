@@ -138,7 +138,7 @@ Each entry in the `apps` array represents an isolated application.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `admin.enabled` | bool | `true` | Mount the dashboard at `/dashboard` and the admin API at `/dashboard/api/*` |
-| `admin.key` | string \| null | `null` | Bearer key required on admin API requests (`X-Admin-Key` header, or `?key=` for the SSE stream). Compared in constant time. Supports `${ENV_VAR}` indirection so you can keep the secret out of `config.json` on disk |
+| `admin.key` | string \| null | `null` | Key required on admin API requests, in the `X-Admin-Key` header (never accepted in the URL). Required when the dashboard is enabled. Compared in constant time. Supports `${ENV_VAR}` indirection so you can keep the secret out of `config.json` on disk |
 
 ## Environment variables
 

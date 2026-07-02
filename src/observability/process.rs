@@ -34,7 +34,7 @@ impl ProcessSampler {
         let pid_u32 = std::process::id();
         let pid = Pid::from(pid_u32 as usize);
         let system = System::new_with_specifics(
-            RefreshKind::new().with_processes(ProcessRefreshKind::everything()),
+            RefreshKind::new().with_processes(ProcessRefreshKind::new().with_cpu().with_memory()),
         );
         Self {
             pid,
@@ -51,7 +51,9 @@ impl ProcessSampler {
         let Ok(mut sys) = self.system.lock() else {
             return snap;
         };
-        sys.refresh_process_specifics(self.pid, ProcessRefreshKind::everything());
+        // CPU and memory only: "everything" would also re-read the process's
+        // environment (which holds the secrets), command line, disk I/O, …
+        sys.refresh_process_specifics(self.pid, ProcessRefreshKind::new().with_cpu().with_memory());
         if let Some(p) = sys.process(self.pid) {
             snap.cpu_percent = Some(p.cpu_usage());
             // sysinfo returns memory in bytes since 0.30.

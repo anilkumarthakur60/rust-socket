@@ -49,3 +49,88 @@ async fn debug_console_requires_admin_key() {
     assert_eq!(status, 200);
     assert!(v["auth"].as_str().unwrap().starts_with("sec-key:"));
 }
+
+#[tokio::test]
+async fn admin_key_only_in_header_and_no_secrets_leak() {
+    let mut app = test_app();
+    app.webhooks = vec![pusher_server::config::WebhookConfig {
+        url: "https://example.com/hook".into(),
+        event_types: vec!["channel_occupied".into()],
+        secret: Some("webhook-signing-secret".into()),
+    }];
+    let extra = format!(r#""admin": {{ "enabled": true, "key": "{ADMIN}" }}"#);
+    let addr = start_with(app, &extra).await;
+    let client = reqwest::Client::new();
+
+    // A key in the URL ends up in proxy logs; it is not accepted.
+    let r = client
+        .get(format!("http://{addr}/dashboard/api/apps?key={ADMIN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    let body = client
+        .get(format!("http://{addr}/dashboard/api/apps"))
+        .header("x-admin-key", ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!body.contains("webhook-signing-secret"), "{body}");
+    assert!(body.contains(r#""secret_set":true"#), "{body}");
+
+    // Live stream with the header.
+    let r = client
+        .get(format!("http://{addr}/dashboard/api/stream"))
+        .header("x-admin-key", ADMIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let p: Value = client
+        .get(format!("http://{addr}/dashboard/api/process"))
+        .header("x-admin-key", ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(p["rss_mb"].as_u64().is_some(), "{p}");
+}
+
+#[tokio::test]
+async fn dashboard_pages_are_self_contained() {
+    let extra = format!(r#""admin": {{ "enabled": true, "key": "{ADMIN}" }}"#);
+    let addr = start_with(test_app(), &extra).await;
+    for page in ["/dashboard", "/dashboard/apps/sec-app"] {
+        let r = reqwest::get(format!("http://{addr}{page}")).await.unwrap();
+        let csp = r.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        let html = r.text().await.unwrap();
+        assert!(!html.contains("cdn."), "{page} still loads from a CDN");
+        assert!(
+            !html.contains("x-init=\"init()\""),
+            "{page} would init twice"
+        );
+    }
+    for asset in ["alpine-3.17.4.min.js", "chart-4.4.2.umd.js"] {
+        let r = reqwest::get(format!("http://{addr}/dashboard/assets/{asset}"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{asset}");
+        assert!(r.bytes().await.unwrap().len() > 10_000);
+    }
+    let missing = reqwest::get(format!("http://{addr}/dashboard/assets/other.js"))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+}

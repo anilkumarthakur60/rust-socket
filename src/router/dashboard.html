@@ -4,9 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Pusher Server · Dashboard</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<script src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+<link rel="icon" href="data:,">
+<!-- Vendored, pinned copies served by the server itself (see src/router/assets/). -->
+<script src="/dashboard/assets/alpine-3.17.4.min.js" defer></script>
+<script src="/dashboard/assets/chart-4.4.2.umd.js"></script>
 <style>
   :root {
     --bg:       #07080f;
@@ -496,7 +497,7 @@
   }
 </style>
 </head>
-<body x-data="dashboard()" x-init="init()" x-cloak>
+<body x-data="dashboard()" x-cloak>
 
 <!-- Auth Gate -->
 <div class="auth-backdrop" x-show="needsAuth" x-transition.opacity>
@@ -1244,6 +1245,12 @@
 <script>
 function dashboard() {
   const HIST = 60;
+  // Chart.js objects must not live in Alpine's reactive state (its proxies
+  // break Chart.js internals), so they're kept here.
+  const charts = { conn: null, msg: null, throughput: null };
+  // Live-stream abort handle and timers, cleared on sign-out.
+  let stream = null;
+  let timers = [];
 
   return {
     needsAuth: true,
@@ -1257,8 +1264,6 @@ function dashboard() {
     loadingChannels: {},
     expandedApp:   null,
     currentTime:   '',
-    connChart:     null,
-    msgChart:      null,
     history: {
       conn: Array(HIST).fill(0),
       chan:  Array(HIST).fill(0),
@@ -1307,13 +1312,13 @@ function dashboard() {
       polling: null,
     },
     throughput: {
-      window: '1m', buckets: [], total: 0, chart: null, polling: null,
+      window: '1m', buckets: [], total: 0, polling: null,
     },
     pollers: {},  // pageName -> intervalId, for setPage to stop the previous page's polling
 
     init() {
       const stored = sessionStorage.getItem('admin_key');
-      if (stored !== null) { this.authKey = stored; this.boot(); }
+      if (stored) { this.authKey = stored; this.boot(); }
       setInterval(() => {
         const d = new Date();
         this.currentTime = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -1328,24 +1333,37 @@ function dashboard() {
     },
 
     boot() {
+      this.stopAll();
       this.needsAuth = false;
       this.$nextTick(() => {
         this.initCharts();
-        this.connectSSE();
+        this.streamMetrics();
         this.fetchApps();
         this.fetchProcess();
         this.fetchTopChannels();
         // Refresh process info + top channels every few seconds.
-        setInterval(() => this.fetchProcess(),    5_000);
-        setInterval(() => this.fetchTopChannels(),5_000);
+        timers.push(setInterval(() => this.fetchProcess(),     5_000));
+        timers.push(setInterval(() => this.fetchTopChannels(), 5_000));
       });
     },
 
-    signOut() {
+    /// Stop the live stream, pollers and charts (sign-out / re-login).
+    stopAll() {
+      if (stream) { stream.abort(); stream = null; }
+      timers.forEach(clearInterval);
+      timers = [];
+      Object.values(this.pollers).forEach(id => id && clearInterval(id));
+      this.pollers = {};
+      Object.keys(charts).forEach(k => { charts[k]?.destroy(); charts[k] = null; });
+      this.connected = false;
+    },
+
+    signOut(message = '') {
+      this.stopAll();
       sessionStorage.removeItem('admin_key');
       this.needsAuth = true;
       this.authKey = '';
-      this.connected = false;
+      this.authError = message;
     },
 
     apiHeaders() {
@@ -1354,40 +1372,62 @@ function dashboard() {
       return h;
     },
 
-    connectSSE() {
-      const url = '/dashboard/api/stream' + (this.authKey ? `?key=${encodeURIComponent(this.authKey)}` : '');
-      const es = new EventSource(url);
-      es.addEventListener('metrics', (e) => {
+    /// Live metrics over SSE, read with fetch() so the admin key travels in
+    /// a header (EventSource can't set headers, and a key in the URL ends up
+    /// in proxy logs). Reconnects every 4 s; stops on 401.
+    async streamMetrics() {
+      const ctl = new AbortController();
+      stream = ctl;
+      while (!ctl.signal.aborted) {
         try {
-          const data = JSON.parse(e.data);
-          const oldPub = this.snap.counters?.messages_published ?? 0;
-          this.snap = data;
-          this.connected = true;
-          const push = (arr, v) => { arr.push(v); if (arr.length > HIST) arr.shift(); };
-          push(this.history.conn, data.total_connections);
-          push(this.history.chan, data.total_channels);
-          push(this.history.pub, data.counters?.messages_published ?? 0);
-          push(this.history.del, data.counters?.messages_delivered ?? 0);
-          push(this.history.msgs, Math.max(0, (data.counters?.messages_published ?? 0) - oldPub));
-          this.apps = this.apps.map(a => {
-            const live = data.apps.find(x => x.id === a.id);
-            return live ? { ...a, connections: live.connections, channels: live.channels, enabled: live.enabled } : a;
-          });
-          this.updateCharts();
-          this.updateSparks();
-        } catch (_) {}
-      });
-      es.onerror = () => {
+          const r = await fetch('/dashboard/api/stream', { headers: this.apiHeaders(), signal: ctl.signal });
+          if (r.status === 401) { this.signOut('Invalid admin key'); return; }
+          if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+          const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+          let buf = '';
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += value;
+            let end;
+            while ((end = buf.indexOf('\n\n')) >= 0) {
+              const block = buf.slice(0, end);
+              buf = buf.slice(end + 2);
+              const lines = block.split('\n');
+              const data = lines.filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n');
+              if (data && lines.includes('event: metrics')) this.onMetrics(JSON.parse(data));
+            }
+          }
+        } catch (_) {
+          if (ctl.signal.aborted) return;
+        }
         this.connected = false;
-        setTimeout(() => this.connectSSE(), 4000);
-        es.close();
-      };
+        await new Promise(res => setTimeout(res, 4000));
+      }
+    },
+
+    onMetrics(data) {
+      const oldPub = this.snap.counters?.messages_published ?? 0;
+      this.snap = data;
+      this.connected = true;
+      const push = (arr, v) => { arr.push(v); if (arr.length > HIST) arr.shift(); };
+      push(this.history.conn, data.total_connections);
+      push(this.history.chan, data.total_channels);
+      push(this.history.pub, data.counters?.messages_published ?? 0);
+      push(this.history.del, data.counters?.messages_delivered ?? 0);
+      push(this.history.msgs, Math.max(0, (data.counters?.messages_published ?? 0) - oldPub));
+      this.apps = this.apps.map(a => {
+        const live = data.apps.find(x => x.id === a.id);
+        return live ? { ...a, connections: live.connections, channels: live.channels, enabled: live.enabled } : a;
+      });
+      this.updateCharts();
+      this.updateSparks();
     },
 
     async fetchApps() {
       try {
         const r = await fetch('/dashboard/api/apps', { headers: this.apiHeaders() });
-        if (r.status === 401) { this.needsAuth = true; return; }
+        if (r.status === 401) { this.signOut('Invalid admin key'); return; }
         const d = await r.json();
         this.apps = d.apps || [];
       } catch (_) {}
@@ -1539,14 +1579,14 @@ function dashboard() {
         stack: 'all',
       }));
 
-      if (this.throughput.chart) {
-        this.throughput.chart.data.labels   = labels;
-        this.throughput.chart.data.datasets = datasets;
-        this.throughput.chart.update('none');
+      if (charts.throughput) {
+        charts.throughput.data.labels   = labels;
+        charts.throughput.data.datasets = datasets;
+        charts.throughput.update('none');
         return;
       }
 
-      this.throughput.chart = new Chart(canvas, {
+      charts.throughput = new Chart(canvas, {
         type: 'line',
         data: { labels, datasets },
         options: {
@@ -1622,13 +1662,13 @@ function dashboard() {
           }
         });
       };
-      this.connChart = make(this.$refs.connChart, '#6366f1', 'Connections');
-      this.msgChart  = make(this.$refs.msgChart,  '#f97316', 'Msg/s');
+      charts.conn = make(this.$refs.connChart, '#6366f1', 'Connections');
+      charts.msg  = make(this.$refs.msgChart,  '#f97316', 'Msg/s');
     },
 
     updateCharts() {
-      if (this.connChart) { this.connChart.data.datasets[0].data = [...this.history.conn]; this.connChart.update('none'); }
-      if (this.msgChart)  { this.msgChart.data.datasets[0].data  = [...this.history.msgs]; this.msgChart.update('none'); }
+      if (charts.conn) { charts.conn.data.datasets[0].data = [...this.history.conn]; charts.conn.update('none'); }
+      if (charts.msg)  { charts.msg.data.datasets[0].data  = [...this.history.msgs]; charts.msg.update('none'); }
     },
 
     updateSparks() {
