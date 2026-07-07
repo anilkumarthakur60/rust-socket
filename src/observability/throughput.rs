@@ -121,13 +121,13 @@ impl ThroughputHistory {
             current.insert(app.id.clone(), 0);
         }
         for f in &families {
-            if f.get_name() != "pusher_messages_published_total" {
+            if f.name() != "pusher_messages_published_total" {
                 continue;
             }
-            for m in f.get_metric() {
-                if let Some(label) = m.get_label().iter().find(|l| l.get_name() == "app_id") {
-                    let app_id = label.get_value().to_string();
-                    let v = m.get_counter().get_value() as u64;
+            for m in &f.metric {
+                if let Some(label) = m.label.iter().find(|l| l.name() == "app_id") {
+                    let app_id = label.value().to_string();
+                    let v = m.counter.as_ref().map_or(0.0, |c| c.value()) as u64;
                     *current.entry(app_id).or_insert(0) += v;
                 }
             }

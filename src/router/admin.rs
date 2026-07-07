@@ -925,31 +925,32 @@ fn build_snapshot(state: &AppState) -> MetricsSnapshot {
 fn metric_sum(families: &[MetricFamily], name: &str) -> f64 {
     families
         .iter()
-        .filter(|f| f.get_name() == name)
-        .flat_map(|f| f.get_metric())
+        .filter(|f| f.name() == name)
+        .flat_map(|f| &f.metric)
         .map(metric_value)
-        .sum()
+        // Not `.sum()`: an empty float sum is -0.0, which the API would show.
+        .fold(0.0, |a, b| a + b)
 }
 
 fn metric_sum_label(families: &[MetricFamily], name: &str, label: &str, value: &str) -> f64 {
     families
         .iter()
-        .filter(|f| f.get_name() == name)
-        .flat_map(|f| f.get_metric())
+        .filter(|f| f.name() == name)
+        .flat_map(|f| &f.metric)
         .filter(|m| {
-            m.get_label()
+            m.label
                 .iter()
-                .any(|l| l.get_name() == label && l.get_value() == value)
+                .any(|l| l.name() == label && l.value() == value)
         })
         .map(metric_value)
-        .sum()
+        .fold(0.0, |a, b| a + b)
 }
 
 fn metric_value(m: &prometheus::proto::Metric) -> f64 {
-    if m.has_counter() {
-        m.get_counter().get_value()
-    } else if m.has_gauge() {
-        m.get_gauge().get_value()
+    if let Some(c) = m.counter.as_ref() {
+        c.value()
+    } else if let Some(g) = m.gauge.as_ref() {
+        g.value()
     } else {
         0.0
     }
