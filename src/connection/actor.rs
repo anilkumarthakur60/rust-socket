@@ -222,8 +222,9 @@ pub async fn run(
     // send a Close frame, and exit.
     loop {
         // The per-app drain branch sits between the global shutdown and the
-        // socket reader so that an app removed from `apps.d/` cleanly closes
-        // its sockets without waiting for global shutdown or an idle timeout.
+        // socket reader so that an app removed from config (or disabled)
+        // cleanly closes its sockets without waiting for global shutdown or
+        // an idle timeout.
         // We use `async {}` to inline the "no drain channel" case as an
         // infinitely-pending future — keeps the select! shape uniform.
         let app_drain_fired = async {
@@ -256,7 +257,7 @@ pub async fn run(
             drain = &mut app_drain_fired => {
                 if drain {
                     info!(
-                        "per-app drain signalled (app removed from config), closing socket={}",
+                        "per-app drain signalled (app removed or disabled), closing socket={}",
                         actor.socket_id
                     );
                     let _ = actor.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
@@ -1073,11 +1074,11 @@ fn build_client_limiter(app: &AppConfig, config: &Config) -> Limiter {
     )
 }
 
-/// Refuse a connection that is over a limit: a `pusher:error` for SDKs that
-/// surface it, then a close frame whose code tells Pusher SDKs whether to
-/// reconnect (4004: no, 4100: yes, with backoff). Without a close code SDKs
-/// reconnect promptly, which turns a server at capacity into a storm.
-async fn reject(socket: WebSocket, code: u16, message: &'static str) {
+/// Refuse a connection: a `pusher:error` for SDKs that surface it, then a
+/// close frame whose code tells Pusher SDKs whether to reconnect (4001, 4003,
+/// 4004: no; 4100: yes, with backoff). Without a close code SDKs reconnect
+/// promptly, which turns a server at capacity into a storm.
+pub async fn reject(socket: WebSocket, code: u16, message: &'static str) {
     let (mut sink, _) = socket.split();
     let error = ServerEvent::error(u32::from(code), message).to_frame();
     let _ = sink.send(Message::Text(error)).await;

@@ -36,11 +36,11 @@ pub async fn sse_handler(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let app = state
-        .apps
-        .get_by_key(&app_key)
-        .filter(|a| a.enabled)
-        .ok_or_else(|| AppError::AppNotFound(app_key))?;
+    let app = match state.apps.get_by_key(&app_key) {
+        Some(app) if app.enabled => app,
+        Some(_) => return Err(AppError::AppDisabled(app_key)),
+        None => return Err(AppError::AppNotFound(app_key)),
+    };
 
     // SSE has no auth or sign-in, so private, presence and `#` channels are out.
     if ChannelType::from_name(&channel_name).requires_auth()

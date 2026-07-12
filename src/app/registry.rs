@@ -10,11 +10,12 @@ use tokio::sync::watch;
 /// `apps[]` + `apps.d/`), and the only way to add, remove, or modify one is to
 /// edit a file and reload (SIGHUP) or restart. No HTTP endpoint can mutate this.
 ///
-/// Each app also carries a `watch::Sender<bool>` that's set to `true` when the
-/// app is removed via SIGHUP. Connection actors clone the receiver and use it
-/// as a per-app drain signal: removing an app from `apps.d/` cleanly closes
-/// every socket for *that* tenant with a Pusher 4200 reconnect frame, while
-/// leaving every other tenant untouched.
+/// Each app also carries a `watch::Sender<bool>` that's set to `true` when a
+/// reload removes or disables the app. Connection actors clone the receiver
+/// and use it as a per-app drain signal: removing an app from `apps.d/` (or
+/// setting `enabled: false`) cleanly closes every socket for *that* tenant
+/// with a Pusher 4200 reconnect frame, while leaving every other tenant
+/// untouched.
 ///
 /// Entries are `Arc<AppConfig>`: lookups are a refcount bump, and a reload
 /// replaces an app's `Arc` only when its config actually changed, so live
@@ -78,9 +79,10 @@ impl AppRegistry {
     ///
     /// For *removed* apps: the per-app drain watch is fired, which causes
     /// every live socket for that tenant to send a Pusher 4200 frame and close
-    /// cleanly. New WebSocket upgrades and REST publishes for those apps start
-    /// failing with `AppNotFound` immediately. Other apps are untouched.
-    /// Adds and updates take effect on the next operation.
+    /// cleanly. New WebSocket upgrades (4001) and REST calls (404) for those
+    /// apps fail immediately. Other apps are untouched. *Disabling* an app
+    /// fires its drain the same way; new upgrades then get 4003 and REST
+    /// calls 403. Adds and other updates take effect on the next operation.
     pub fn replace_apps(&self, new_apps: Vec<AppConfig>) -> RegistryDiff {
         let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let old_ids: std::collections::HashSet<String> =
@@ -126,13 +128,19 @@ impl AppRegistry {
                     self.by_key.remove_if(&e.key, |_, v| v.id == app.id);
                 }
             }
+            let disabled_now = existing.as_ref().is_some_and(|e| e.enabled) && !app.enabled;
             let app = Arc::new(app);
             self.by_id.insert(app.id.clone(), app.clone());
             self.by_key.insert(app.key.clone(), app.clone());
-            if !was_present {
-                // First-time add → create a fresh drain watch.
+            if !was_present || disabled_now {
+                // First-time add → create a fresh drain watch. Disabled →
+                // close the app's sockets like a removal (after the new
+                // config is in place, so reconnects see 4003), and start a
+                // fresh watch for when it's enabled again.
                 let (tx, _) = watch::channel(false);
-                self.drain.insert(app.id.clone(), tx);
+                if let Some(old) = self.drain.insert(app.id.clone(), tx) {
+                    let _ = old.send(true);
+                }
             }
             if was_present {
                 updated.push(app.id.clone());

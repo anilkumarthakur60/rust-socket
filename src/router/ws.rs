@@ -2,7 +2,7 @@ use crate::{connection, metrics, router::state::AppState};
 use axum::{
     extract::{ConnectInfo, Path, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -12,6 +12,10 @@ const WS_BUFFER_SIZE: usize = 4 * 1024;
 /// `max_event_payload_kb` of data.
 const WS_FRAME_OVERHEAD: usize = 16 * 1024;
 
+/// Pusher's wording for close codes 4001 and 4003.
+const APP_NOT_FOUND: &str = "Application does not exist";
+const APP_DISABLED: &str = "Application disabled";
+
 /// `GET /app/{app_key}` — Pusher JS SDK WebSocket endpoint.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -19,16 +23,43 @@ pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    let app = match state.apps.get_by_key(&app_key) {
-        Some(a) if a.enabled => a,
-        _ => return StatusCode::NOT_FOUND.into_response(),
+) -> Response {
+    // tungstenite defaults to 128 KiB read and write buffers and accepts
+    // 64 MiB messages. Pusher frames are small, so those defaults cost
+    // ~100 KB of RAM per idle socket and let one client make the server
+    // buffer megabytes before our own size check runs.
+    let max_frame = state.config.max_event_payload_kb * 1024 + WS_FRAME_OVERHEAD;
+    let ws = ws
+        .read_buffer_size(WS_BUFFER_SIZE)
+        .write_buffer_size(WS_BUFFER_SIZE)
+        .max_write_buffer_size(max_frame.max(WS_BUFFER_SIZE) * 4)
+        .max_message_size(max_frame)
+        .max_frame_size(max_frame);
+
+    // An unknown or disabled app is refused over the socket with a Pusher
+    // error and close code (4001 / 4003), which tells SDKs to stop. A plain
+    // 404 looks like a network failure to them, and they retry forever.
+    let Some(app) = state.apps.get_by_key(&app_key) else {
+        return ws.on_upgrade(|socket| connection::reject(socket, 4001, APP_NOT_FOUND));
+    };
+    // Take the app's drain signal *before* re-reading the app: a reload that
+    // removes or disables it is then either visible below or fires the
+    // signal, so no socket slips through to a disabled app.
+    let app_drain = state.apps.drain_watch(&app.id);
+    let app = match state.apps.get_by_id(&app.id) {
+        Some(app) if app.enabled => app,
+        Some(_) => {
+            return ws.on_upgrade(|socket| connection::reject(socket, 4003, APP_DISABLED));
+        }
+        None => {
+            return ws.on_upgrade(|socket| connection::reject(socket, 4001, APP_NOT_FOUND));
+        }
     };
 
     // Refuse the upgrade if shutdown is already in progress. `shutdown.changed()`
     // inside the actor only fires on *future* transitions, so a fresh connection
     // accepted during the drain window would otherwise stay alive until natural
-    // close. 503 + Retry-After lets clients reconnect to a healthy node.
+    // close. 503 + Retry-After makes clients retry once the server is back.
     if *state.shutdown.borrow() {
         metrics::CONNECTIONS_SHED
             .with_label_values(&["shutting_down"])
@@ -63,35 +94,24 @@ pub async fn ws_handler(
     let webhook_tx = state.webhook_tx.clone();
     let config = state.config.clone();
     let shutdown = state.shutdown.clone();
-    let app_drain = state.apps.drain_watch(&app.id);
     let recorder = state.recorder.clone();
     let conn_registry = state.conn_registry.clone();
     let remote_ip = state.trusted_proxies.client_ip(remote.ip(), &headers);
 
-    // tungstenite defaults to 128 KiB read and write buffers and accepts
-    // 64 MiB messages. Pusher frames are small, so those defaults cost
-    // ~100 KB of RAM per idle socket and let one client make the server
-    // buffer megabytes before our own size check runs.
-    let max_frame = config.max_event_payload_kb * 1024 + WS_FRAME_OVERHEAD;
-    ws.read_buffer_size(WS_BUFFER_SIZE)
-        .write_buffer_size(WS_BUFFER_SIZE)
-        .max_write_buffer_size(max_frame.max(WS_BUFFER_SIZE) * 4)
-        .max_message_size(max_frame)
-        .max_frame_size(max_frame)
-        .on_upgrade(move |socket| {
-            connection::run(
-                socket,
-                app,
-                apps,
-                channels,
-                connections,
-                webhook_tx,
-                config,
-                shutdown,
-                app_drain,
-                recorder,
-                conn_registry,
-                Some(remote_ip),
-            )
-        })
+    ws.on_upgrade(move |socket| {
+        connection::run(
+            socket,
+            app,
+            apps,
+            channels,
+            connections,
+            webhook_tx,
+            config,
+            shutdown,
+            app_drain,
+            recorder,
+            conn_registry,
+            Some(remote_ip),
+        )
+    })
 }

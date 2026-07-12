@@ -10,6 +10,8 @@ use thiserror::Error;
 pub enum AppError {
     #[error("App not found: {0}")]
     AppNotFound(String),
+    #[error("App is disabled: {0}")]
+    AppDisabled(String),
     #[error("Invalid signature")]
     InvalidSignature,
 
@@ -35,6 +37,7 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = match &self {
             AppError::AppNotFound(_) => StatusCode::NOT_FOUND,
+            AppError::AppDisabled(_) => StatusCode::FORBIDDEN,
             AppError::InvalidSignature => StatusCode::FORBIDDEN,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::InvalidEventName(_) => StatusCode::BAD_REQUEST,

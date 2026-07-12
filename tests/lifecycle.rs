@@ -1,0 +1,86 @@
+//! App lifecycle: unknown and disabled app keys, and disabling an app by
+//! reload.
+
+mod common;
+
+use common::{
+    connect, post_signed, start_with, start_with_shutdown, test_app, Ws, APP_ID, APP_KEY,
+};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::{net::SocketAddr, time::Duration};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+
+/// Read until the server closes the socket. Returns the code of the last
+/// `pusher:error` it sent and the close code.
+async fn closing(mut ws: Ws) -> (Option<u64>, Option<u16>) {
+    timeout(Duration::from_secs(3), async {
+        let mut error = None;
+        while let Some(Ok(frame)) = ws.next().await {
+            match frame {
+                Message::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["event"] == "pusher:error" {
+                        error = v["data"]["code"].as_u64();
+                    }
+                }
+                Message::Close(f) => return (error, f.map(|f| u16::from(f.code))),
+                _ => {}
+            }
+        }
+        (error, None)
+    })
+    .await
+    .expect("socket was not closed")
+}
+
+/// Open a socket with `key`, expecting the server to refuse it.
+async fn refused(addr: SocketAddr, key: &str) -> (Option<u64>, Option<u16>) {
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/app/{key}"))
+        .await
+        .unwrap();
+    closing(ws).await
+}
+
+#[tokio::test]
+async fn unknown_app_key_is_refused_with_4001() {
+    let addr = start_with(test_app(), "").await;
+    // 4001 tells Pusher SDKs to stop; an HTTP 404 made them retry forever.
+    assert_eq!(refused(addr, "no-such-key").await, (Some(4001), Some(4001)));
+}
+
+#[tokio::test]
+async fn disabled_app_is_refused_with_4003() {
+    let mut app = test_app();
+    app.enabled = false;
+    let addr = start_with(app, "").await;
+    assert_eq!(refused(addr, APP_KEY).await, (Some(4003), Some(4003)));
+    let sse = reqwest::get(format!("http://{addr}/sse/{APP_KEY}/news"))
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), 403);
+}
+
+#[tokio::test]
+async fn disabling_an_app_closes_its_sockets() {
+    let (addr, registry, _shutdown) = start_with_shutdown(test_app(), "").await;
+    let (ws, _) = connect(addr).await;
+
+    let mut disabled = test_app();
+    disabled.enabled = false;
+    registry.replace_apps(vec![disabled]);
+
+    // Open sockets are told to reconnect (4200), and the reconnect is refused.
+    assert_eq!(closing(ws).await.0, Some(4200));
+    assert_eq!(refused(addr, APP_KEY).await, (Some(4003), Some(4003)));
+    let body = json!({ "name": "e", "channel": "news", "data": "{}" }).to_string();
+    let publish = post_signed(addr, &format!("/apps/{APP_ID}/events"), &body).await;
+    assert_eq!(publish, 403);
+
+    // Enabled again, it works as before.
+    registry.replace_apps(vec![test_app()]);
+    connect(addr).await;
+    let publish = post_signed(addr, &format!("/apps/{APP_ID}/events"), &body).await;
+    assert_eq!(publish, 200);
+}

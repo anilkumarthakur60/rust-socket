@@ -52,6 +52,18 @@ pub async fn start_with(app: AppConfig, extra: &str) -> SocketAddr {
 /// Like `start_with`, also returning the app registry so a test can reload
 /// apps (`replace_apps`) while connections are open.
 pub async fn start_with_registry(app: AppConfig, extra: &str) -> (SocketAddr, Arc<AppRegistry>) {
+    let (addr, registry, shutdown) = start_with_shutdown(app, extra).await;
+    // Keep the sender alive for the whole test process.
+    std::mem::forget(shutdown);
+    (addr, registry)
+}
+
+/// Like `start_with_registry`, also returning the shutdown switch: sending
+/// `true` starts a graceful shutdown, as SIGTERM does.
+pub async fn start_with_shutdown(
+    app: AppConfig,
+    extra: &str,
+) -> (SocketAddr, Arc<AppRegistry>, watch::Sender<bool>) {
     // Dashboard off unless the caller configures `admin` itself.
     let admin = if extra.contains("\"admin\"") {
         ""
@@ -69,8 +81,6 @@ pub async fn start_with_registry(app: AppConfig, extra: &str) -> (SocketAddr, Ar
     );
     let config: Arc<Config> = Arc::new(serde_json::from_str(&json).unwrap());
     let (tx, rx) = watch::channel(false);
-    // Keep the sender alive for the whole test process.
-    std::mem::forget(tx);
     let registry = Arc::new(AppRegistry::new(config.apps.clone()));
     let router = server::build(config, registry.clone(), rx).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -83,7 +93,7 @@ pub async fn start_with_registry(app: AppConfig, extra: &str) -> (SocketAddr, Ar
         .await
         .unwrap();
     });
-    (addr, registry)
+    (addr, registry, tx)
 }
 
 pub async fn start() -> SocketAddr {

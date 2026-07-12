@@ -17,6 +17,7 @@ const MAX_TIMESTAMP_SKEW_SECS: u64 = 600;
 /// official libraries verify.
 ///
 /// Also enforces:
+/// - the app must be enabled (`403` otherwise),
 /// - `auth_key` must equal the app's key,
 /// - `auth_timestamp` is required and within ±600 s (replay window),
 /// - `body_md5` is required for a non-empty body and must match it.
@@ -76,6 +77,10 @@ pub(super) fn verify_signed(
 
     if !verify_pusher_signature(&app.secret, method, path, &qs, &sig) {
         return Err(AppError::InvalidSignature);
+    }
+    // Checked after the signature, so only the app's owner learns it's off.
+    if !app.enabled {
+        return Err(AppError::AppDisabled(app.id.clone()));
     }
     Ok(app)
 }
