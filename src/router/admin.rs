@@ -860,16 +860,22 @@ fn humanize_secs(s: u64) -> String {
 
 // ── GET /dashboard/api/stream (SSE) ──────────────────────────────────────────
 
+/// One snapshot a second until shutdown. The stream must end then: graceful
+/// shutdown waits for in-flight HTTP responses, and this one is endless.
 pub async fn metrics_stream(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let mut shutdown = state.shutdown.clone();
     let stream = IntervalStream::new(interval(Duration::from_secs(1))).map(move |_| {
         let snapshot = build_snapshot(&state);
         let data = serde_json::to_string(&snapshot).unwrap_or_default();
         Ok::<_, Infallible>(Event::default().event("metrics").data(data))
     });
+    let stop = Box::pin(async move {
+        let _ = shutdown.wait_for(|stopping| *stopping).await;
+    });
 
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(futures_util::StreamExt::take_until(stream, stop)).keep_alive(KeepAlive::default())
 }
 
 // ── Snapshot builder ──────────────────────────────────────────────────────────

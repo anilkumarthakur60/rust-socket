@@ -1,5 +1,6 @@
-//! App lifecycle: unknown and disabled app keys, and disabling an app by
-//! reload.
+//! App lifecycle and shutdown: unknown and disabled app keys, disabling an
+//! app by reload, and long-lived HTTP streams (SSE, the dashboard's metrics
+//! stream) ending so a graceful shutdown can finish.
 
 mod common;
 
@@ -43,6 +44,20 @@ async fn refused(addr: SocketAddr, key: &str) -> (Option<u64>, Option<u16>) {
     closing(ws).await
 }
 
+/// Read a streaming response until it ends; panics if it's still open after
+/// 3 s. Returns the body.
+async fn ends(mut resp: reqwest::Response) -> String {
+    let mut body = String::new();
+    timeout(Duration::from_secs(3), async {
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            body.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .expect("stream still open");
+    body
+}
+
 #[tokio::test]
 async fn unknown_app_key_is_refused_with_4001() {
     let addr = start_with(test_app(), "").await;
@@ -83,4 +98,40 @@ async fn disabling_an_app_closes_its_sockets() {
     connect(addr).await;
     let publish = post_signed(addr, &format!("/apps/{APP_ID}/events"), &body).await;
     assert_eq!(publish, 200);
+}
+
+#[tokio::test]
+async fn sse_stream_ends_on_shutdown() {
+    let (addr, _, shutdown) = start_with_shutdown(test_app(), "").await;
+    let resp = reqwest::get(format!("http://{addr}/sse/{APP_KEY}/news"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    shutdown.send(true).unwrap();
+    ends(resp).await;
+}
+
+#[tokio::test]
+async fn dashboard_stream_ends_on_shutdown() {
+    let admin = r#""admin": { "enabled": true, "key": "admin-key" }"#;
+    let (addr, _, shutdown) = start_with_shutdown(test_app(), admin).await;
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/dashboard/api/stream"))
+        .header("x-admin-key", "admin-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    shutdown.send(true).unwrap();
+    ends(resp).await;
+}
+
+#[tokio::test]
+async fn sse_stream_ends_when_app_is_removed() {
+    let (addr, registry, _shutdown) = start_with_shutdown(test_app(), "").await;
+    let resp = reqwest::get(format!("http://{addr}/sse/{APP_KEY}/news"))
+        .await
+        .unwrap();
+    registry.replace_apps(vec![]);
+    ends(resp).await;
 }

@@ -48,6 +48,16 @@ pub async fn build(
     app_registry: Arc<AppRegistry>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Router> {
+    Ok(build_with_state(config, app_registry, shutdown).await?.0)
+}
+
+/// [`build`], also returning the shared state: `main` watches its connection
+/// count to finish a graceful shutdown as soon as every socket has closed.
+pub async fn build_with_state(
+    config: Arc<Config>,
+    app_registry: Arc<AppRegistry>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(Router, Arc<AppState>)> {
     metrics::init();
     admin::init();
 
@@ -205,9 +215,9 @@ pub async fn build(
             RandomRequestId,
         ))
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
 
-    Ok(router)
+    Ok((router, state))
 }
 
 // ── Request ID generator ──────────────────────────────────────────────────────

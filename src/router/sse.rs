@@ -29,14 +29,22 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 /// Only public channels are supported (no auth). Each connection gets a unique
 /// socket_id so subscriber counts and exclusion logic are correct across
 /// concurrent SSE connections. SSE streams count toward the same global,
-/// per-app and per-IP connection caps as WebSockets.
+/// per-app and per-IP connection caps as WebSockets. A stream ends on
+/// shutdown, or when a reload removes or disables the app; EventSource then
+/// reconnects by itself.
 pub async fn sse_handler(
     Path((app_key, channel_name)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let app = match state.apps.get_by_key(&app_key) {
+    let Some(found) = state.apps.get_by_key(&app_key) else {
+        return Err(AppError::AppNotFound(app_key));
+    };
+    // Take the drain signal before re-reading the app, as `ws_handler` does,
+    // so a reload that removes or disables the app can't be missed.
+    let app_drain = state.apps.drain_watch(&found.id);
+    let app = match state.apps.get_by_id(&found.id) {
         Some(app) if app.enabled => app,
         Some(_) => return Err(AppError::AppDisabled(app_key)),
         None => return Err(AppError::AppNotFound(app_key)),
@@ -131,7 +139,25 @@ pub async fn sse_handler(
         )),
         Err(_) => None, // lagged — drop and continue
     });
-    let inner = tokio_stream::iter(cached).chain(live);
+
+    // End the stream on shutdown, or when a reload removes or disables the
+    // app. An endless response would also hold up graceful shutdown, which
+    // waits for in-flight HTTP responses to finish.
+    let mut shutdown = state.shutdown.clone();
+    let stop = async move {
+        let drained = async {
+            match app_drain {
+                Some(mut rx) => drop(rx.wait_for(|drained| *drained).await),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = shutdown.wait_for(|stopping| *stopping) => {}
+            _ = drained => {}
+        }
+    };
+    let inner =
+        futures_util::StreamExt::take_until(tokio_stream::iter(cached).chain(live), Box::pin(stop));
 
     Ok(Sse::new(GuardedStream {
         inner,

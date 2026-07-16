@@ -1,7 +1,7 @@
 use axum::serve::ListenerExt;
 use config::{Config, LogFormat};
 use pusher_server::{app::AppRegistry, config, server};
-use std::sync::Arc;
+use std::{future::IntoFuture, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -140,7 +140,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
     // SIGHUP reloader. Reload mutates this registry in place.
     let app_registry = Arc::new(AppRegistry::new(config.apps.clone()));
 
-    let app = server::build(config.clone(), app_registry.clone(), shutdown_rx).await?;
+    let (app, state) =
+        server::build_with_state(config.clone(), app_registry.clone(), shutdown_rx.clone()).await?;
 
     // SIGHUP → re-read config + apps.d/ and apply the diff. Only the apps
     // change; global settings (rate_limit defaults, max_total_connections,
@@ -172,19 +173,40 @@ async fn run(config: Config) -> anyhow::Result<()> {
     // dashboard's "Active Connections" view can't show client IPs.
     let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
 
-    let grace = config.shutdown_grace_period_secs;
-    axum::serve(listener, make_service)
+    let grace = Duration::from_secs(config.shutdown_grace_period_secs);
+    let connections = state.connections.clone();
+    let server = axum::serve(listener, make_service)
         .with_graceful_shutdown(async move {
             wait_for_signal().await;
-            info!("Shutdown signalled, notifying connections (grace={grace}s)");
+            info!(
+                "Shutdown signalled, notifying connections (grace={}s)",
+                grace.as_secs()
+            );
             let _ = shutdown_tx.send(true);
-            // Give actors a window to flush their personal mpsc and close.
-            // axum::serve has already stopped accepting new TCP at this point,
-            // so the only work happening is the drain.
-            tokio::time::sleep(std::time::Duration::from_secs(grace)).await;
-            info!("Drain window elapsed, exiting");
+            // Sockets get a 4200 "reconnect" frame and close, SSE streams
+            // end. Stop as soon as they're all gone, or when the grace period
+            // is up. New upgrades are refused with 503 meanwhile.
+            let deadline = tokio::time::Instant::now() + grace;
+            while connections.total() > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            match connections.total() {
+                0 => info!("All connections closed"),
+                n => warn!("Grace period over with {n} connection(s) still open"),
+            }
         })
-        .await?;
+        .into_future();
+    // axum then stops accepting and waits for in-flight HTTP requests. Don't
+    // let one that never finishes keep the process alive.
+    let mut stopping = shutdown_rx;
+    let hard_stop = async move {
+        let _ = stopping.wait_for(|stopping| *stopping).await;
+        tokio::time::sleep(grace + Duration::from_secs(5)).await;
+    };
+    tokio::select! {
+        result = server => result?,
+        _ = hard_stop => warn!("HTTP requests still open after the grace period, exiting anyway"),
+    }
 
     info!("Server stopped");
     Ok(())
