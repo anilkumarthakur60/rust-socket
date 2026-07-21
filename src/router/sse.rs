@@ -2,6 +2,7 @@ use crate::{
     connection::RejectReason,
     error::{ApiResult, AppError},
     metrics,
+    observability::ErrorKind,
     protocol::ChannelType,
     pubsub::webhook::{self, WebhookEvent},
     router::state::AppState,
@@ -22,7 +23,10 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio_stream::{wrappers::BroadcastStream, StreamExt};
+use tokio_stream::{
+    wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
+    StreamExt,
+};
 
 /// `GET /sse/{app_key}/{channel_name}` — Server-Sent Events fallback.
 ///
@@ -30,8 +34,9 @@ use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 /// socket_id so subscriber counts and exclusion logic are correct across
 /// concurrent SSE connections. SSE streams count toward the same global,
 /// per-app and per-IP connection caps as WebSockets. A stream ends on
-/// shutdown, or when a reload removes or disables the app; EventSource then
-/// reconnects by itself.
+/// shutdown, when a reload removes or disables the app, or when the client
+/// falls `channel_capacity` messages behind (a WebSocket would get 4100);
+/// EventSource then reconnects by itself.
 pub async fn sse_handler(
     Path((app_key, channel_name)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -125,7 +130,7 @@ pub async fn sse_handler(
         remote_ip,
         app_id: app.id.clone(),
         channel_name: channel_name.clone(),
-        socket_id,
+        socket_id: socket_id.clone(),
     };
 
     // Cache channels: start with the last event, if any.
@@ -133,11 +138,31 @@ pub async fn sse_handler(
         .then(|| state.channels.cached(&app.id, &channel_name))
         .flatten()
         .map(|frame| Ok(Event::default().data(frame.as_str())));
-    let live = BroadcastStream::new(rx).filter_map(|result| match result {
+    let recorder = state.recorder.clone();
+    let app_id = app.id.clone();
+    let live = BroadcastStream::new(rx).map_while(move |result| match result {
         Ok(msg) => Some(Ok::<_, std::convert::Infallible>(
             Event::default().data(msg.payload.as_str()),
         )),
-        Err(_) => None, // lagged — drop and continue
+        // Same policy as WebSockets: a client that falls `channel_capacity`
+        // messages behind is disconnected rather than silently skipping
+        // them. EventSource reconnects by itself.
+        Err(BroadcastStreamRecvError::Lagged(missed)) => {
+            metrics::MESSAGES_DROPPED
+                .with_label_values(&[&app_id])
+                .inc_by(missed);
+            metrics::SLOW_CLIENT_DISCONNECTS
+                .with_label_values(&[&app_id])
+                .inc();
+            recorder.record_error(
+                ErrorKind::MessageDropped,
+                &app_id,
+                format!("slow SSE client disconnected after missing {missed} message(s)"),
+                Some(&channel_name),
+                Some(&socket_id),
+            );
+            None
+        }
     });
 
     // End the stream on shutdown, or when a reload removes or disables the

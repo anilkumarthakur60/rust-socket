@@ -135,3 +135,36 @@ async fn sse_stream_ends_when_app_is_removed() {
     registry.replace_apps(vec![]);
     ends(resp).await;
 }
+
+#[tokio::test]
+async fn slow_sse_client_is_disconnected() {
+    let mut app = test_app();
+    app.id = "slow-sse".into();
+    let (addr, _, _shutdown) = start_with_shutdown(app, r#""channel_capacity": 4"#).await;
+    let resp = reqwest::get(format!("http://{addr}/sse/{APP_KEY}/feed"))
+        .await
+        .unwrap();
+
+    // Publish ~12 MB without reading: socket buffers fill up and the stream
+    // falls far more than `channel_capacity` messages behind.
+    let body = json!({ "name": "e", "channel": "feed", "data": "x".repeat(40_000) }).to_string();
+    for _ in 0..300 {
+        assert_eq!(post_signed(addr, "/apps/slow-sse/events", &body).await, 200);
+    }
+
+    // The stream ends (EventSource reconnects) instead of skipping messages.
+    let received = ends(resp).await.matches("data:").count();
+    assert!(received < 300, "received all {received} events");
+    let metrics = reqwest::get(format!("http://{addr}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l == r#"pusher_slow_client_disconnects_total{app_id="slow-sse"} 1"#),
+        "no slow-client disconnect recorded"
+    );
+}
