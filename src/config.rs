@@ -776,6 +776,25 @@ impl Config {
         })
     }
 
+    /// Top-level settings that differ in `new`. A reload only applies `apps`
+    /// (and `apps.d/`); everything listed here needs a restart.
+    pub fn restart_needed_for(&self, new: &Config) -> Vec<String> {
+        let (Ok(Value::Object(old)), Ok(Value::Object(new))) =
+            (serde_json::to_value(self), serde_json::to_value(new))
+        else {
+            return Vec::new();
+        };
+        let mut changed: Vec<String> = old
+            .keys()
+            .chain(new.keys())
+            .filter(|k| k.as_str() != "apps" && old.get(*k) != new.get(*k))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed.dedup();
+        changed
+    }
+
     /// Serialize the config with every secret-bearing field replaced by a
     /// fixed placeholder. Safe to return from HTTP responses or print at
     /// startup. Operators can use this to confirm what loaded.
@@ -869,6 +888,21 @@ mod validation_tests {
     #[test]
     fn defaults_are_valid() {
         config(&with_app(APP)).validate().unwrap();
+    }
+
+    #[test]
+    fn restart_needed_for_lists_changed_globals_but_not_apps() {
+        let old = config(&with_app(APP));
+        let mut new = old.clone();
+        new.port += 1;
+        new.rate_limit.max_messages_per_second += 1;
+        new.max_client_events_per_second += 1;
+        new.apps[0].max_connections += 1;
+        assert_eq!(
+            old.restart_needed_for(&new),
+            ["max_client_events_per_second", "port", "rate_limit"]
+        );
+        assert!(old.restart_needed_for(&old.clone()).is_empty());
     }
 
     #[test]

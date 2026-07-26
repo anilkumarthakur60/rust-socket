@@ -218,17 +218,12 @@ async fn run(config: Config) -> anyhow::Result<()> {
 fn apply_reload(registry: &AppRegistry, baseline: &Config, trigger: &'static str) {
     match Config::load() {
         Ok(new_cfg) => {
-            if new_cfg.host != baseline.host
-                || new_cfg.port != baseline.port
-                || new_cfg.max_total_connections != baseline.max_total_connections
-                || new_cfg.max_connections_per_ip != baseline.max_connections_per_ip
-                || new_cfg.rate_limit.max_messages_per_second
-                    != baseline.rate_limit.max_messages_per_second
-                || new_cfg.shutdown_grace_period_secs != baseline.shutdown_grace_period_secs
-            {
+            let restart = baseline.restart_needed_for(&new_cfg);
+            if !restart.is_empty() {
                 warn!(
-                    "{trigger} reload: global settings changed in the on-disk config but \
-                     only `apps` are hot-applied — restart the server to pick the rest up"
+                    "{trigger} reload: {} changed on disk, but a reload only applies \
+                     `apps` — restart the server to pick the rest up",
+                    restart.join(", ")
                 );
             }
             let diff = registry.replace_apps(new_cfg.apps);
