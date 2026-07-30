@@ -1333,6 +1333,8 @@ dependencies = [
  "governor",
  "hex",
  "hmac",
+ "hyper",
+ "hyper-util",
  "md5",
  "mimalloc",
  "notify",

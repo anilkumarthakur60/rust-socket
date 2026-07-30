@@ -23,6 +23,10 @@ tokio = { version = "1", features = ["full"] }
 # matchit 0.8 form, so 0.7 silently 404s every dynamic route.
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5" }
+# The HTTP accept loop (src/serve.rs): axum::serve can't set hyper's header
+# read timeout. Both are already in the tree via axum, with these features.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "limit", "timeout", "request-id"] }
 
 # Serialization

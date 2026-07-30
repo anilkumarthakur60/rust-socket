@@ -9,7 +9,7 @@ use pusher_server::{
     app::AppRegistry,
     config::{AppConfig, Config},
     crypto::hmac_sha256,
-    server,
+    serve, server,
 };
 use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -64,6 +64,16 @@ pub async fn start_with_shutdown(
     app: AppConfig,
     extra: &str,
 ) -> (SocketAddr, Arc<AppRegistry>, watch::Sender<bool>) {
+    start_server(app, extra, serve::HEADER_READ_TIMEOUT).await
+}
+
+/// Start a server through the production accept loop (`serve::serve`), with
+/// the given deadline for reading request headers.
+pub async fn start_server(
+    app: AppConfig,
+    extra: &str,
+    header_read_timeout: Duration,
+) -> (SocketAddr, Arc<AppRegistry>, watch::Sender<bool>) {
     // Dashboard off unless the caller configures `admin` itself.
     let admin = if extra.contains("\"admin\"") {
         ""
@@ -85,14 +95,13 @@ pub async fn start_with_shutdown(
     let router = server::build(config, registry.clone(), rx).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
+    tokio::spawn(serve::serve(
+        listener,
+        router,
+        std::future::pending(),
+        header_read_timeout,
+        Duration::from_secs(5),
+    ));
     (addr, registry, tx)
 }
 

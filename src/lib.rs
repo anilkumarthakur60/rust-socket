@@ -15,4 +15,5 @@ pub mod protocol;
 pub mod pubsub;
 pub mod rate_limiter;
 pub mod router;
+pub mod serve;
 pub mod server;

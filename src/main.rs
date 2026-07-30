@@ -1,7 +1,7 @@
 use axum::serve::ListenerExt;
 use config::{Config, LogFormat};
-use pusher_server::{app::AppRegistry, config, server};
-use std::{future::IntoFuture, sync::Arc, time::Duration};
+use pusher_server::{app::AppRegistry, config, serve, server};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -141,7 +141,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let app_registry = Arc::new(AppRegistry::new(config.apps.clone()));
 
     let (app, state) =
-        server::build_with_state(config.clone(), app_registry.clone(), shutdown_rx.clone()).await?;
+        server::build_with_state(config.clone(), app_registry.clone(), shutdown_rx).await?;
 
     // SIGHUP → re-read config + apps.d/ and apply the diff. Only the apps
     // change; global settings (rate_limit defaults, max_total_connections,
@@ -168,44 +168,39 @@ async fn run(config: Config) -> anyhow::Result<()> {
     });
     info!("Listening on {addr}");
 
-    // `into_make_service_with_connect_info::<SocketAddr>()` is what makes
-    // `ConnectInfo<SocketAddr>` available to handlers — without it the
-    // dashboard's "Active Connections" view can't show client IPs.
-    let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-
     let grace = Duration::from_secs(config.shutdown_grace_period_secs);
     let connections = state.connections.clone();
-    let server = axum::serve(listener, make_service)
-        .with_graceful_shutdown(async move {
-            wait_for_signal().await;
-            info!(
-                "Shutdown signalled, notifying connections (grace={}s)",
-                grace.as_secs()
-            );
-            let _ = shutdown_tx.send(true);
-            // Sockets get a 4200 "reconnect" frame and close, SSE streams
-            // end. Stop as soon as they're all gone, or when the grace period
-            // is up. New upgrades are refused with 503 meanwhile.
-            let deadline = tokio::time::Instant::now() + grace;
-            while connections.total() > 0 && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            match connections.total() {
-                0 => info!("All connections closed"),
-                n => warn!("Grace period over with {n} connection(s) still open"),
-            }
-        })
-        .into_future();
-    // axum then stops accepting and waits for in-flight HTTP requests. Don't
-    // let one that never finishes keep the process alive.
-    let mut stopping = shutdown_rx;
-    let hard_stop = async move {
-        let _ = stopping.wait_for(|stopping| *stopping).await;
-        tokio::time::sleep(grace + Duration::from_secs(5)).await;
+    let signal = async move {
+        wait_for_signal().await;
+        info!(
+            "Shutdown signalled, notifying connections (grace={}s)",
+            grace.as_secs()
+        );
+        let _ = shutdown_tx.send(true);
+        // Sockets get a 4200 "reconnect" frame and close, SSE streams end.
+        // Stop as soon as they're all gone, or when the grace period is up.
+        // New upgrades are refused with 503 meanwhile.
+        let deadline = tokio::time::Instant::now() + grace;
+        while connections.total() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        match connections.total() {
+            0 => info!("All connections closed"),
+            n => warn!("Grace period over with {n} connection(s) still open"),
+        }
     };
-    tokio::select! {
-        result = server => result?,
-        _ = hard_stop => warn!("HTTP requests still open after the grace period, exiting anyway"),
+    // Then the server stops accepting; HTTP requests still running get a few
+    // more seconds, so nothing can keep the process alive.
+    let drained = serve::serve(
+        listener,
+        app,
+        signal,
+        serve::HEADER_READ_TIMEOUT,
+        Duration::from_secs(5),
+    )
+    .await;
+    if !drained {
+        warn!("HTTP requests still open after the grace period, exiting anyway");
     }
 
     info!("Server stopped");
