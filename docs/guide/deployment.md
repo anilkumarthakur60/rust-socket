@@ -23,6 +23,8 @@ curl https://ws.example.com/health
 
 Only ports 80 and 443 are exposed. Port 6001 stays on the internal network, and `/metrics` and `/stats` return 404 publicly. Full walkthrough: [`deploy/README.md`](https://github.com/anilkumarthakur60/rust-socket/blob/main/deploy/README.md). Then [connect your app](/guide/connect-your-app).
 
+The server speaks HTTP/1.1 (with the WebSocket upgrade) and closes a connection that hasn't sent its request headers within 30 seconds, or that sits idle between requests for that long, so slow or silent clients can't pile up sockets. WebSockets and SSE streams aren't affected once open. Keep the proxy in front anyway: it terminates TLS.
+
 ::: tip Real client IPs
 Behind a proxy, the server only trusts `X-Forwarded-For` / `X-Real-IP` from addresses listed in `trusted_proxies`. The default (`127.0.0.1`, `::1`) fits nginx or Caddy on the same host. In the compose setup, Caddy has the fixed address `172.30.0.2`, and `deploy/config.json` lists exactly that.
 :::
@@ -252,10 +254,10 @@ TLS is configured but currently terminates at the reverse proxy (Nginx/Traefik/A
 
 On `SIGTERM` (the signal Kubernetes, systemd, and Docker send to ask a process to stop) the server runs a coordinated drain:
 
-1. Every connected WebSocket receives a Pusher `error(4200)` "please reconnect" frame, so clients reconnect once the server is back.
-2. The HTTP listener stops accepting new TCP connections. New WebSocket upgrades that arrive during the drain return `503 Service Unavailable` with `Retry-After: 1`.
-3. Each connection's writer task drains its outbound queue and emits a clean WebSocket Close frame.
-4. After `shutdown_grace_period_secs` (default `30`) the process exits even if some sockets haven't closed.
+1. Every connected WebSocket receives a Pusher `error(4200)` "please reconnect" frame, so clients reconnect once the server is back. Each connection's writer task drains its outbound queue and emits a clean WebSocket Close frame.
+2. SSE streams, including the dashboard's, end.
+3. New WebSocket upgrades and SSE requests that arrive during the drain get `503 Service Unavailable` with `Retry-After: 1`.
+4. The process exits as soon as every connection has closed (usually well under a second), and after `shutdown_grace_period_secs` (default `30`) at most, even if some sockets haven't closed.
 
 Tune the grace period to your environment. Behind nginx, 30 s is usually enough; behind a slow client tier (mobile, satellite) you may want 60–120 s.
 

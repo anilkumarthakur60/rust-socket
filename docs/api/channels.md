@@ -109,7 +109,7 @@ Between `channel_occupied` and `channel_vacated`, the channel exists in memory w
 For private/presence channels, the server verifies the HMAC signature in `auth`.
 
 For presence channels, the server also:
-- Parses `channel_data` to extract `user_id` and `user_info`
+- Parses `channel_data` to extract `user_id` and `user_info`. Without a valid `user_id` (a non-empty string or a number) the subscribe fails with `pusher:subscription_error`
 - Adds the member to the presence DashMap
 - Broadcasts `pusher_internal:member_added` to all existing subscribers (excluding the new member)
 - Checks that `max_presence_members` is not exceeded

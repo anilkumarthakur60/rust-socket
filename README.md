@@ -92,7 +92,7 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 - **Events** — live tail of the last 1 000 published events, filterable by app / channel.
 - **Errors** — classified log of the last 500 errors (auth failures, rate limits, payload-too-large, app-cap, etc.) with a kind histogram.
 - **Connections** — paginated list of every live socket with IP, signed-in user, age, app, subscribed channel count.
-- **Apps** — fleet view of every configured application with live counts. Click an app to land on `/dashboard/apps/{id}`, a per-app page that scopes every panel (events, errors, channels, throughput, connections) to that one tenant. Read-only — apps are managed via `apps.d/`, not the dashboard.
+- **Apps** — fleet view of every configured application with live counts; click an app to see its active channels. `/dashboard/apps/{id}` is a per-app page that scopes every panel (events, errors, channels, throughput, connections) to that one tenant. Read-only — apps are managed via `apps.d/`, not the dashboard.
 - **Per-app viewer keys** — each app may declare a `viewer_key` in its config. Holders of that key can view *only* their app's dashboard (`/dashboard/apps/{id}/*`), never the fleet, other apps, or global config. Lets the team owning an app see their tenant without granting platform-admin access.
 
 **In-process telemetry**
@@ -111,9 +111,9 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 **Operational features**
 
 - **Declarative apps (`apps.d/`)** — one JSON file per application. The directory is the source of truth; no HTTP endpoint can create, update, or delete an app.
-- **`SIGHUP` hot reload** — re-reads `config.json` + `apps.d/` and applies the diff. Added apps come live; removed apps disappear from the registry (new connections rejected, their open sockets closed with a Pusher 4200 frame); changed apps update in place. Global settings (port, rate-limit default, total cap) still need a restart; the reloader logs a warning if any of those drifted.
+- **`SIGHUP` hot reload** — re-reads `config.json` + `apps.d/` and applies the diff. Added apps come live; removed or disabled apps have their open sockets closed with a Pusher 4200 frame, and new connections refused (4001 / 4003); changed apps update in place, including on sockets that are already open (a rotated secret, `channel_allow`, limits). Global settings (everything outside `apps`) still need a restart; the reloader's warning names the ones that changed.
 - **Optional `auto_reload`** (off by default) — watches `apps.d/` with the OS file-notification API (inotify on Linux, kqueue on macOS) and triggers the same reload path automatically with a 500 ms debounce, so editor saves coalesce. SIGHUP still works either way.
-- **Per-IP connection cap** — process-wide `max_connections_per_ip` shed-counter on the upgrade path. New connections past the cap return Pusher 4004 with a source-IP message and a `connections_shed{reason="per_ip_cap"}` increment. Defends against a misconfigured client loop or single-host abuse without touching per-app caps.
+- **Per-IP connection cap** — process-wide `max_connections_per_ip` shed-counter. New connections past the cap get Pusher 4100 ("Too many connections from this IP") and close code 4100, so SDKs back off before retrying, plus a `connections_shed{reason="per_ip_cap"}` increment. Defends against a misconfigured client loop or single-host abuse without touching per-app caps.
 - **`/version` HTTP endpoint** — public read-only `{ "version", "name", "git_sha", "build_time" }`. Same posture as `/health` — useful for confirming which build is deployed.
 - **Audit log (`target = "audit"`)** — every connect / subscribe / unsubscribe / publish / disconnect emits a structured `tracing::info!` event on a dedicated target. Tail-grep friendly. Filter with `RUST_LOG="warn,audit=info"` to get the audit stream alone, or feed into Loki/Datadog/CloudWatch via the JSON `log_format`.
 - **`pusher-server check`** — pre-deploy validator. Loads the same config the server would load, expands `${VAR}` references, runs duplicate-id / duplicate-key / empty-secret checks, prints the redacted effective config, exits non-zero on any error. Wire into CI so a broken config can't reach prod.
@@ -305,9 +305,10 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 | `apps[].key` | — | Public key the WebSocket client uses |
 | `apps[].secret` | — | HMAC signing key — generate with `openssl rand -hex 24`. Supports `${ENV_VAR}`. |
 | `apps[].name` | — | Human-readable label shown in the dashboard |
-| `apps[].max_connections` | `10000` | Per-app cap. New upgrades past this return 4004 |
+| `apps[].max_connections` | `10000` | Per-app cap. New connections past this get 4004 and close code 4004 (SDKs don't retry) |
 | `apps[].enable_client_messages` | `true` | Allow `client-*` events to be relayed between subscribers |
-| `apps[].enabled` | `true` | Soft kill switch — toggle off to refuse new traffic |
+| `apps[].max_client_events_per_second` | inherits global | Per-app override of the `client-*` event limit |
+| `apps[].enabled` | `true` | Kill switch that keeps the config: `false` closes the app's open sockets on reload, refuses new ones (4003, SDKs stop retrying) and REST calls (`403`) |
 | `apps[].viewer_key` | `null` | Optional read-only dashboard key, scoped to `/dashboard/apps/{id}`. Supports `${ENV_VAR}`. |
 | `apps[].rate_limit` | inherits global | Per-app override of inbound msg/s budget |
 | `apps[].max_channels` | `0` (unlimited) | Per-app cap on distinct live channels |
@@ -318,6 +319,7 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 | `admin.key` | — | Required whenever `admin.enabled` is true (the server refuses to start without it). Compared in constant time |
 | `admin.debug_console` | `false` | Enables the Debug Console's publish / sign endpoints (`/dashboard/api/publish`, `/dashboard/api/sign`). Admin key only |
 | `rate_limit.max_messages_per_second` | `200` | Per-connection inbound token-bucket rate |
+| `max_client_events_per_second` | `10` | Per-connection `client-*` event rate (Pusher's limit). Extra events are dropped; the sender gets `pusher:error` 4301 |
 | `channel_capacity` | `128` | How many messages a client may fall behind on a channel before it is disconnected with `4100`. Raise for bursty channels or slow client networks |
 | `client_message_buffer` | `32` | Per-socket queue for the server's own replies (subscription results, errors, pongs, cached events); channel messages don't use it |
 | `activity_timeout_secs` | `120` | Sent to clients as their ping interval; a connection silent for twice this long is closed |
@@ -327,7 +329,7 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 | `max_connections_per_ip` | `0` (off) | Per-source-IP cap across all apps. Behind a reverse proxy, the proxy must be in `trusted_proxies`. |
 | `trusted_proxies` | `["127.0.0.1", "::1"]` | Peers (IPs or CIDRs) whose `X-Forwarded-For` / `X-Real-IP` is trusted for the client IP. Add the proxy's Docker network (e.g. `172.16.0.0/12`) if the proxy runs in a container. |
 | `auto_reload` | `false` | When `true`, watch `apps.d/` and reload automatically on file change (in addition to SIGHUP). |
-| `shutdown_grace_period_secs` | `30` | How long the drain waits before forcing exit |
+| `shutdown_grace_period_secs` | `30` | Longest the shutdown waits for connections to close; it exits as soon as they have |
 
 ## Per-application configuration
 
@@ -394,9 +396,10 @@ INFO SIGHUP reload applied added=["new-app"] removed=["old-app"] updated=["githu
 ```
 
 - **Added** apps come live on the next connection / publish.
-- **Removed** apps disappear from the registry — new traffic gets `AppNotFound`, and every live socket for that tenant receives a Pusher 4200 reconnect frame and closes cleanly. Other apps' sockets are untouched (per-app drain channel; see `tests/protocol.rs::per_app_drain_on_removal_sends_4200`).
-- **Updated** apps take effect on the next operation — a `max_connections` raise lets the next upgrade through, an `enable_client_messages: false` denies the next `client-*` frame.
-- Global settings (`port`, `rate_limit` defaults, `max_total_connections`, `shutdown_grace_period_secs`) **do not** hot-reload; the reloader logs a loud `WARN` when those drift on disk so you know a restart is required.
+- **Removed** apps disappear from the registry — every live socket for that tenant receives a Pusher 4200 reconnect frame and closes cleanly; the reconnect gets 4001 (SDKs stop) and REST calls `404`. Other apps' sockets are untouched (per-app drain channel; see `tests/protocol.rs::per_app_drain_on_removal_sends_4200`).
+- **Disabled** apps (`enabled: false`) are closed the same way; their reconnects get 4003 and REST calls `403`. Set `enabled: true` again and they work as before.
+- **Updated** apps take effect on the next operation, on open sockets too — a `max_connections` raise lets the next upgrade through, `enable_client_messages: false` denies the next `client-*` frame, and a rotated secret applies to the next subscribe.
+- Global settings (everything outside `apps`: `port`, rate limits, `max_total_connections`, `channel_capacity`, …) **do not** hot-reload; the reloader logs a `WARN` naming the ones that changed on disk, so you know a restart is required.
 
 ### Per-app dashboard
 
@@ -795,10 +798,10 @@ Delivery semantics:
 
 On `SIGTERM` (sent by Kubernetes, Docker, systemd):
 
-1. Every connected WebSocket receives a `pusher:error(4200)` "please reconnect" frame, so SDKs reconnect once the server is back.
-2. The HTTP listener stops accepting new connections; new upgrade attempts return `503 Retry-After: 1`.
-3. Each connection's writer drains its outbound queue and emits a clean WebSocket close.
-4. After `shutdown_grace_period_secs` (default 30) the process exits even if some sockets haven't closed.
+1. Every connected WebSocket receives a `pusher:error(4200)` "please reconnect" frame, so SDKs reconnect once the server is back. Each connection's writer drains its outbound queue and emits a clean WebSocket close.
+2. SSE streams, including the dashboard's, end.
+3. New WebSocket upgrades and SSE requests get `503` with `Retry-After: 1` while the drain runs.
+4. The process exits as soon as every connection has closed (usually well under a second), and after `shutdown_grace_period_secs` (default 30) at most, even if some sockets haven't closed.
 
 For Kubernetes, set `terminationGracePeriodSeconds` *higher* than `shutdown_grace_period_secs` so the kubelet waits for the drain instead of `SIGKILL`-ing mid-flight:
 
@@ -815,6 +818,7 @@ For systemd, `TimeoutStopSec=` should also exceed it.
 src/
   main.rs                   — entry point: runtime, signals, SIGHUP / auto reload
   server.rs                 — router + shared state assembly
+  serve.rs                  — HTTP/1.1 accept loop with the 30 s header deadline
   lib.rs                    — public surface for integration tests
   config.rs                 — JSON / env config + ${ENV_VAR} expansion + validation
   client_ip.rs              — real client IP behind trusted reverse proxies
@@ -877,7 +881,7 @@ Server memory is about **15 KB per connection** (measured: 10 000 subscribed soc
 | 100 k   | 1.5 GB  | 4 vCPU / 4 GB / 200 k file descriptors |
 | 1 M     | 15 GB   | 8+ vCPU / 32 GB / 1.1 M file descriptors (raise `LimitNOFILE`) |
 
-The 1k and 10k rows are measured; 100k and 1M are extrapolated, not tested. CPU depends on message rate more than connection count: each delivered message is one socket write, and a laptop reached ~500 000 deliveries/s. Run the [benchmark](#benchmarks) against your workload before committing to a size.
+The 1k and 10k rows are measured; 100k and 1M are extrapolated, not tested. CPU depends on message rate more than connection count: each delivered message is one socket write, and a laptop sustained ~200 000 deliveries/s at low latency. Run the [benchmark](#benchmarks) against your workload before committing to a size.
 
 ## Deploying on a Linux server
 
@@ -919,7 +923,7 @@ A short, opinionated checklist:
 
 6. **Smoke test the live deployment** — `scripts/deploy_smoke.py` checks HTTPS, a WebSocket round-trip, signed publishing, private-channel auth, that `/metrics` isn't public, and that real client IPs reach the server (see `deploy/README.md`).
 
-7. **Graceful shutdown verification** — `kill -TERM <pid>`. Logs should show `Shutdown signalled… drain window elapsed… server stopped`. Clients should see Pusher `error(4200)` followed by a clean close, not raw 1006.
+7. **Graceful shutdown verification** — `kill -TERM <pid>`. Logs should show `Shutdown signalled… All connections closed… Server stopped`, within a second or so. Clients should see Pusher `error(4200)` followed by a clean close, not raw 1006.
 
 8. **Integration test in CI/CD** — `cargo test --release` boots the router on an ephemeral port, opens a real WebSocket, signs a REST call, asserts the broadcast round-trips. Wire it into your deploy pipeline.
 
@@ -961,11 +965,13 @@ Measured on one laptop (Apple M4, 10 cores, 16 GB, macOS), server and bench on t
 
 | Load | Delivered | Loss | Latency p50 | Latency p99 | Server RSS |
 |---|---|---|---|---|---|
-| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.4–0.9 ms | 2–3 ms | 27–31 MB |
-| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 21–24 ms | 80–280 ms | ~157 MB |
-| 10 000 subs, 1 channel, 50 events/s | 495 000 msg/s | 0% | 110–150 ms | 1.2–1.4 s | ~187 MB |
+| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.86 ms | 1.6–1.7 ms | 31–35 MB |
+| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 19.5–20.6 ms | 44–48 ms ¹ | 149–156 MB |
+| 10 000 subs, 1 channel, 20 events/s | 200 000 msg/s | 0% ² | 19.3 ms | 38–43 ms | ~149 MB |
 
-With 10 000 subscribers on one channel every event is 10 000 socket writes, so latency is the time to reach the last one. Profiling shows the server spending its time almost entirely in the kernel's socket writes; the last row is this laptop's limit. All flags and how to read the output: [docs/guide/operations.md](docs/guide/operations.md) (section 5). The k6 script `scripts/loadtest.js` remains as an alternative.
+¹ One run of three showed a 177 ms p99. ² In two runs of three; the third hit this laptop's limit.
+
+With 10 000 subscribers on one channel every event is 10 000 socket writes, so latency is the time to reach the last one. `TCP_NODELAY` sends each message as its own packet, which keeps latency low; past about 200 000 messages/s this laptop's loopback can't keep up and clients are disconnected as too slow. With `TCP_NODELAY` off the same laptop delivered 495 000 msg/s without loss, at p99 1.5 s. All flags and how to read the output: [docs/guide/operations.md](docs/guide/operations.md) (section 5). The k6 script `scripts/loadtest.js` remains as an alternative.
 
 ## Troubleshooting
 
@@ -988,7 +994,10 @@ The server only trusts `X-Forwarded-For` / `X-Real-IP` from addresses in `truste
 Client SDK is signing with the wrong app secret, or your auth backend is. The Errors tab shows the offending socket id; cross-reference with the **Connections** tab to see which client.
 
 **Debug Console says "WebSocket closed (code=4004)".**
-You hit `apps[].max_connections` (or `max_connections_per_ip`). Raise it in the app's `apps.d/` file and reload, or drop existing connections.
+You hit `apps[].max_connections`. Raise it in the app's `apps.d/` file and reload, or drop existing connections. Code `4100` on connect means `max_connections_per_ip` or `max_total_connections` instead.
+
+**Clients get close code `4001` or `4003` and stop reconnecting.**
+`4001`: no app has the key the client uses (check `key` in the client and in `apps.d/`). `4003`: the app has `enabled: false`.
 
 **`apps=0` in the startup log.**
 Config didn't parse, or `apps.d/` is empty. Run `pusher-server check` to see the exact error. Common causes: `${ENV_VAR}` referenced but not exported; JSON typo in one `apps.d/*.json`; `CONFIG_PATH` pointing at a missing file; `apps.d/` next to the wrong config file.

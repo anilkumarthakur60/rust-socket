@@ -43,7 +43,7 @@ Each app can have multiple webhook entries with different URLs and event type fi
 | `cache_miss` | A client subscribed to a [cache channel](/api/channels#cache-channels) that has no cached event; publish the current state in response |
 
 ::: tip Only the transition fires
-`channel_occupied` fires once when the first subscriber joins — not on every subscribe. Similarly, `channel_vacated` fires once when the last subscriber leaves.
+`channel_occupied` fires once when the first subscriber joins — not on every subscribe. Similarly, `channel_vacated` fires once when the last subscriber leaves. SSE subscribers count the same as WebSocket ones.
 :::
 
 ## Payload format
@@ -159,18 +159,20 @@ router.post('/pusher/webhooks', express.raw({ type: 'application/json' }), (req,
 ## Delivery behaviour
 
 - Delivery is **asynchronous** — the REST call or WebSocket event that triggered the webhook returns before the webhook is sent
-- The worker retries up to **3 times** with exponential backoff (200 ms, 400 ms)
-- Up to `webhook_concurrency` (default 16) webhooks are delivered in parallel
-- When the internal queue (`webhook_queue_depth`, default 10 000) is full, new jobs are **dropped** and counted in `pusher_webhook_deliveries_total{status="failed"}`
+- Each webhook is tried up to **3 times**, waiting 200 ms and then 400 ms between attempts
+- `time_ms` is when the event happened, not when the webhook was sent, so you can order events that queueing or retries delivered late
+- Up to `webhook_concurrency` (default 16) webhooks are delivered in parallel. Each destination URL has its own queue (1 024 jobs) and gets at most a quarter of the delivery slots (at least 1), so a slow or dead endpoint only delays its own webhooks, not other apps'
+- When the shared queue (`webhook_queue_depth`, default 10 000) or a destination's queue is full, new jobs are **dropped**, counted in `pusher_webhook_queue_overflows_total{app_id}` and listed in the dashboard's Errors
 
 ## Metrics
 
 ```
 pusher_webhook_deliveries_total{status="success"} 1234
 pusher_webhook_deliveries_total{status="failed"}  2
+pusher_webhook_queue_overflows_total{app_id="app-1"} 0
 ```
 
-Monitor `failed` closely. A spike indicates your webhook endpoint is down or too slow.
+Monitor `failed` closely. A spike indicates your webhook endpoint is down or too slow. `failed` counts webhooks that failed all 3 attempts; overflows count webhooks that were never sent.
 
 ## Timeouts
 

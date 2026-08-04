@@ -102,13 +102,13 @@ For reference, on one laptop (Apple M4, 10 cores, 16 GB, macOS; server and bench
 
 | Load | Delivered | Loss | Latency p50 | Latency p99 | Server RSS |
 |---|---|---|---|---|---|
-| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.4–0.9 ms | 2–3 ms ¹ | 27–31 MB |
-| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 21–24 ms | 80–280 ms | ~157 MB |
-| 10 000 subs, 1 channel, 50 events/s | 495 000 msg/s | 0% | 110–150 ms | 1.2–1.4 s | ~187 MB |
+| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.86 ms | 1.6–1.7 ms | 31–35 MB |
+| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 19.5–20.6 ms | 44–48 ms ¹ | 149–156 MB |
+| 10 000 subs, 1 channel, 20 events/s | 200 000 msg/s | 0% ² | 19.3 ms | 38–43 ms | ~149 MB |
 
-¹ One run of five showed a 76 ms p99 from a stall on the laptop.
+¹ One run of three showed a 177 ms p99. ² In two runs of three; the third hit this laptop's limit (below).
 
-A 10 000-subscriber channel means every event is 10 000 socket writes, so latency there is the time to reach the last subscriber. Profiling shows the server's time going almost entirely to the operating system's socket writes; the last row is this laptop's limit, not a target. Expect better on a Linux VPS with the bench running elsewhere.
+A 10 000-subscriber channel means every event is 10 000 socket writes, so latency there is the time to reach the last subscriber. The server sets `TCP_NODELAY`, so each message leaves as its own packet instead of waiting for the previous one to be acknowledged; that is what keeps latency low. Past about 200 000 messages/s this laptop's loopback can't move that many packets: clients fall behind and are disconnected as too slow (at 30 events/s, 10% was lost). With `TCP_NODELAY` off, the same laptop delivered 495 000 msg/s without loss, but at p50 120 ms and p99 1.5 s (and p99 1 s at 200 000 msg/s). Expect a higher limit on a Linux server with the bench on another machine, and measure your own setup.
 
 The older k6 script (`scripts/loadtest.js`) still works if you prefer k6:
 
@@ -129,9 +129,11 @@ In a working setup the logs show:
 ```
 INFO Shutdown signalled, notifying connections (grace=30s)
 INFO disconnect socket=... app=... (× one per active connection, fast)
-INFO Drain window elapsed, exiting
+INFO All connections closed
 INFO Server stopped
 ```
+
+The whole sequence usually takes well under a second. If a connection doesn't close, the server stops waiting after `shutdown_grace_period_secs` and logs `Grace period over with N connection(s) still open`.
 
 Each connected client should receive a Pusher `error(4200)` "please reconnect" frame in its console before the WebSocket close. Pusher SDKs handle this automatically — they reconnect once the server is back.
 

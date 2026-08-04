@@ -106,6 +106,7 @@ Publishing to a [cache channel](/api/channels#cache-channels) (`cache-`, `privat
 | `413` | `Event data exceeds N KB` | `data` is larger than `max_event_payload_kb` |
 | `403` | `Invalid signature` | HMAC mismatch or `body_md5` mismatch |
 | `401` | `Unauthorized` | `auth_timestamp` outside ±600 s window |
+| `403` | `App is disabled` | The app has `enabled: false` (checked after the signature, on every REST endpoint) |
 | `404` | `App not found` | Unknown `app_id` |
 
 ---
@@ -331,7 +332,9 @@ Server-Sent Events fallback for environments that cannot use WebSockets (e.g. HT
 - Each SSE connection counts toward `max_total_connections`, the app's `max_connections`, and `max_connections_per_ip`. Over a cap → `503` with `Retry-After`
 - The app's `channel_allow` list applies (`401` if the channel isn't allowed)
 - No user sign-in, so `#server-to-user-` channels are refused (`401`); invalid channel names get `400`
+- Unknown app key: `404`; disabled app: `403`
 - On a [cache channel](/api/channels#cache-channels) the stream starts with the cached event, if there is one
+- The stream ends on server shutdown, when a reload removes or disables the app, and when the client falls `channel_capacity` messages behind (counted in `pusher_slow_client_disconnects_total`, as for WebSockets). `EventSource` reconnects by itself; refetch state you can't afford to miss when it does
 
 ```js
 const source = new EventSource('http://localhost:6001/sse/my-app-key/my-channel')

@@ -33,14 +33,36 @@ Each WebSocket connection gets its own independent rate limiter. Limiting one co
 When a connection exceeds the rate limit:
 
 1. The message is dropped (not queued)
-2. The client receives `pusher:error(4200, "Rate limit exceeded")`
-3. `pusher_rate_limit_hits_total{app_id}` is incremented
+2. The client receives `pusher:error(4200, "Rate limit exceeded")`, at most once a second, so a flooding client doesn't get a flood of errors back
+3. `pusher_rate_limit_hits_total{app_id}` is incremented for every dropped message
 
 The connection stays open — rate limiting is not a ban.
 
-## Disabling per-app
+## Per-app limits
 
-Rate limiting is currently global across all apps. To effectively disable it for trusted server-side clients, increase `max_messages_per_second` to a very high value (e.g. `1000000`).
+An app's own `rate_limit` replaces the global one for that app's connections, so a chatty app gets its own budget, or none:
+
+```json
+{
+  "id": "trusted-app",
+  "rate_limit": { "enabled": false }
+}
+```
+
+A changed per-app `rate_limit` applies to open connections after a reload. The global `rate_limit` needs a restart.
+
+## Client events
+
+`client-*` events have their own, lower limit, because each one fans out to every subscriber of the channel: 10 per second per connection by default, as in Pusher.
+
+```json
+{
+  "max_client_events_per_second": 10,
+  "apps": [{ "id": "game", "max_client_events_per_second": 30 }]
+}
+```
+
+Over the limit, the event is dropped and the sender gets `pusher:error(4301, "Client event rejected due to rate limit")`, at most once a second. Each dropped event counts in `pusher_rate_limit_hits_total`. Client events also count toward the general `rate_limit`.
 
 ## Monitoring
 
@@ -67,7 +89,7 @@ import { debounce } from 'lodash'
 
 const sendTyping = debounce(() => {
   channel.trigger('client-typing', { typing: true })
-}, 100) // max 10/s, well under the 200/s server limit
+}, 200) // at most 5/s, under the 10/s client-event limit
 ```
 
 ## Message size limit

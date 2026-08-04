@@ -177,7 +177,7 @@ pusher.disconnect()
 pusher.connect()
 ```
 
-pusher-js reconnects by itself after network drops and server restarts. The server may also close a connection on purpose: code `4100` when the client is too slow to keep up (pusher-js reconnects with backoff), `4009` after a failed sign-in or when your backend terminates the user's connections (pusher-js stays disconnected). Events published while disconnected are not replayed, so refetch important state on `connected`.
+pusher-js reconnects by itself after network drops and server restarts. The server may also close a connection on purpose: code `4100` when the client is too slow to keep up, or the server or the client's IP is at its connection limit (pusher-js reconnects with backoff); `4009` after a failed sign-in or when your backend terminates the user's connections, `4004` when the app is at its `max_connections`, and `4001` / `4003` for an unknown or disabled app key (pusher-js stays disconnected). Events published while disconnected are not replayed, so refetch important state on `connected`.
 
 ## With Vue 3
 

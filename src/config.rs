@@ -147,8 +147,8 @@ pub struct AdminConfig {
     /// Set `false` to disable the dashboard entirely.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Bearer key required on all `/dashboard/api/*` requests via
-    /// `X-Admin-Key` header (or `?key=` for the SSE stream).
+    /// Bearer key required on all `/dashboard/api/*` requests via the
+    /// `X-Admin-Key` header (never the URL, which proxies log).
     /// Required whenever `enabled` is true — the server refuses to start
     /// without it.
     pub key: Option<String>,

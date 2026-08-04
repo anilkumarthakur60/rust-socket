@@ -177,7 +177,7 @@ Broadcast::channel('orders.{orderId}', function ($user, $orderId) {
 
 ### Presence channel data
 
-When signing a presence channel, include `channel_data` as a JSON string:
+When signing a presence channel, include `channel_data` as a JSON string. It must have a `user_id` (a non-empty string or a number); the server refuses a presence subscribe without one, even when the signature is valid:
 
 ```json
 {

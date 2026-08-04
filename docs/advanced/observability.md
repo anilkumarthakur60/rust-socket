@@ -25,7 +25,7 @@ curl http://localhost:6001/metrics
 | `pusher_messages_received_total` | `app_id` | Raw inbound WebSocket frames from clients |
 | `pusher_messages_delivered_total` | `app_id` | Frames delivered to subscribers (broadcast fan-out count) |
 | `pusher_messages_dropped_total` | `app_id` | Messages slow clients missed: a client that falls more than `channel_capacity` messages behind on a channel loses those and is disconnected (4100) |
-| `pusher_slow_client_disconnects_total` | `app_id` | Connections closed with code 4100 because the client couldn't keep up |
+| `pusher_slow_client_disconnects_total` | `app_id` | Connections closed with code 4100 because the client couldn't keep up (SSE streams that fell behind are ended and counted too) |
 | `pusher_subscriptions_total` | `app_id`, `channel_type` | Total channel subscription events |
 | `pusher_auth_failures_total` | `app_id` | Failed private/presence channel auth attempts |
 | `pusher_rate_limit_hits_total` | `app_id` | Inbound messages rejected by the rate limiter |
@@ -59,15 +59,15 @@ The Errors tab classifies failures into the following kinds. Each is recorded wi
 | Kind | When it fires |
 |---|---|
 | `auth_failure` | HMAC mismatch on private/presence channel subscribe, or a failed `pusher:signin` |
-| `rate_limit` | Per-connection inbound message rate exceeded |
+| `rate_limit` | A connection went over `rate_limit` or `max_client_events_per_second` (recorded at most once a second per connection) |
 | `payload_too_large` | Inbound WS frame > `max_event_payload_kb` |
 | `invalid_json` | Inbound WS frame couldn't be parsed |
-| `app_limit_reached` | Per-app `max_connections` exceeded at upgrade time |
+| `app_limit_reached` | Per-app `max_connections` or `max_connections_per_ip` exceeded at upgrade time |
 | `global_limit_reached` | Process-wide `max_total_connections` exceeded |
 | `subscribe_failed` | Bad subscribe data, invalid or too-long name, channel not allowed, presence full, per-conn sub cap, or a client event on a channel the socket isn't subscribed to |
-| `webhook_failed` | Webhook delivery failed all 3 retry attempts |
-| `webhook_overflow` | Webhook job queue was full, job dropped |
-| `message_dropped` | A slow client was disconnected (4100); the entry names the channel and how many messages it missed. More than 50 in the recent window marks the app `degraded` on the dashboard |
+| `webhook_failed` | Webhook delivery failed all 3 attempts |
+| `webhook_overflow` | The webhook queue (shared, or the destination's own) was full; the job was dropped |
+| `message_dropped` | A slow client was disconnected (4100, or its SSE stream ended); the entry names the channel and how many messages it missed. More than 50 in the recent window marks the app `degraded` on the dashboard |
 
 ### Memory cost
 

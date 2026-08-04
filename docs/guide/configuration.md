@@ -88,9 +88,10 @@ Each entry in the `apps` array represents an isolated application.
 | `key` | string | **required** | Public app key; clients connect using this |
 | `secret` | string | **required** | Private HMAC-SHA256 signing secret; never expose to clients |
 | `name` | string | **required** | Human-readable label |
-| `max_connections` | number | `10000` | Per-app connection cap. Excess connections receive `pusher:error(4004)` |
+| `max_connections` | number | `10000` | Per-app connection cap. Excess connections get `pusher:error` 4004 and close code 4004, so SDKs don't retry in a loop |
 | `enable_client_messages` | bool | `true` | Allow `client-*` events from WebSocket clients |
-| `enabled` | bool | `true` | Set to `false` to disable an app without removing it |
+| `max_client_events_per_second` | number | global value | Per-app override of `max_client_events_per_second` |
+| `enabled` | bool | `true` | `false` turns the app off without removing it: new connections get 4003 (SDKs stop retrying), REST calls get `403`, and a reload that disables it closes the app's open connections |
 | `webhooks` | array | `[]` | See [Webhooks](/advanced/webhooks) |
 
 ### Rate limiting
@@ -98,7 +99,8 @@ Each entry in the `apps` array represents an isolated application.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `rate_limit.enabled` | bool | `true` | Enable per-connection inbound rate limiting (GCRA algorithm) |
-| `rate_limit.max_messages_per_second` | number | `200` | Max inbound WebSocket messages per second per connection |
+| `rate_limit.max_messages_per_second` | number | `200` | Max inbound WebSocket messages per second per connection. Over it, a message is dropped and the client gets `pusher:error` 4200, at most once a second |
+| `max_client_events_per_second` | number | `10` | Max `client-*` events per second per connection, as in Pusher. Extra events are dropped and the sender gets `pusher:error` 4301. Client events also count toward `rate_limit` |
 
 ### Memory and performance tuning
 
@@ -123,15 +125,15 @@ Each entry in the `apps` array represents an isolated application.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `webhook_queue_depth` | number | `10000` | Bounded webhook job queue. Overflow is dropped, logged at `warn`, and counted in `pusher_webhook_queue_overflows_total` |
-| `webhook_concurrency` | number | `16` | Max concurrent in-flight HTTP webhook deliveries |
+| `webhook_queue_depth` | number | `10000` | Bounded webhook job queue. When it's full, new jobs are dropped, counted in `pusher_webhook_queue_overflows_total` and listed in the dashboard's Errors. Each destination URL also has its own queue of 1 024 jobs |
+| `webhook_concurrency` | number | `16` | Max webhook deliveries in flight. One destination URL gets at most a quarter of them (at least 1), so a slow or dead endpoint can't hold up other apps' webhooks |
 
 ### Capacity & shutdown
 
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `max_total_connections` | number | `0` | Process-wide cap on concurrent WebSockets across all apps. `0` = unlimited. Excess connections are refused at upgrade time with `503` + `Retry-After: 5` so they never allocate per-connection state. Set this *below* the OS file-descriptor ceiling (`ulimit -n`) |
-| `shutdown_grace_period_secs` | number | `30` | On `SIGTERM`/`SIGINT` the server signals every connection with Pusher `error(4200)`, stops accepting new ones, and waits up to this many seconds for in-flight messages to drain before exiting |
+| `shutdown_grace_period_secs` | number | `30` | On `SIGTERM`/`SIGINT` the server sends every connection Pusher `error(4200)`, refuses new ones (`503`), ends SSE streams, and exits as soon as every connection has closed, after this many seconds at most. `0` exits without waiting |
 
 ### Admin dashboard
 
@@ -139,6 +141,29 @@ Each entry in the `apps` array represents an isolated application.
 |---|---|---|---|
 | `admin.enabled` | bool | `true` | Mount the dashboard at `/dashboard` and the admin API at `/dashboard/api/*` |
 | `admin.key` | string \| null | `null` | Key required on admin API requests, in the `X-Admin-Key` header (never accepted in the URL). Required when the dashboard is enabled. Compared in constant time. Supports `${ENV_VAR}` indirection so you can keep the secret out of `config.json` on disk |
+
+## Validation
+
+The config is checked at startup, and again on every reload. An invalid config stops the server from starting; an invalid reload is logged and ignored, so the running apps stay as they were.
+
+| Field | Allowed |
+|---|---|
+| `channel_capacity`, `client_message_buffer` | 1 – 65 536 |
+| `activity_timeout_secs` | 1 – 86 400 |
+| `max_subscriptions_per_connection` | 1 – 100 000 |
+| `max_channel_name_length`, `max_event_name_length` | 1 – 1 024 |
+| `max_event_channels_at_once` | 1 – 10 000 |
+| `max_event_payload_kb` | 1 – 10 240 |
+| `webhook_queue_depth` | 1 – 1 000 000 |
+| `webhook_concurrency` | 1 – 1 024 |
+| `shutdown_grace_period_secs` | 0 – 3 600 |
+| `worker_threads` (when set) | 1 – 1 024 |
+| `max_client_events_per_second` (global and per app) | 1 – 10 000 |
+| `rate_limit.max_messages_per_second` (global and per app) | at least 1 when `rate_limit.enabled` |
+| App `id` and `key` | unique; letters, digits and `. _ ~ -`, at most 128 characters (they appear in URLs and signed strings) |
+| `viewer_key`, `channel_allow` entries | not empty |
+| Webhook `url` | an `http://` or `https://` URL |
+| Webhook `event_types` | not empty; each one of `channel_occupied`, `channel_vacated`, `member_added`, `member_removed`, `client_event`, `cache_miss` |
 
 ## Environment variables
 

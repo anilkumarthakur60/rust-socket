@@ -1,6 +1,6 @@
 # Dashboard tour
 
-The admin dashboard at `/dashboard` is a single-page app embedded in the binary (Alpine.js + Chart.js, ~2 200 lines). It's the operational console: live throughput, classified errors, active connections, top channels, an in-browser WebSocket tester, and per-app management — all without standing up Prometheus + Grafana.
+The admin dashboard at `/dashboard` is a single-page app embedded in the binary. Its two libraries (Alpine.js and Chart.js) are compiled in too, so the dashboard loads nothing from third-party CDNs, works without internet access, and is served with a strict Content-Security-Policy. It's the operational console: live throughput, classified errors, active connections, top channels, an in-browser WebSocket tester, and read-only per-app views — all without standing up Prometheus + Grafana.
 
 This page walks every tab and explains what each panel is for.
 
@@ -40,7 +40,8 @@ The admin API is gated by a single shared key. If your network perimeter is untr
 |                | Errors          | Classified error log |
 |                | Connections     | Paginated active-connections list |
 | **Develop**    | Debug Console   | In-browser WebSocket tester ([guide](/guide/debug-console)) |
-| **Manage**     | Settings        | Per-app config edit + delete |
+
+The dashboard is read-only: apps are managed in `apps.d/` (edit a file, then reload with `SIGHUP` or `auto_reload`).
 
 The top bar shows current time and a Live / Disconnected pill driven by the `/dashboard/api/stream` SSE.
 
@@ -101,15 +102,15 @@ Classified log of the last 500 errors. Each row is timestamped and labelled with
 | Kind                   | When it fires |
 |------------------------|---|
 | `auth_failure`         | HMAC mismatch on a private/presence subscribe |
-| `rate_limit`           | Per-connection rate limiter rejected an inbound message |
+| `rate_limit`           | A connection went over `rate_limit` or `max_client_events_per_second` (at most one entry per second per connection) |
 | `payload_too_large`    | Inbound frame exceeded `max_event_payload_kb` |
 | `invalid_json`         | Inbound frame couldn't be parsed |
-| `app_limit_reached`    | Per-app `max_connections` exceeded at upgrade |
+| `app_limit_reached`    | Per-app `max_connections` or `max_connections_per_ip` exceeded at upgrade |
 | `global_limit_reached` | Process-wide `max_total_connections` exceeded |
 | `subscribe_failed`     | Bad subscribe data, name too long, presence full, or per-conn cap |
-| `webhook_failed`       | Webhook delivery exhausted all 3 retries |
-| `webhook_overflow`     | Webhook queue was full, job dropped |
-| `message_dropped`      | A slow client fell more than `channel_capacity` messages behind and was disconnected (4100); names the channel and the count missed |
+| `webhook_failed`       | Webhook delivery failed all 3 attempts |
+| `webhook_overflow`     | A webhook queue (shared, or the destination's own) was full, job dropped |
+| `message_dropped`      | A slow client fell more than `channel_capacity` messages behind and was disconnected (4100, or its SSE stream ended); names the channel and the count missed |
 
 The breakdown row at the top shows kind counts across the retained window — sort of a mini-histogram. Filter dropdowns let you drill into one kind or one app at a time.
 
@@ -137,15 +138,11 @@ The connection registry holds a few hundred bytes per socket (id, app, IP, signe
 
 ## Applications
 
-Lists every app with live counts (connections, channels, capacity progress bar). Click a row to expand and see the app's currently-active channels, type-tagged (public / private / presence) with subscriber count.
+Lists every app with its status (Enabled / Disabled) and live counts (connections, channels, capacity progress bar). Click a row to expand and see the app's currently-active channels, type-tagged (public / private / presence) with subscriber count.
 
-The **+ New app** button at the top opens a modal to provision an app at runtime — ID, key, secret (with a "Generate" button using the Web Crypto API), name, and max-connections. Calls `POST /dashboard/api/apps`.
+## Per-app page
 
-## Settings
-
-Per-app edit form with toggles for **App enabled**, **Client messages allowed**, an editable **Max connections**, and a **Webhooks** list with add/remove. Each change calls `PATCH /dashboard/api/apps/{id}` so existing connections see the new setting on next operation (e.g. an `enable_client_messages: false` toggle takes effect on the next inbound `client-*` event).
-
-Each app card has a **Delete app** button at the bottom with a two-step confirm. Deleting an app rejects new upgrades and REST publishes immediately; existing connections continue until they disconnect naturally.
+`/dashboard/apps/{id}` shows one app on its own: connections, channels, throughput, recent events and errors, and a health status. It accepts the admin key or the app's `viewer_key`, so a team can watch its own app without seeing the others.
 
 ## API equivalents
 
@@ -156,23 +153,22 @@ Every dashboard view is a thin wrapper over a JSON endpoint, so you can build yo
 | Overview metrics | `GET /dashboard/api/overview` |
 | Live SSE stream  | `GET /dashboard/api/stream` |
 | Process info     | `GET /dashboard/api/process` |
-| Apps list        | `GET /dashboard/api/apps` |
+| Apps list        | `GET /dashboard/api/apps` (webhooks as URL, event types and whether a secret is set; never the secret) |
+| Config (redacted) | `GET /dashboard/api/config` (the apps as currently loaded, secrets as `"***"`) |
 | Channels list    | `GET /dashboard/api/apps/{id}/channels` |
 | Top channels     | `GET /dashboard/api/top-channels?by=subs\|activity&limit=N` |
 | Throughput       | `GET /dashboard/api/throughput?window=1m\|1h\|24h` |
 | Recent events    | `GET /dashboard/api/recent-events?limit=N&app_id=&channel=` |
 | Recent errors    | `GET /dashboard/api/recent-errors?limit=N&app_id=&kind=` |
 | Connections      | `GET /dashboard/api/connections?limit=N&offset=N&app_id=` |
-| Create app       | `POST /dashboard/api/apps` |
-| Update app       | `PATCH /dashboard/api/apps/{id}` |
-| Delete app       | `DELETE /dashboard/api/apps/{id}` |
-| Sign auth        | `POST /dashboard/api/sign` |
-| Direct publish   | `POST /dashboard/api/publish` |
+| One app          | `GET /dashboard/api/apps/{id}`, and `/connections`, `/channels`, `/events`, `/errors`, `/throughput`, `/health` under it |
+| Sign auth        | `POST /dashboard/api/sign` (only with `admin.debug_console`) |
+| Direct publish   | `POST /dashboard/api/publish` (only with `admin.debug_console`) |
 
-All require the `X-Admin-Key: <key>` header. A key in the URL (`?key=`) is not accepted, since proxies and browsers log URLs; the dashboard reads the live `/stream` with `fetch()`, which can send the header.
+All require the `X-Admin-Key: <key>` header; the per-app endpoints also accept that app's `viewer_key`. A key in the URL (`?key=`) is not accepted, since proxies and browsers log URLs; the dashboard reads the live `/stream` with `fetch()`, which can send the header.
 
 ## When to use the dashboard vs Prometheus
 
-The dashboard is for *operating right now*: incident response, debugging a specific tenant, watching a deploy go through. It's per-node and non-persistent.
+The dashboard is for *operating right now*: incident response, debugging a specific tenant, watching a deploy go through. It's in-memory and non-persistent.
 
 For long-term retention, point Prometheus at `/metrics`. The same telemetry is exposed there as cumulative counters; Grafana queries on top of that handle "how does this compare to last week" — a question the in-process ring buffers can't answer.

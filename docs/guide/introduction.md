@@ -77,6 +77,7 @@ src/
 ├── lib.rs                Library entry (used by both bin and tests/)
 ├── main.rs               Runtime bootstrap (mimalloc, Tokio, signals)
 ├── server.rs             Router + state assembly, sampler spawn
+├── serve.rs              HTTP/1.1 accept loop (30 s header deadline)
 ├── config.rs             Config loading (file / env / inline JSON, ${VAR} indirection)
 ├── crypto.rs             HMAC-SHA256 signing, constant-time verification
 ├── client_ip.rs          Real client IP behind a trusted reverse proxy

@@ -166,12 +166,14 @@ Sent when the server rejects an operation or encounters a fatal error.
 
 | Code | Meaning |
 |---|---|
-| `4004` | Over a limit: the app's `max_connections`, `max_connections_per_ip`, or `max_subscriptions_per_connection` |
+| `4001` | No app has this key. The connection is then closed with code 4001 |
+| `4003` | The app is disabled (`enabled: false`). The connection is then closed with code 4003 |
+| `4004` | The app is at its `max_connections` (the connection is then closed with code 4004), or the socket is at `max_subscriptions_per_connection` (the subscribe is refused, the connection stays open) |
 | `4009` | `pusher:signin` failed (bad signature or invalid `user_data`). The connection is then closed with code 4009 |
-| `4100` | Server over its `max_total_connections` cap, retry later |
-| `4200` | Invalid JSON, invalid subscribe data, rate limit exceeded, or server restarting (reconnect) |
+| `4100` | Too many connections from this IP (`max_connections_per_ip`) or in total (`max_total_connections`), retry later. The connection is then closed with code 4100 |
+| `4200` | Invalid JSON, invalid subscribe data, rate limit exceeded (sent at most once a second), or server restarting (reconnect) |
 | `4201` | Inbound message larger than `max_event_payload_kb` |
-| `4301` | Client events are disabled for this app |
+| `4301` | Client event refused: client events are disabled for this app, or the socket sent more than `max_client_events_per_second` |
 
 Frames more than 16 KB over `max_event_payload_kb` are refused by the WebSocket layer itself, which closes the connection.
 
@@ -236,7 +238,7 @@ Sent when a channel subscription fails.
 |---|---|---|
 | `channel` | All | Channel name to subscribe to |
 | `auth` | Private, presence | `app_key:HMAC_signature` |
-| `channel_data` | Presence | JSON string with `user_id` and optional `user_info` |
+| `channel_data` | Presence | JSON string with `user_id` (a non-empty string or a number) and optional `user_info`. Without a valid `user_id` the subscribe fails with `pusher:subscription_error` |
 
 ---
 
@@ -307,6 +309,7 @@ Client events let one client send a message to all other subscribers of a privat
 - `enable_client_messages: true` in the app config
 - Channel must be `private-*` or `presence-*`, and the sending socket must be subscribed to it
 - Event name must start with `client-`
+- At most `max_client_events_per_second` per connection (default 10, as in Pusher). Extra events are dropped and the sender gets `pusher:error` 4301
 
 ---
 
@@ -324,10 +327,15 @@ When the server closes a connection on purpose it uses a Pusher close code. Push
 
 | Code | When | SDK behaviour |
 |---|---|---|
+| `4001` | No app has this key | Stays disconnected |
+| `4003` | The app is disabled | Stays disconnected |
+| `4004` | The app is at its `max_connections` | Stays disconnected |
 | `4009` | `pusher:signin` failed, or your backend [terminated the user's connections](/api/rest-api#post-apps-app-id-users-user-id-terminate-connections) | Stays disconnected |
-| `4100` | The client fell more than `channel_capacity` messages behind on a channel (too slow to keep up). Instead of silently missing messages, it is disconnected | Reconnects with backoff; resync state after reconnecting |
+| `4100` | The client fell more than `channel_capacity` messages behind on a channel (too slow to keep up), so it is disconnected instead of silently missing messages. Also used to refuse a connection over `max_connections_per_ip` or `max_total_connections` | Reconnects with backoff; resync state after reconnecting |
 
-On shutdown (`SIGTERM`) every connection first receives `pusher:error` 4200 ("Server is restarting, please reconnect"), then a normal close.
+On shutdown (`SIGTERM`) every connection first receives `pusher:error` 4200 ("Server is restarting, please reconnect"), then a normal close. The same happens to an app's connections when a reload removes or disables the app; their reconnect then gets 4001 or 4003.
+
+While the server is shutting down, and when it is at `max_total_connections`, new upgrades are refused before the WebSocket opens, with HTTP 503 and `Retry-After`.
 
 ---
 
@@ -341,4 +349,5 @@ On shutdown (`SIGTERM`) every connection first receives `pusher:error` 4200 ("Se
 | Max subscriptions per connection | `max_subscriptions_per_connection` | `100` |
 | Max inbound message size | `max_event_payload_kb` | `100 KB` |
 | Inbound rate limit | `rate_limit.max_messages_per_second` | `200 msg/s` |
+| Client events per connection | `max_client_events_per_second` (per-app override) | `10/s` |
 | How far a client may fall behind on a channel before a 4100 close | `channel_capacity` | `128` messages |

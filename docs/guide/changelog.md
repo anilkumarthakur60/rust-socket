@@ -7,6 +7,14 @@
 - **Event names** starting with `pusher:` or `pusher_internal:` (or empty) are rejected on publish, so a publish can't spoof subscriptions or presence members.
 - **Slow clients are disconnected** with close code `4100` (SDKs reconnect with backoff) when they fall more than `channel_capacity` messages behind on a channel, instead of silently missing messages. `client_message_buffer` now only sizes the queue for the server's own replies.
 - **WebSocket frames** more than 16 KB over `max_event_payload_kb` are refused by the WebSocket layer (it used to accept up to 64 MB before the size check).
+- **Refused connections close with a code**, so SDKs know whether to retry: over the app's `max_connections` → `4004` (don't retry); over `max_connections_per_ip` (was `4004`) or `max_total_connections` → `4100` (retry with backoff). Before, the socket closed without a code and SDKs reconnected at once, turning a full server into a reconnect storm.
+- **Unknown and disabled app keys** get `pusher:error` and close code `4001` / `4003` instead of an HTTP 404, which SDKs treated as a network error and retried forever.
+- **`enabled: false` turns an app off**: a reload that disables it closes its open sockets (`4200`; their reconnects get `4003`) and its REST calls get `403`. Before, it only refused new connections.
+- **Client events are limited** to `max_client_events_per_second` per connection (default 10, Pusher's limit). Extra events are dropped and the sender gets `pusher:error` 4301. Before, only the general 200 msg/s limit applied, so one socket could make the server deliver millions of messages a second.
+- **Presence subscriptions need a member**: `channel_data` with a non-empty `user_id`. A signed subscribe without one used to join as an invisible member that received presence events.
+- **Config is validated** at startup and on reload: numeric limits must be in range (`channel_capacity = 0` used to crash the server), app ids and keys are limited to `A-Z a-z 0-9 . _ ~ -`, and webhook URLs and event types are checked. See [Validation](/guide/configuration#validation).
+- **The admin key is accepted in the `X-Admin-Key` header only**; `?key=` on the dashboard stream is gone, since proxies log URLs.
+- **HTTP/1.1 only.** HTTP/2 with prior knowledge (h2c), which neither the SDKs nor the deploy kit's proxies use, is no longer accepted.
 
 ### Added
 - **Cache channels** (`cache-`, `private-cache-`, `private-encrypted-cache-`, `presence-cache-`): the last event is kept for 30 minutes and sent to new subscribers (WebSocket and SSE), or `pusher:cache_miss` plus a `cache_miss` webhook.
@@ -17,20 +25,43 @@
 - `pusher_slow_client_disconnects_total` metric; slow-client disconnects are logged as `message_dropped` errors (Errors tab, app health), naming the channel and the messages missed.
 - `scripts/deploy_smoke.py`: dependency-free end-to-end check of a live deployment.
 - CI `deploy` job: validates the compose file, Caddyfile, nginx site and systemd unit, then builds and starts the Compose + Caddy stack and runs the smoke test through HTTPS.
+- `max_client_events_per_second`, global and per app.
+- `/dashboard/api/apps` lists each webhook's URL and event types and whether it has its own secret (never the secret itself).
+- CI `audit` job: `cargo audit` against the RustSec advisory database.
 
 ### Performance
 - Each event is serialized once into a reference-counted frame and written to every subscriber without copying.
 - One writer task per socket reads its channel subscriptions directly (the relay task per subscription is gone) and batches ready frames into one flush.
 - Per-socket WebSocket buffers cut from 128 KB to 4 KB: memory per connection went from ~100 KB to ~15 KB (10 000 sockets: 1 092 MB → ~160 MB).
-- Measured on a laptop (server and bench together): 10 000 subscribers on one channel at ~100 000 deliveries/s, 0% loss, p50 ~22 ms; up to ~495 000 deliveries/s, 0% loss. See [load testing](/guide/operations#load-testing).
+- `TCP_NODELAY` on every accepted socket. With Nagle's algorithm on, a small frame could wait for the previous one's ACK: 10 000 subscribers at 10 events/s went from p99 80–280 ms to about 45–60 ms. The trade-off: every message is its own packet, so on the laptop benchmark (bench and server on one machine) the most the server delivers without loss went from ~495 000 to ~200 000 messages/s.
+- Per-app channel counts are kept as counters. `/stats` (public), the dashboard and the `max_channels` check used to scan every channel name.
+- Graceful shutdown exits as soon as every connection has closed, instead of always waiting the full `shutdown_grace_period_secs` (30 s by default), so restarts are that much shorter.
+- Measured on a laptop (server and bench together): 10 000 subscribers on one channel at 100 000 deliveries/s, 0% loss, p50 ~20 ms, p99 ~45 ms; 200 000 deliveries/s at p99 ~40 ms is this laptop's limit. A 20-minute soak (2 000 subscribers at 40 000 deliveries/s, plus 500 sockets joining and leaving every 15 s) delivered all 48 million messages with flat memory. See [load testing](/guide/operations#load-testing).
 
 ### Changed
 - **Wire format:** `pusher:connection_established`, `pusher_internal:subscription_succeeded`, `member_added`, `member_removed` and `pusher:pong` now carry `data` as a JSON-encoded string, as the Pusher protocol specifies. Native mobile SDKs (Swift, Android, Flutter) expect this; pusher-js accepts both. Error events still carry an object.
 - Client events count toward `pusher_messages_published_total` (and the dashboard's throughput chart).
-- The server no longer answers a client's `pusher:pong` with another pong.
+- The server no longer answers a client's `pusher:pong` with another pong, or a WebSocket ping with an extra `pusher:pong`.
+- **Reloads reach open connections**: a rotated secret, `channel_allow`, `enable_client_messages`, `max_channels`, presence cap, rate limits and webhooks now apply to sockets that are already connected, not just new ones. Settings outside `apps` still need a restart, and the reload warning now names every one that changed (it used to check only a few).
+- **Webhooks:** each destination URL has its own queue and at most a quarter of the delivery slots, so a slow or dead endpoint no longer holds up other apps' webhooks. `time_ms` is when the event happened, not when the webhook was sent. SSE subscribers fire `channel_occupied` / `channel_vacated` like WebSocket subscribers.
+- **SSE streams end** on shutdown, when the app is removed or disabled, and when the client falls `channel_capacity` messages behind (counted as a slow-client disconnect, like a WebSocket's 4100). They used to skip the missed messages silently. `EventSource` reconnects by itself.
+- Rate-limit notices (`4200`, `4301`) are sent at most once a second per connection, not once per dropped message.
+- Unknown client events and webhook queue overflows are logged at debug, so a client can't flood the logs.
+- **Dashboard:** Alpine.js and Chart.js are compiled into the binary instead of loaded from CDNs (Tailwind's CDN is gone), and pages are served with a Content-Security-Policy. The dashboard works offline, and a compromised CDN can't read the admin key.
+- `prometheus` 0.14 (`protobuf` 3.7.2; 2.28 had RUSTSEC-2024-0437).
 
 ### Fixed
 - A subscriber joining a channel just as its last subscriber left could stay attached to the removed channel and silently receive nothing (about 7% of such joins under churn in the new stress test).
+- With an SSE or dashboard stream open, or a client that never finished sending a request, `SIGTERM` never finished: graceful shutdown waited for the response until the service manager killed the process.
+- A client could hold a connection open forever by connecting and sending nothing, or half a request (slowloris), outside every connection cap. Request headers must now arrive within 30 seconds, and idle keep-alive connections are closed after 30 seconds.
+- `channel_occupied` could be lost when two clients subscribed to a new channel at the same moment.
+- A `channel_allow` glob whose prefix and suffix overlap (`private-a*a`) matched names that are too short (`private-a`).
+- Reload: two apps swapping keys lost one of the keys, and a `SIGHUP` reload racing the file watcher wasn't serialized.
+- `/dashboard/api/apps` returned webhook secrets, and `/dashboard/api/config` showed the apps loaded at boot instead of after reloads.
+- Dashboard: initialized twice (two metric streams, doubled timers), kept streaming and polling after sign-out (retrying a wrong key every 4 s), and the per-app throughput chart didn't render.
+- Heartbeat pings no longer go out in a burst after a stall.
+- An extreme `auth_timestamp` can't overflow the REST timestamp check.
+- Docs: the dashboard page described a Settings tab and app create/delete controls that no longer exist; rate limiting is per app too; webhook overflows are counted in `pusher_webhook_queue_overflows_total`.
 - The `message_dropped` error kind was never recorded, so the dashboard's dropped counts and app "degraded" status could not fire.
 - Per-IP connection counters are removed when they reach zero, so memory no longer grows with every distinct client IP.
 - `GET /version` reports `git_sha` and `build_time` (via `build.rs`; Docker builds take `--build-arg GIT_SHA=…`).
