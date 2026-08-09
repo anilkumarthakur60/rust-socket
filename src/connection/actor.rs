@@ -37,8 +37,8 @@ use tracing::{debug, info};
 
 const STALE_MULTIPLIER: u64 = 2; // stale after activity_timeout_secs × 2
 
-/// Pusher protocol error 4200 — the server is restarting (or the app was
-/// removed) and the client should reconnect. Generated once at startup.
+/// Pusher protocol error 4200 — the server is restarting and the client
+/// should reconnect. Generated once at startup.
 static SHUTDOWN_FRAME: Lazy<Frame> =
     Lazy::new(|| ServerEvent::error(4200, "Server is restarting, please reconnect").to_frame());
 
@@ -79,7 +79,7 @@ pub async fn run(
                 None,
                 None,
             );
-            reject(socket, 4004, "Connection limit exceeded").await;
+            reject(socket, CloseReason::APP_OVER_QUOTA).await;
             return;
         }
         Err(RejectReason::PerIpLimit) => {
@@ -100,12 +100,7 @@ pub async fn run(
                 None,
                 None,
             );
-            reject(
-                socket,
-                4100,
-                "Too many connections from this IP, retry later",
-            )
-            .await;
+            reject(socket, CloseReason::IP_OVER_QUOTA).await;
             return;
         }
         Err(RejectReason::GlobalLimit) => {
@@ -120,7 +115,7 @@ pub async fn run(
                 None,
                 None,
             );
-            reject(socket, 4100, "Server over capacity, retry later").await;
+            reject(socket, CloseReason::SERVER_OVER_CAPACITY).await;
             return;
         }
     }
@@ -260,7 +255,7 @@ pub async fn run(
                         "per-app drain signalled (app removed or disabled), closing socket={}",
                         actor.socket_id
                     );
-                    let _ = actor.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
+                    actor.close_for_drain().await;
                     break;
                 }
             }
@@ -378,6 +373,23 @@ impl ConnectionActor {
         if client_rate_changed {
             self.client_limiter = build_client_limiter(&self.app, &self.config);
         }
+    }
+
+    /// The app was removed or disabled by a reload: close with 4001 / 4003
+    /// so SDKs stop, instead of reconnecting at once only to be refused. If
+    /// it was enabled again in the meantime, ask the client to reconnect.
+    async fn close_for_drain(&self) {
+        let reason = match self.apps.get_by_id(&self.app.id) {
+            None => CloseReason::APP_NOT_FOUND,
+            Some(app) if !app.enabled => CloseReason::APP_DISABLED,
+            Some(_) => {
+                let _ = self.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
+                return;
+            }
+        };
+        let error = ServerEvent::error(u32::from(reason.code), reason.reason).to_frame();
+        let _ = self.personal_tx.send(error).await;
+        self.entry.close_with(reason);
     }
 
     /// Whether to send/record a rate-limit notice now (at most once a second).
@@ -1078,13 +1090,13 @@ fn build_client_limiter(app: &AppConfig, config: &Config) -> Limiter {
 /// close frame whose code tells Pusher SDKs whether to reconnect (4001, 4003,
 /// 4004: no; 4100: yes, with backoff). Without a close code SDKs reconnect
 /// promptly, which turns a server at capacity into a storm.
-pub async fn reject(socket: WebSocket, code: u16, message: &'static str) {
+pub async fn reject(socket: WebSocket, reason: CloseReason) {
     let (mut sink, _) = socket.split();
-    let error = ServerEvent::error(u32::from(code), message).to_frame();
+    let error = ServerEvent::error(u32::from(reason.code), reason.reason).to_frame();
     let _ = sink.send(Message::Text(error)).await;
     let close = Message::Close(Some(CloseFrame {
-        code,
-        reason: message.into(),
+        code: reason.code,
+        reason: reason.reason.into(),
     }));
     let _ = timeout(Duration::from_secs(WRITE_TIMEOUT_SECS), sink.send(close)).await;
 }

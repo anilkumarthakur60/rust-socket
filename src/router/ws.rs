@@ -1,4 +1,8 @@
-use crate::{connection, metrics, router::state::AppState};
+use crate::{
+    connection::{self, writer::CloseReason},
+    metrics,
+    router::state::AppState,
+};
 use axum::{
     extract::{ConnectInfo, Path, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
@@ -11,10 +15,6 @@ const WS_BUFFER_SIZE: usize = 4 * 1024;
 /// Room for the JSON envelope (`event`, `channel`, escaping) around the
 /// `max_event_payload_kb` of data.
 const WS_FRAME_OVERHEAD: usize = 16 * 1024;
-
-/// Pusher's wording for close codes 4001 and 4003.
-const APP_NOT_FOUND: &str = "Application does not exist";
-const APP_DISABLED: &str = "Application disabled";
 
 /// `GET /app/{app_key}` — Pusher JS SDK WebSocket endpoint.
 pub async fn ws_handler(
@@ -40,7 +40,7 @@ pub async fn ws_handler(
     // error and close code (4001 / 4003), which tells SDKs to stop. A plain
     // 404 looks like a network failure to them, and they retry forever.
     let Some(app) = state.apps.get_by_key(&app_key) else {
-        return ws.on_upgrade(|socket| connection::reject(socket, 4001, APP_NOT_FOUND));
+        return ws.on_upgrade(|socket| connection::reject(socket, CloseReason::APP_NOT_FOUND));
     };
     // Take the app's drain signal *before* re-reading the app: a reload that
     // removes or disables it is then either visible below or fires the
@@ -49,10 +49,10 @@ pub async fn ws_handler(
     let app = match state.apps.get_by_id(&app.id) {
         Some(app) if app.enabled => app,
         Some(_) => {
-            return ws.on_upgrade(|socket| connection::reject(socket, 4003, APP_DISABLED));
+            return ws.on_upgrade(|socket| connection::reject(socket, CloseReason::APP_DISABLED));
         }
         None => {
-            return ws.on_upgrade(|socket| connection::reject(socket, 4001, APP_NOT_FOUND));
+            return ws.on_upgrade(|socket| connection::reject(socket, CloseReason::APP_NOT_FOUND));
         }
     };
 

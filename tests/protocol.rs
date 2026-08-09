@@ -191,7 +191,7 @@ async fn pusher_protocol_round_trip() {
 /// app receives a Pusher 4200 reconnect frame and closes — *without* the
 /// global shutdown channel being touched.
 #[tokio::test]
-async fn per_app_drain_on_removal_sends_4200() {
+async fn per_app_drain_on_removal_closes_with_4001() {
     let app = AppConfig {
         id: "drain-app".to_string(),
         key: "drain-key".to_string(),
@@ -251,18 +251,27 @@ async fn per_app_drain_on_removal_sends_4200() {
     assert_eq!(diff.removed, vec!["drain-app"]);
     assert!(diff.added.is_empty() && diff.updated.is_empty());
 
-    // The actor should now emit the shared 4200 reconnect frame and close.
-    // Pusher's `pusher:error.data` arrives either as a JSON string (older
-    // SDK contract) or a JSON object, so we handle both.
+    // The actor should now send 4001 ("Application does not exist") and
+    // close with that code, so SDKs stop instead of reconnecting only to be
+    // refused. Pusher's `pusher:error.data` arrives either as a JSON string
+    // (older SDK contract) or a JSON object, so we handle both.
     let err = read_until(&mut rx, "pusher:error").await;
     let data: Value = match err["data"].as_str() {
         Some(s) => serde_json::from_str(s).unwrap_or_else(|_| err["data"].clone()),
         None => err["data"].clone(),
     };
-    assert_eq!(
-        data["code"], 4200,
-        "expected Pusher 4200 reconnect, got: {data}"
-    );
+    assert_eq!(data["code"], 4001, "expected Pusher 4001, got: {data}");
+    let close = timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = rx.next().await {
+            if let Message::Close(f) = frame {
+                return f.map(|f| u16::from(f.code));
+            }
+        }
+        None
+    })
+    .await
+    .expect("socket was not closed");
+    assert_eq!(close, Some(4001));
 }
 
 /// Per-IP connection cap: hold N concurrent sockets from 127.0.0.1, the

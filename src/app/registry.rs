@@ -13,9 +13,8 @@ use tokio::sync::watch;
 /// Each app also carries a `watch::Sender<bool>` that's set to `true` when a
 /// reload removes or disables the app. Connection actors clone the receiver
 /// and use it as a per-app drain signal: removing an app from `apps.d/` (or
-/// setting `enabled: false`) cleanly closes every socket for *that* tenant
-/// with a Pusher 4200 reconnect frame, while leaving every other tenant
-/// untouched.
+/// setting `enabled: false`) closes every socket for *that* tenant with
+/// Pusher 4001 (or 4003), while leaving every other tenant untouched.
 ///
 /// Entries are `Arc<AppConfig>`: lookups are a refcount bump, and a reload
 /// replaces an app's `Arc` only when its config actually changed, so live
@@ -77,11 +76,11 @@ impl AppRegistry {
     /// Returns a diff: `(added_ids, removed_ids, updated_ids)`. The caller
     /// uses these for logging; they're sorted alphabetically.
     ///
-    /// For *removed* apps: the per-app drain watch is fired, which causes
-    /// every live socket for that tenant to send a Pusher 4200 frame and close
-    /// cleanly. New WebSocket upgrades (4001) and REST calls (404) for those
-    /// apps fail immediately. Other apps are untouched. *Disabling* an app
-    /// fires its drain the same way; new upgrades then get 4003 and REST
+    /// For *removed* apps: the per-app drain watch is fired, which closes
+    /// every live socket for that tenant with Pusher 4001, so SDKs stop.
+    /// New WebSocket upgrades (4001) and REST calls (404) for those apps fail
+    /// immediately. Other apps are untouched. *Disabling* an app fires its
+    /// drain the same way, with 4003; new upgrades then get 4003 and REST
     /// calls 403. Adds and other updates take effect on the next operation.
     pub fn replace_apps(&self, new_apps: Vec<AppConfig>) -> RegistryDiff {
         let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());

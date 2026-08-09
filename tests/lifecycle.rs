@@ -86,8 +86,9 @@ async fn disabling_an_app_closes_its_sockets() {
     disabled.enabled = false;
     registry.replace_apps(vec![disabled]);
 
-    // Open sockets are told to reconnect (4200), and the reconnect is refused.
-    assert_eq!(closing(ws).await.0, Some(4200));
+    // Open sockets are closed with 4003 right away (SDKs stop), and a new
+    // connection is refused the same way.
+    assert_eq!(closing(ws).await, (Some(4003), Some(4003)));
     assert_eq!(refused(addr, APP_KEY).await, (Some(4003), Some(4003)));
     let body = json!({ "name": "e", "channel": "news", "data": "{}" }).to_string();
     let publish = post_signed(addr, &format!("/apps/{APP_ID}/events"), &body).await;

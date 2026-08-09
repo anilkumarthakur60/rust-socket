@@ -64,6 +64,31 @@ impl CloseReason {
         code: 4009,
         reason: "Connection terminated by the application",
     };
+    /// No app has this key, or a reload removed it.
+    pub const APP_NOT_FOUND: Self = Self {
+        code: 4001,
+        reason: "Application does not exist",
+    };
+    /// The app has `enabled: false`.
+    pub const APP_DISABLED: Self = Self {
+        code: 4003,
+        reason: "Application disabled",
+    };
+    /// The app is at its `max_connections`.
+    pub const APP_OVER_QUOTA: Self = Self {
+        code: 4004,
+        reason: "Connection limit exceeded",
+    };
+    /// The client's IP is at `max_connections_per_ip`.
+    pub const IP_OVER_QUOTA: Self = Self {
+        code: 4100,
+        reason: "Too many connections from this IP, retry later",
+    };
+    /// The server is at `max_total_connections`.
+    pub const SERVER_OVER_CAPACITY: Self = Self {
+        code: 4100,
+        reason: "Server over capacity, retry later",
+    };
 }
 
 /// Subscription changes from the connection actor.
