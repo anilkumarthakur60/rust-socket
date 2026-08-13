@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{sleep, Duration};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -110,6 +110,14 @@ pub fn dispatch(
 /// Jobs a single destination may have waiting before new ones are dropped.
 const DESTINATION_QUEUE: usize = 1024;
 
+/// Pauses between delivery attempts: 4 attempts over about 20 seconds, so
+/// webhooks sent while a receiver restarts (a deploy) aren't lost.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
 // ── Worker ────────────────────────────────────────────────────────────────────
 
 /// Bounded-queue async webhook delivery worker with concurrent delivery.
@@ -122,6 +130,7 @@ pub struct WebhookWorker {
     client: Arc<Client>,
     concurrency: usize,
     recorder: Arc<Recorder>,
+    retry_delays: Arc<[Duration]>,
 }
 
 impl WebhookWorker {
@@ -141,14 +150,21 @@ impl WebhookWorker {
             client: Arc::new(client),
             concurrency,
             recorder,
+            retry_delays: RETRY_DELAYS.into(),
         }
+    }
+
+    /// Replace the pauses between delivery attempts (one per retry).
+    pub fn with_retry_delays(mut self, delays: &[Duration]) -> Self {
+        self.retry_delays = delays.into();
+        self
     }
 
     /// Route jobs to a per-destination queue, so one slow or dead endpoint
     /// can only tie up its own workers.
     ///
     /// Each destination URL gets a bounded queue and `concurrency / 4` (at
-    /// least 1) delivery workers; a shared semaphore still caps the total
+    /// least 1) delivery workers; a shared semaphore still caps the requests
     /// in flight at `concurrency`. A job that finds its destination's queue
     /// full is dropped and counted as an overflow for its app. Destinations
     /// come from config, so their number is bounded.
@@ -187,24 +203,22 @@ impl WebhookWorker {
         for _ in 0..workers {
             let (rx, global) = (rx.clone(), global.clone());
             let (client, recorder) = (self.client.clone(), self.recorder.clone());
+            let delays = self.retry_delays.clone();
             tokio::spawn(async move {
                 loop {
                     let job = rx.lock().await.recv().await;
                     let Some(job) = job else { break };
-                    let Ok(_permit) = global.acquire().await else {
-                        break;
-                    };
                     let url = job.url.clone();
                     let app_id = job.app_id.clone().unwrap_or_default();
-                    if let Err(e) = deliver(&client, job).await {
-                        error!("Webhook delivery failed: {e}");
+                    if let Err(e) = deliver(&client, &global, &delays, job).await {
+                        warn!("{e:#}");
                         metrics::WEBHOOK_DELIVERIES
                             .with_label_values(&["failed"])
                             .inc();
                         recorder.record_error(
                             ErrorKind::WebhookFailed,
                             &app_id,
-                            format!("{url}: {e}"),
+                            format!("{url}: {e:#}"),
                             None,
                             None,
                         );
@@ -224,19 +238,30 @@ struct Payload<'a> {
     events: &'a [WebhookEvent],
 }
 
-async fn deliver(client: &Client, job: WebhookJob) -> Result<()> {
+/// POST `job` to its URL, retrying after each of `delays`. A delivery slot
+/// (`global` permit) is held only while a request is in flight, not while
+/// waiting to retry, so a failing endpoint can't starve the others. A 4xx
+/// other than 408 / 429 is final: retrying it can't succeed.
+async fn deliver(
+    client: &Client,
+    global: &Semaphore,
+    delays: &[Duration],
+    job: WebhookJob,
+) -> Result<()> {
     let body = serde_json::to_string(&Payload {
         time_ms: job.time_ms,
         events: &job.events,
     })?;
     let sig = hmac_sha256(&job.app_secret, &body);
+    let attempts = delays.len() + 1;
 
-    for attempt in 0u32..3 {
-        if attempt > 0 {
-            // Exponential backoff: 200 ms, 400 ms.
-            sleep(Duration::from_millis(200 * (1 << (attempt - 1)))).await;
+    for attempt in 1..=attempts {
+        if attempt > 1 {
+            sleep(delays[attempt - 2]).await;
         }
-
+        let Ok(_slot) = global.acquire().await else {
+            anyhow::bail!("webhook worker stopped before delivering to {}", job.url);
+        };
         match client
             .post(&job.url)
             .header("Content-Type", "application/json")
@@ -252,15 +277,111 @@ async fn deliver(client: &Client, job: WebhookJob) -> Result<()> {
                     .inc();
                 return Ok(());
             }
-            Ok(r) => warn!(
-                "webhook {} → HTTP {}, attempt {}",
+            Ok(r) if r.status().is_client_error() && !matches!(r.status().as_u16(), 408 | 429) => {
+                anyhow::bail!("webhook {} answered HTTP {}", job.url, r.status());
+            }
+            Ok(r) => debug!(
+                "webhook {} answered HTTP {}, attempt {attempt}/{attempts}",
                 job.url,
-                r.status(),
-                attempt + 1
+                r.status()
             ),
-            Err(e) => warn!("webhook {} error: {e}, attempt {}", job.url, attempt + 1),
+            Err(e) => debug!(
+                "webhook {} failed: {e}, attempt {attempt}/{attempts}",
+                job.url
+            ),
         }
     }
 
-    anyhow::bail!("webhook {} failed after 3 attempts", job.url)
+    anyhow::bail!("webhook {} failed after {attempts} attempts", job.url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, routing::post, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{net::TcpListener, time::timeout};
+
+    /// A webhook receiver that answers the first `failures` requests with
+    /// `status`, then 200. Accepted bodies arrive on the channel; the counter
+    /// counts every request.
+    async fn receiver(
+        failures: usize,
+        status: StatusCode,
+    ) -> (String, Arc<AtomicUsize>, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let app = Router::new().route(
+            "/hook",
+            post(move |body: String| {
+                let (tx, counter) = (tx.clone(), counter.clone());
+                async move {
+                    if counter.fetch_add(1, Ordering::SeqCst) < failures {
+                        return status;
+                    }
+                    let _ = tx.send(body);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/hook"), requests, rx)
+    }
+
+    fn job(url: &str) -> WebhookJob {
+        WebhookJob {
+            url: url.into(),
+            app_key: "key".into(),
+            app_secret: "secret".into(),
+            events: vec![WebhookEvent::new("channel_occupied", "news")],
+            app_id: Some("app".into()),
+            time_ms: 0,
+        }
+    }
+
+    fn start(concurrency: usize, delays: &[Duration]) -> mpsc::Sender<WebhookJob> {
+        let (tx, rx) = mpsc::channel(16);
+        let worker = WebhookWorker::new(rx, concurrency, Arc::new(Recorder::default()))
+            .with_retry_delays(delays);
+        tokio::spawn(worker.run());
+        tx
+    }
+
+    #[tokio::test]
+    async fn retries_until_the_receiver_recovers() {
+        let (url, requests, mut delivered) = receiver(2, StatusCode::SERVICE_UNAVAILABLE).await;
+        let tx = start(4, &[Duration::from_millis(20); 3]);
+        tx.send(job(&url)).await.unwrap();
+        timeout(Duration::from_secs(2), delivered.recv())
+            .await
+            .expect("never delivered");
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn client_errors_are_not_retried() {
+        let (url, requests, _) = receiver(usize::MAX, StatusCode::NOT_FOUND).await;
+        let tx = start(4, &[Duration::from_millis(20); 3]);
+        tx.send(job(&url)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_to_retry_does_not_hold_a_delivery_slot() {
+        // One delivery slot in total. A failing receiver's job goes first;
+        // while it waits to retry, another receiver's job must get through.
+        let (failing, _, _) = receiver(usize::MAX, StatusCode::SERVICE_UNAVAILABLE).await;
+        let (healthy, _, mut delivered) = receiver(0, StatusCode::OK).await;
+        let tx = start(1, &[Duration::from_secs(2); 3]);
+        tx.send(job(&failing)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.send(job(&healthy)).await.unwrap();
+        timeout(Duration::from_millis(500), delivered.recv())
+            .await
+            .expect("held up by the failing receiver's retries");
+    }
 }
