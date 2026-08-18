@@ -158,14 +158,18 @@ async fn run(config: Config) -> anyhow::Result<()> {
     }
 
     let addr = config.addr();
-    // TCP_NODELAY on every accepted socket: realtime frames are small, and
-    // with Nagle's algorithm on, a frame can wait for the previous one's ACK
-    // (up to the client's delayed-ACK timer, typically 40 ms or more).
-    let listener = tokio::net::TcpListener::bind(&addr).await?.tap_io(|tcp| {
-        if let Err(e) = tcp.set_nodelay(true) {
-            tracing::debug!("could not set TCP_NODELAY: {e}");
-        }
-    });
+    // TCP_NODELAY on every accepted socket (unless `tcp_nodelay: false`):
+    // realtime frames are small, and with Nagle's algorithm on, a frame can
+    // wait for the previous one's ACK (up to the client's delayed-ACK timer,
+    // typically 40 ms or more).
+    let nodelay = config.tcp_nodelay;
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await?
+        .tap_io(move |tcp| {
+            if let Err(e) = tcp.set_nodelay(nodelay) {
+                tracing::debug!("could not set TCP_NODELAY: {e}");
+            }
+        });
     info!("Listening on {addr}");
 
     let grace = Duration::from_secs(config.shutdown_grace_period_secs);

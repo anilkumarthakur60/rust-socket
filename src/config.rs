@@ -66,6 +66,13 @@ pub struct Config {
     #[serde(default = "default_client_buffer")]
     pub client_message_buffer: usize,
 
+    /// Send each message as soon as it's written (TCP_NODELAY), instead of
+    /// letting the kernel hold small writes until the previous one is
+    /// acknowledged (Nagle). On: lowest latency. Off: fewer, larger packets,
+    /// for very high message rates where throughput matters more.
+    #[serde(default = "default_true")]
+    pub tcp_nodelay: bool,
+
     // ── Connection lifecycle ──────────────────────────────────────────────────
     /// Sent to clients in `connection_established` as their ping interval.
     /// A connection silent for twice this long is closed; the server itself
@@ -737,6 +744,7 @@ impl Config {
             worker_threads: None,
             channel_capacity: default_channel_capacity(),
             client_message_buffer: default_client_buffer(),
+            tcp_nodelay: true,
             activity_timeout_secs: default_activity_timeout(),
             max_subscriptions_per_connection: default_max_subs_per_conn(),
             max_channel_name_length: default_max_channel_name_length(),
@@ -888,6 +896,15 @@ mod validation_tests {
     #[test]
     fn defaults_are_valid() {
         config(&with_app(APP)).validate().unwrap();
+    }
+
+    #[test]
+    fn tcp_nodelay_is_on_unless_turned_off() {
+        assert!(config(&with_app(APP)).tcp_nodelay);
+        let off = format!(
+            r#"{{ "admin": {{ "enabled": false }}, "tcp_nodelay": false, "apps": [{APP}] }}"#
+        );
+        assert!(!config(&off).tcp_nodelay);
     }
 
     #[test]
