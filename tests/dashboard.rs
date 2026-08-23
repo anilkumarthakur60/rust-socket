@@ -1,8 +1,9 @@
-//! Debug Console write endpoints: off by default, global admin key only.
+//! Dashboard API: Debug Console write endpoints (off by default, global
+//! admin key only), admin key handling, secrets, and channel lists.
 
 mod common;
 
-use common::{start_with, test_app, APP_ID};
+use common::{connect, start_with, subscribe, test_app, APP_ID};
 use serde_json::{json, Value};
 
 const ADMIN: &str = "admin-secret-key";
@@ -48,6 +49,40 @@ async fn debug_console_requires_admin_key() {
     let (status, v) = post(addr, "/dashboard/api/sign", ADMIN, sign).await;
     assert_eq!(status, 200);
     assert!(v["auth"].as_str().unwrap().starts_with("sec-key:"));
+}
+
+#[tokio::test]
+async fn channel_list_is_capped_busiest_first() {
+    let extra = format!(r#""admin": {{ "enabled": true, "key": "{ADMIN}" }}"#);
+    let addr = start_with(test_app(), &extra).await;
+    let mut sockets = Vec::new();
+    for channel in ["busy", "busy", "busy", "quiet", "calm"] {
+        let (mut ws, socket_id) = connect(addr).await;
+        subscribe(&mut ws, &socket_id, channel, None).await;
+        sockets.push(ws);
+    }
+
+    let list: Value = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/dashboard/api/apps/{APP_ID}/channels?limit=2"
+        ))
+        .header("x-admin-key", ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // The two with the most subscribers (ties by name), and the total.
+    let names: Vec<&str> = list["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["busy", "calm"]);
+    assert_eq!(list["channels"][0]["subscribers"], 3);
+    assert_eq!(list["total"], 3);
 }
 
 #[tokio::test]

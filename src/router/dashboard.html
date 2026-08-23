@@ -893,7 +893,7 @@
                 <div x-show="loadingChannels[app.id]" style="color:var(--muted);font-size:13px;padding:8px 0;">Loading channels…</div>
                 <div x-show="!loadingChannels[app.id] && (!channels[app.id] || channels[app.id].length === 0)" style="color:var(--muted);font-size:13px;padding:8px 0;">No active channels.</div>
                 <div x-show="!loadingChannels[app.id] && channels[app.id]?.length > 0">
-                  <div class="section-title">Active Channels (<span x-text="channels[app.id]?.length ?? 0"></span>)</div>
+                  <div class="section-title">Active Channels (<span x-text="channelTotals[app.id] ?? channels[app.id]?.length ?? 0"></span>)<span x-show="(channelTotals[app.id] ?? 0) > (channels[app.id]?.length ?? 0)" x-text="' · the ' + (channels[app.id]?.length ?? 0) + ' with the most subscribers'"></span></div>
                   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;">
                     <template x-for="ch in channels[app.id]" :key="ch.name">
                       <div style="padding:10px 12px;background:rgba(255,255,255,0.02);border:1px solid var(--border);border-radius:8px;display:flex;align-items:center;gap:10px;">
@@ -1261,6 +1261,7 @@ function dashboard() {
     snap:          { total_connections: 0, total_channels: 0, apps: [], counters: {} },
     apps:          [],
     channels:      {},
+    channelTotals: {},
     loadingChannels: {},
     expandedApp:   null,
     currentTime:   '',
@@ -1445,6 +1446,7 @@ function dashboard() {
         const r = await fetch(`/dashboard/api/apps/${appId}/channels`, { headers: this.apiHeaders() });
         const d = await r.json();
         this.channels[appId] = d.channels || [];
+        this.channelTotals[appId] = d.total ?? this.channels[appId].length;
       } catch (_) {
         this.channels[appId] = [];
       } finally {

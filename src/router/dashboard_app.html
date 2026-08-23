@@ -181,7 +181,7 @@
           <table>
             <thead><tr><th>Channel</th><th>Type</th><th class="text-right">Subs</th></tr></thead>
             <tbody>
-              <template x-for="c in channels.slice(0, 12)" :key="c.name">
+              <template x-for="c in channels" :key="c.name">
                 <tr>
                   <td class="mono" x-text="c.name"></td>
                   <td x-text="c.channel_type"></td>
@@ -343,7 +343,7 @@ function dashboardApp() {
       const [d, h, c, e, er, cn, t] = await Promise.all([
         get(`/dashboard/api/apps/${id}`),
         get(`/dashboard/api/apps/${id}/health`),
-        get(`/dashboard/api/apps/${id}/channels`),
+        get(`/dashboard/api/apps/${id}/channels?limit=12`),
         get(`/dashboard/api/apps/${id}/events`),
         get(`/dashboard/api/apps/${id}/errors`),
         get(`/dashboard/api/apps/${id}/connections`),
@@ -352,7 +352,7 @@ function dashboardApp() {
       if (unauthorized) { this.logout('key no longer valid'); return; }
       if (d)  this.detail = d;
       if (h)  this.health = h;
-      if (c)  this.channels = (c.channels || []).sort((a,b) => b.subscribers - a.subscribers);
+      if (c)  this.channels = c.channels || [];
       if (e)  this.events = e.events || [];
       if (er) this.errors = er.errors || [];
       if (cn) this.connections = cn.connections || [];

@@ -3,9 +3,13 @@ use crate::{
     protocol::{ChannelMessage, ChannelType, Frame, PresenceMember, ServerEvent},
 };
 use dashmap::DashMap;
-use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc,
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use tokio::{
     sync::broadcast,
@@ -308,43 +312,114 @@ impl ChannelManager {
             .collect()
     }
 
-    /// Snapshot of channels (optionally filtered to one app) sorted by either
-    /// subscriber count or cumulative message activity.
+    /// The `limit` channels (optionally of one app) with the most subscribers
+    /// or the most messages published, best first; ties by name.
     ///
-    /// Used by the dashboard's "Top Channels" widget. We accept an optional
-    /// `app_id` filter so multi-tenant deployments can drill down per app.
+    /// Used by the dashboard's channel lists and "Top Channels" widget. Keeps
+    /// only the best `limit` rows while scanning, so a large app costs no
+    /// copy of every channel name and no sort of the whole list.
     pub fn top_channels(&self, app_id: Option<&str>, limit: usize, by: TopBy) -> Vec<ChannelStats> {
         let prefix = app_id.map(|id| format!("{id}\x00"));
-        let mut rows: Vec<ChannelStats> = self
-            .channels
-            .iter()
-            .filter(|r| match &prefix {
-                Some(p) => r.key().starts_with(p),
-                None => true,
-            })
-            .map(|r| {
-                let key = r.key();
-                let (app, name) = match key.split_once('\x00') {
-                    Some((a, n)) => (a.to_string(), n.to_string()),
-                    None => (String::new(), key.clone()),
-                };
+        let mut best: BinaryHeap<Reverse<Ranked>> = BinaryHeap::with_capacity(limit + 1);
+        for r in self.channels.iter() {
+            if prefix
+                .as_ref()
+                .is_some_and(|p| !r.key().starts_with(p.as_str()))
+            {
+                continue;
+            }
+            let subscribers = r.subscriber_count.load(Ordering::Relaxed);
+            let messages_published = r.messages_published.load(Ordering::Relaxed);
+            let score = match by {
+                TopBy::Subscribers => subscribers as u64,
+                TopBy::Activity => messages_published,
+            };
+            // Skip without copying the name unless it beats the worst kept row.
+            if best.len() == limit {
+                match best.peek() {
+                    Some(Reverse(worst)) if worst.beats(score, r.key()) => continue,
+                    None => continue,
+                    _ => {}
+                }
+            }
+            best.push(Reverse(Ranked {
+                score,
+                key: r.key().clone(),
+                subscribers,
+                messages_published,
+            }));
+            if best.len() > limit {
+                best.pop();
+            }
+        }
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(row)| {
+                let (app, name) = row
+                    .key
+                    .split_once('\x00')
+                    .map(|(a, n)| (a.to_string(), n.to_string()))
+                    .unwrap_or_else(|| (String::new(), row.key.clone()));
                 ChannelStats {
                     app_id: app,
-                    name: name.clone(),
                     channel_type: ChannelType::from_name(&name).label(),
-                    subscribers: r.subscriber_count.load(Ordering::Relaxed),
-                    messages_published: r.messages_published.load(Ordering::Relaxed),
+                    name,
+                    subscribers: row.subscribers,
+                    messages_published: row.messages_published,
                 }
             })
-            .collect();
+            .collect()
+    }
 
-        // sort_by_key + Reverse keeps the descending order without a manual closure.
-        match by {
-            TopBy::Subscribers => rows.sort_by_key(|r| std::cmp::Reverse(r.subscribers)),
-            TopBy::Activity => rows.sort_by_key(|r| std::cmp::Reverse(r.messages_published)),
-        }
-        rows.truncate(limit);
-        rows
+    /// Sockets subscribed to a channel (0 if it doesn't exist).
+    pub fn subscriber_count(&self, app_id: &str, channel: &str) -> usize {
+        self.get(app_id, channel)
+            .map(|ch| ch.subscriber_count.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Distinct users in a presence channel (a user with several sockets
+    /// counts once), without copying the member list.
+    pub fn presence_user_count(&self, app_id: &str, channel: &str) -> usize {
+        let Some(ch) = self.get(app_id, channel) else {
+            return 0;
+        };
+        let mut seen = std::collections::HashSet::new();
+        ch.presence
+            .iter()
+            .filter(|r| seen.insert(r.user_id.clone()))
+            .count()
+    }
+}
+
+/// A channel in the running for `top_channels`: higher score is better,
+/// then the smaller key (so ties list alphabetically).
+#[derive(PartialEq, Eq)]
+struct Ranked {
+    score: u64,
+    key: String,
+    subscribers: usize,
+    messages_published: u64,
+}
+
+impl Ranked {
+    /// Whether this row ranks at least as well as one with `score` and `key`.
+    fn beats(&self, score: u64, key: &str) -> bool {
+        self.score > score || (self.score == score && self.key.as_str() <= key)
+    }
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -399,6 +474,47 @@ mod tests {
 
     fn frame(s: &str) -> ChannelMessage {
         ChannelMessage::new(Frame::from(s.to_string()))
+    }
+
+    #[test]
+    fn top_channels_keeps_the_busiest_in_order() {
+        let cm = ChannelManager::new(16);
+        for (channel, subscribers) in [("b", 2), ("a", 2), ("quiet", 1), ("busy", 5)] {
+            for i in 0..subscribers {
+                let _ = cm.subscribe("app", channel, &format!("{channel}-{i}"), None);
+            }
+        }
+        let _ = cm.subscribe("other-app", "huge", "x", None);
+        let names =
+            |rows: Vec<ChannelStats>| -> Vec<String> { rows.into_iter().map(|r| r.name).collect() };
+        // Most subscribers first, ties by name; other apps excluded.
+        assert_eq!(
+            names(cm.top_channels(Some("app"), 3, TopBy::Subscribers)),
+            ["busy", "a", "b"]
+        );
+        assert_eq!(
+            names(cm.top_channels(Some("app"), 10, TopBy::Subscribers)).len(),
+            4
+        );
+        assert!(cm
+            .top_channels(Some("app"), 0, TopBy::Subscribers)
+            .is_empty());
+        assert_eq!(cm.top_channels(None, 1, TopBy::Subscribers)[0].name, "busy");
+    }
+
+    #[test]
+    fn presence_user_count_counts_users_not_sockets() {
+        let cm = ChannelManager::new(16);
+        let member = |id: &str| PresenceMember {
+            user_id: id.into(),
+            user_info: serde_json::Value::Null,
+        };
+        let _ = cm.subscribe("app", "presence-room", "s1", Some(member("ada")));
+        let _ = cm.subscribe("app", "presence-room", "s2", Some(member("ada")));
+        let _ = cm.subscribe("app", "presence-room", "s3", Some(member("bob")));
+        assert_eq!(cm.presence_user_count("app", "presence-room"), 2);
+        assert_eq!(cm.subscriber_count("app", "presence-room"), 3);
+        assert_eq!(cm.presence_user_count("app", "missing"), 0);
     }
 
     #[test]

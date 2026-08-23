@@ -397,8 +397,22 @@ pub async fn app_detail(
 
 // ── GET /dashboard/api/apps/{id}/channels ─────────────────────────────────────
 
+#[derive(Deserialize)]
+pub struct ChannelListQuery {
+    #[serde(default = "default_channel_list_limit")]
+    pub limit: usize,
+}
+
+fn default_channel_list_limit() -> usize {
+    100
+}
+
+/// The app's channels with the most subscribers first, at most `limit`
+/// (1 000 max), plus how many it has in total. A large app would otherwise
+/// send every channel on each poll.
 pub async fn list_channels(
     Path(app_id): Path<String>,
+    Query(q): Query<ChannelListQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     if state.apps.get_by_id(&app_id).is_none() {
@@ -411,25 +425,22 @@ pub async fn list_channels(
 
     let channels: Vec<ChannelSummary> = state
         .channels
-        .app_channels(&app_id)
+        .top_channels(Some(&app_id), q.limit.min(1000), TopBy::Subscribers)
         .into_iter()
-        .map(|name| {
-            let info = state.channels.channel_info(&app_id, &name);
-            let ch_type = ChannelType::from_name(&name);
-            ChannelSummary {
-                user_count: if ch_type == ChannelType::Presence {
-                    Some(info.presence.map(|p| p.len()).unwrap_or(0))
-                } else {
-                    None
-                },
-                channel_type: ch_type.label(),
-                subscribers: info.subscriber_count,
-                name,
-            }
+        .map(|row| ChannelSummary {
+            user_count: (ChannelType::from_name(&row.name) == ChannelType::Presence)
+                .then(|| state.channels.presence_user_count(&app_id, &row.name)),
+            channel_type: row.channel_type,
+            subscribers: row.subscribers,
+            name: row.name,
         })
         .collect();
 
-    Json(json!({ "channels": channels })).into_response()
+    Json(json!({
+        "channels": channels,
+        "total": state.channels.app_channel_count(&app_id),
+    }))
+    .into_response()
 }
 
 // ── GET /dashboard/api/apps/{id}/connections ──────────────────────────────────

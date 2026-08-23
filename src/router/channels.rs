@@ -50,15 +50,11 @@ pub async fn get_channels(
         .filter(|c| c.starts_with(prefix))
         .map(|c| {
             let mut val = json!({});
-            let is_presence = ChannelType::from_name(&c) == ChannelType::Presence;
-            if want_subs || (want_users && is_presence) {
-                let info = state.channels.channel_info(&app_id, &c);
-                if want_subs {
-                    val["subscription_count"] = json!(info.subscriber_count);
-                }
-                if want_users && is_presence {
-                    val["user_count"] = json!(info.presence.map(|p| p.len()).unwrap_or(0));
-                }
+            if want_subs {
+                val["subscription_count"] = json!(state.channels.subscriber_count(&app_id, &c));
+            }
+            if want_users && ChannelType::from_name(&c) == ChannelType::Presence {
+                val["user_count"] = json!(state.channels.presence_user_count(&app_id, &c));
             }
             (c, val)
         })
