@@ -1,16 +1,21 @@
 //! Bounded in-memory ring buffers for recent events and errors.
 //!
+//! One shared ring of each for the fleet view, plus one per app, so a busy
+//! app can't push a quiet app's history out (its own page and health status
+//! would go blank). Entries are shared between the rings, not copied.
+//!
 //! Backed by `std::sync::Mutex<VecDeque>`; the critical sections are tiny
 //! (push to a capped deque, drain a snapshot on read) so a fancier lock isn't
 //! warranted. Entries are dropped from the oldest end when the cap is hit.
 
 use chrono::Utc;
+use dashmap::DashMap;
 use serde::Serialize;
 use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -18,6 +23,11 @@ use std::{
 /// ~150 bytes ≈ 75 KB — both negligible at 1M-connection scale.
 pub const DEFAULT_MAX_EVENTS: usize = 1000;
 pub const DEFAULT_MAX_ERRORS: usize = 500;
+/// Per-app caps: at most ~80 KB per app beyond what the shared rings hold.
+pub const MAX_APP_EVENTS: usize = 200;
+pub const MAX_APP_ERRORS: usize = 200;
+
+type Ring<T> = Mutex<VecDeque<Arc<T>>>;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -86,8 +96,10 @@ pub struct ErrorLogEntry {
 }
 
 pub struct Recorder {
-    events: Mutex<VecDeque<EventLogEntry>>,
-    errors: Mutex<VecDeque<ErrorLogEntry>>,
+    events: Ring<EventLogEntry>,
+    errors: Ring<ErrorLogEntry>,
+    app_events: DashMap<String, Ring<EventLogEntry>>,
+    app_errors: DashMap<String, Ring<ErrorLogEntry>>,
     max_events: usize,
     max_errors: usize,
     /// Cumulative count of events ever recorded (for "you scrolled past N").
@@ -106,6 +118,8 @@ impl Recorder {
         Self {
             events: Mutex::new(VecDeque::with_capacity(max_events)),
             errors: Mutex::new(VecDeque::with_capacity(max_errors)),
+            app_events: DashMap::new(),
+            app_errors: DashMap::new(),
             max_events,
             max_errors,
             events_seen: AtomicU64::new(0),
@@ -122,7 +136,7 @@ impl Recorder {
         source: EventSource,
         socket_id: Option<&str>,
     ) {
-        let entry = EventLogEntry {
+        let entry = Arc::new(EventLogEntry {
             time_ms: Utc::now().timestamp_millis(),
             app_id: app_id.to_string(),
             channel: channel.to_string(),
@@ -130,13 +144,9 @@ impl Recorder {
             size,
             source,
             socket_id: socket_id.map(str::to_string),
-        };
-        if let Ok(mut q) = self.events.lock() {
-            if q.len() >= self.max_events {
-                q.pop_front();
-            }
-            q.push_back(entry);
-        }
+        });
+        push_app(&self.app_events, app_id, MAX_APP_EVENTS, entry.clone());
+        push(&self.events, self.max_events, entry);
         self.events_seen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -148,43 +158,52 @@ impl Recorder {
         channel: Option<&str>,
         socket_id: Option<&str>,
     ) {
-        let entry = ErrorLogEntry {
+        let entry = Arc::new(ErrorLogEntry {
             time_ms: Utc::now().timestamp_millis(),
             kind,
             app_id: app_id.to_string(),
             detail: detail.into(),
             channel: channel.map(str::to_string),
             socket_id: socket_id.map(str::to_string),
-        };
-        if let Ok(mut q) = self.errors.lock() {
-            if q.len() >= self.max_errors {
-                q.pop_front();
-            }
-            q.push_back(entry);
-        }
+        });
+        push_app(&self.app_errors, app_id, MAX_APP_ERRORS, entry.clone());
+        push(&self.errors, self.max_errors, entry);
         self.errors_seen.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Most recent `limit` events, newest first.
-    pub fn recent_events(&self, limit: usize) -> Vec<EventLogEntry> {
-        match self.events.lock() {
-            Ok(q) => q.iter().rev().take(limit).cloned().collect(),
-            Err(_) => Vec::new(),
+    /// Most recent `limit` events that pass `keep`, newest first. With an
+    /// `app_id`, from that app's own history.
+    pub fn events(
+        &self,
+        app_id: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&EventLogEntry) -> bool,
+    ) -> Vec<EventLogEntry> {
+        match app_id {
+            None => newest(&self.events, limit, keep),
+            Some(id) => self
+                .app_events
+                .get(id)
+                .map(|ring| newest(&ring, limit, keep))
+                .unwrap_or_default(),
         }
     }
 
-    /// Most recent `limit` errors, newest first. Optional kind filter so the
-    /// dashboard can show one category at a time.
-    pub fn recent_errors(&self, limit: usize, kind: Option<ErrorKind>) -> Vec<ErrorLogEntry> {
-        match self.errors.lock() {
-            Ok(q) => q
-                .iter()
-                .rev()
-                .filter(|e| kind.is_none_or(|k| e.kind == k))
-                .take(limit)
-                .cloned()
-                .collect(),
-            Err(_) => Vec::new(),
+    /// Most recent `limit` errors that pass `keep`, newest first. With an
+    /// `app_id`, from that app's own history.
+    pub fn errors(
+        &self,
+        app_id: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&ErrorLogEntry) -> bool,
+    ) -> Vec<ErrorLogEntry> {
+        match app_id {
+            None => newest(&self.errors, limit, keep),
+            Some(id) => self
+                .app_errors
+                .get(id)
+                .map(|ring| newest(&ring, limit, keep))
+                .unwrap_or_default(),
         }
     }
 
@@ -201,5 +220,79 @@ impl Recorder {
         let mut v: Vec<_> = counts.into_iter().collect();
         v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         v
+    }
+}
+
+fn push<T>(ring: &Ring<T>, cap: usize, entry: Arc<T>) {
+    if let Ok(mut q) = ring.lock() {
+        if q.len() >= cap {
+            q.pop_front();
+        }
+        q.push_back(entry);
+    }
+}
+
+fn push_app<T>(rings: &DashMap<String, Ring<T>>, app_id: &str, cap: usize, entry: Arc<T>) {
+    if let Some(ring) = rings.get(app_id) {
+        push(&ring, cap, entry);
+        return;
+    }
+    let ring = rings
+        .entry(app_id.to_string())
+        .or_insert_with(|| Mutex::new(VecDeque::new()));
+    push(&ring, cap, entry);
+}
+
+fn newest<T: Clone>(ring: &Ring<T>, limit: usize, keep: impl Fn(&T) -> bool) -> Vec<T> {
+    match ring.lock() {
+        Ok(q) => q
+            .iter()
+            .rev()
+            .filter(|e| keep(e))
+            .take(limit)
+            .map(|e| T::clone(e))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_app_does_not_erase_a_quiet_apps_history() {
+        let r = Recorder::new(10, 10);
+        r.record_event("quiet", "news", "update", 2, EventSource::Rest, None);
+        r.record_error(ErrorKind::AuthFailure, "quiet", "bad signature", None, None);
+        for _ in 0..1000 {
+            r.record_event("busy", "feed", "tick", 2, EventSource::Rest, None);
+            r.record_error(ErrorKind::RateLimit, "busy", "limit", None, None);
+        }
+        // Gone from the shared rings, still in the app's own.
+        assert!(r.events(None, 100, |e| e.app_id == "quiet").is_empty());
+        assert_eq!(r.events(Some("quiet"), 100, |_| true).len(), 1);
+        assert_eq!(
+            r.errors(Some("quiet"), 100, |_| true)[0].kind,
+            ErrorKind::AuthFailure
+        );
+        // Each app's ring is capped too.
+        assert_eq!(
+            r.events(Some("busy"), usize::MAX, |_| true).len(),
+            MAX_APP_EVENTS
+        );
+        assert!(r.events(Some("unknown"), 100, |_| true).is_empty());
+    }
+
+    #[test]
+    fn filters_scan_the_whole_ring() {
+        let r = Recorder::new(100, 100);
+        r.record_event("app", "rare", "e", 1, EventSource::Rest, None);
+        for _ in 0..50 {
+            r.record_event("app", "common", "e", 1, EventSource::Rest, None);
+        }
+        // Not just the newest `limit * N` entries: the old one is found.
+        assert_eq!(r.events(Some("app"), 5, |e| e.channel == "rare").len(), 1);
+        assert_eq!(r.events(None, 5, |e| e.channel == "rare").len(), 1);
     }
 }

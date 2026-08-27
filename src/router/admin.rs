@@ -495,13 +495,11 @@ pub async fn app_events(
         )
             .into_response();
     }
-    let limit = q.limit.min(1000);
-    let mut events = state.recorder.recent_events(limit * 4);
-    events.retain(|e| e.app_id == app_id);
-    if let Some(ch) = &q.channel {
-        events.retain(|e| &e.channel == ch);
-    }
-    events.truncate(limit);
+    let events = state
+        .recorder
+        .events(Some(&app_id), q.limit.min(1000), |e| {
+            q.channel.as_ref().is_none_or(|ch| &e.channel == ch)
+        });
     Json(json!({ "events": events })).into_response()
 }
 
@@ -526,11 +524,10 @@ pub async fn app_errors(
         )
             .into_response();
     }
-    let limit = q.limit.min(500);
     let kind_filter = q.kind.as_deref().and_then(parse_error_kind);
-    let mut errors = state.recorder.recent_errors(limit * 4, kind_filter);
-    errors.retain(|e| e.app_id == app_id);
-    errors.truncate(limit);
+    let errors = state.recorder.errors(Some(&app_id), q.limit.min(500), |e| {
+        kind_filter.is_none_or(|k| e.kind == k)
+    });
     Json(json!({ "errors": errors })).into_response()
 }
 
@@ -584,11 +581,7 @@ pub async fn app_health(
         )
             .into_response();
     };
-    let recent_errors = state.recorder.recent_errors(500, None);
-    let app_errors: Vec<_> = recent_errors
-        .iter()
-        .filter(|e| e.app_id == app_id)
-        .collect();
+    let app_errors = state.recorder.errors(Some(&app_id), usize::MAX, |_| true);
     let auth_failures = app_errors
         .iter()
         .filter(|e| e.kind == ErrorKind::AuthFailure)
@@ -680,15 +673,11 @@ pub async fn recent_events(
     Query(q): Query<RecentEventsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Json<Value> {
-    let limit = q.limit.min(1000);
-    let mut events = state.recorder.recent_events(limit * 4); // over-fetch for filters
-    if let Some(app) = &q.app_id {
-        events.retain(|e| &e.app_id == app);
-    }
-    if let Some(ch) = &q.channel {
-        events.retain(|e| &e.channel == ch);
-    }
-    events.truncate(limit);
+    let events = state
+        .recorder
+        .events(q.app_id.as_deref(), q.limit.min(1000), |e| {
+            q.channel.as_ref().is_none_or(|ch| &e.channel == ch)
+        });
     Json(json!({
         "events":      events,
         "events_seen": state.recorder.events_seen.load(std::sync::atomic::Ordering::Relaxed),
@@ -712,13 +701,12 @@ pub async fn recent_errors(
     Query(q): Query<RecentErrorsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Json<Value> {
-    let limit = q.limit.min(500);
     let kind_filter = q.kind.as_deref().and_then(parse_error_kind);
-    let mut errors = state.recorder.recent_errors(limit * 4, kind_filter);
-    if let Some(app) = &q.app_id {
-        errors.retain(|e| &e.app_id == app);
-    }
-    errors.truncate(limit);
+    let errors = state
+        .recorder
+        .errors(q.app_id.as_deref(), q.limit.min(500), |e| {
+            kind_filter.is_none_or(|k| e.kind == k)
+        });
     let breakdown: Vec<_> = state
         .recorder
         .error_breakdown()
