@@ -279,11 +279,14 @@ function dashboardApp() {
     lastTick: '—',
 
     async init() {
-      const saved = sessionStorage.getItem('pusher_admin_key');
+      // Opened from the main dashboard: reuse the admin key it signed in with.
+      const saved = sessionStorage.getItem('pusher_admin_key')
+        || sessionStorage.getItem('admin_key');
       if (saved) {
         this.key = saved;
         // Probe the per-app endpoint; if it 401s, fall back to login.
         if (await this.tryAuth()) {
+          sessionStorage.setItem('pusher_admin_key', saved);
           this.authed = true;
           this.startRefresh();
         } else {
