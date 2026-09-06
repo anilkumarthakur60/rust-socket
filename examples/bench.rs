@@ -42,6 +42,22 @@ struct Args {
     admin_key: Option<String>,
 }
 
+const USAGE: &str = "\
+Usage: bench [--url URL] [--app-id ID] [--key KEY] [--secret SECRET]
+             [--subs N] [--channels N] [--rate EVENTS_PER_SEC] [--duration SECS]
+             [--payload BYTES] [--connect-concurrency N] [--admin-key KEY]
+
+Defaults: --url http://127.0.0.1:6001 --app-id app-1 --key app-key
+          --secret app-secret --subs 1000 --channels 10 --rate 100
+          --duration 20 --payload 100 --connect-concurrency 200
+With --admin-key, the server's RSS, CPU and open files are printed at the end.";
+
+/// Print `message` and the usage, then exit with status 2.
+fn usage_error(message: &str) -> ! {
+    eprintln!("{message}\n\n{USAGE}");
+    std::process::exit(2)
+}
+
 fn parse_args() -> Args {
     let mut a = Args {
         url: "http://127.0.0.1:6001".into(),
@@ -58,21 +74,35 @@ fn parse_args() -> Args {
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
-        let mut val = || it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
+        let mut val = || {
+            it.next()
+                .unwrap_or_else(|| usage_error(&format!("{flag} needs a value")))
+        };
+        let number = |v: String| {
+            v.parse()
+                .unwrap_or_else(|_| usage_error(&format!("{flag} needs a number, got {v:?}")))
+        };
         match flag.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
             "--url" => a.url = val(),
             "--app-id" => a.app_id = val(),
             "--key" => a.key = val(),
             "--secret" => a.secret = val(),
-            "--subs" => a.subs = val().parse().unwrap(),
-            "--channels" => a.channels = val().parse().unwrap(),
-            "--rate" => a.rate = val().parse().unwrap(),
-            "--duration" => a.duration = val().parse().unwrap(),
-            "--payload" => a.payload = val().parse().unwrap(),
-            "--connect-concurrency" => a.connect_concurrency = val().parse().unwrap(),
+            "--subs" => a.subs = number(val()),
+            "--channels" => a.channels = number(val()),
+            "--rate" => a.rate = number(val()) as u64,
+            "--duration" => a.duration = number(val()) as u64,
+            "--payload" => a.payload = number(val()),
+            "--connect-concurrency" => a.connect_concurrency = number(val()),
             "--admin-key" => a.admin_key = Some(val()),
-            other => panic!("unknown flag {other}"),
+            other => usage_error(&format!("unknown flag {other}")),
         }
+    }
+    if a.subs == 0 || a.channels == 0 || a.rate == 0 || a.connect_concurrency == 0 {
+        usage_error("--subs, --channels, --rate and --connect-concurrency must be at least 1");
     }
     a.url = a.url.trim_end_matches('/').to_string();
     a
