@@ -327,13 +327,13 @@ When the server closes a connection on purpose it uses a Pusher close code. Push
 
 | Code | When | SDK behaviour |
 |---|---|---|
-| `4001` | No app has this key | Stays disconnected |
-| `4003` | The app is disabled | Stays disconnected |
+| `4001` | No app has this key, or a reload removed the app | Stays disconnected |
+| `4003` | The app is disabled (`enabled: false`), including by a reload while connected | Stays disconnected |
 | `4004` | The app is at its `max_connections` | Stays disconnected |
 | `4009` | `pusher:signin` failed, or your backend [terminated the user's connections](/api/rest-api#post-apps-app-id-users-user-id-terminate-connections) | Stays disconnected |
 | `4100` | The client fell more than `channel_capacity` messages behind on a channel (too slow to keep up), so it is disconnected instead of silently missing messages. Also used to refuse a connection over `max_connections_per_ip` or `max_total_connections` | Reconnects with backoff; resync state after reconnecting |
 
-On shutdown (`SIGTERM`) every connection first receives `pusher:error` 4200 ("Server is restarting, please reconnect"), then a normal close. The same happens to an app's connections when a reload removes or disables the app; their reconnect then gets 4001 or 4003.
+On shutdown (`SIGTERM`) every connection first receives `pusher:error` 4200 ("Server is restarting, please reconnect"), then a normal close. When a reload removes or disables an app, its connections get `pusher:error` and close code 4001 or 4003 instead, so SDKs stop rather than reconnect.
 
 While the server is shutting down, and when it is at `max_total_connections`, new upgrades are refused before the WebSocket opens, with HTTP 503 and `Retry-After`.
 

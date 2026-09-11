@@ -89,15 +89,15 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 - Single-page app embedded in the binary (Alpine.js + Chart.js). No separate frontend to deploy.
 - **Overview** — live connections / channels / publish rate / delivery rate sparklines, error and rate-limit counters, webhook stats, capacity-event counters, top channels, process card with CPU / RSS / FD gauges.
 - **Throughput** — per-app stacked area chart at 1-minute, 1-hour, or 24-hour resolutions.
-- **Events** — live tail of the last 1 000 published events, filterable by app / channel.
+- **Events** — live tail of the last 1 000 published events, filterable by app / channel. Each app also keeps its own last 200, so a busy app can't push a quiet one's out.
 - **Errors** — classified log of the last 500 errors (auth failures, rate limits, payload-too-large, app-cap, etc.) with a kind histogram.
 - **Connections** — paginated list of every live socket with IP, signed-in user, age, app, subscribed channel count.
-- **Apps** — fleet view of every configured application with live counts; click an app to see its active channels. `/dashboard/apps/{id}` is a per-app page that scopes every panel (events, errors, channels, throughput, connections) to that one tenant. Read-only — apps are managed via `apps.d/`, not the dashboard.
+- **Apps** — fleet view of every configured application with live counts; click an app to see its busiest channels and a link to its own page. `/dashboard/apps/{id}` is a per-app page that scopes every panel (events, errors, channels, throughput, connections) to that one tenant. Read-only — apps are managed via `apps.d/`, not the dashboard.
 - **Per-app viewer keys** — each app may declare a `viewer_key` in its config. Holders of that key can view *only* their app's dashboard (`/dashboard/apps/{id}/*`), never the fleet, other apps, or global config. Lets the team owning an app see their tenant without granting platform-admin access.
 
 **In-process telemetry**
 
-- Ring buffers retain the last 1 000 events / 500 errors with per-record metadata (timestamp, source, app, channel, kind).
+- Ring buffers retain the last 1 000 events / 500 errors overall, plus the last 200 of each per app, with per-record metadata (timestamp, source, app, channel, kind).
 - Rolling throughput windows: 1-second buckets for 60 s, 1-minute buckets for 60 m, 1-hour buckets for 24 h. ~250 KB of memory for 100 apps.
 - Per-socket registry: `id`, app, IP, age, subscription count for every live connection.
 - Process snapshot: CPU percent, RSS, file-descriptor count, refreshed once per second.
@@ -111,7 +111,7 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 **Operational features**
 
 - **Declarative apps (`apps.d/`)** — one JSON file per application. The directory is the source of truth; no HTTP endpoint can create, update, or delete an app.
-- **`SIGHUP` hot reload** — re-reads `config.json` + `apps.d/` and applies the diff. Added apps come live; removed or disabled apps have their open sockets closed with a Pusher 4200 frame, and new connections refused (4001 / 4003); changed apps update in place, including on sockets that are already open (a rotated secret, `channel_allow`, limits). Global settings (everything outside `apps`) still need a restart; the reloader's warning names the ones that changed.
+- **`SIGHUP` hot reload** — re-reads `config.json` + `apps.d/` and applies the diff. Added apps come live; removed or disabled apps have their open sockets closed and new connections refused, with Pusher 4001 / 4003 so SDKs stop retrying; changed apps update in place, including on sockets that are already open (a rotated secret, `channel_allow`, limits). Global settings (everything outside `apps`) still need a restart; the reloader's warning names the ones that changed.
 - **Optional `auto_reload`** (off by default) — watches `apps.d/` with the OS file-notification API (inotify on Linux, kqueue on macOS) and triggers the same reload path automatically with a 500 ms debounce, so editor saves coalesce. SIGHUP still works either way.
 - **Per-IP connection cap** — process-wide `max_connections_per_ip` shed-counter. New connections past the cap get Pusher 4100 ("Too many connections from this IP") and close code 4100, so SDKs back off before retrying, plus a `connections_shed{reason="per_ip_cap"}` increment. Defends against a misconfigured client loop or single-host abuse without touching per-app caps.
 - **`/version` HTTP endpoint** — public read-only `{ "version", "name", "git_sha", "build_time" }`. Same posture as `/health` — useful for confirming which build is deployed.
@@ -123,7 +123,7 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 - **Per-connection rate limiting** — token bucket on inbound frames, configurable per second.
 - **Zero-copy fan-out** — each event is serialized once and written to every subscriber without copying; each socket's writer reads its channels directly and batches ready frames into one write.
 - **Slow clients can't hurt others** — publishing never waits for a slow socket; a client that falls more than `channel_capacity` messages behind is disconnected with `4100` (and logged), instead of silently missing messages.
-- **Webhook fan-out** — bounded queue + exponential-backoff retry (3 attempts) + overflow counter for `channel_occupied` / `channel_vacated` / `member_added` / `member_removed` / `client_event` / `cache_miss`.
+- **Webhook fan-out** — bounded per-destination queues + retries for about 20 s (4 attempts) + overflow counter for `channel_occupied` / `channel_vacated` / `member_added` / `member_removed` / `client_event` / `cache_miss`.
 - **Single binary** — `cargo build --release` produces one ~5 MB executable. Distroless runtime image at ~25 MB total, runs as UID 65532, no shell, no package manager.
 - **CI** — fmt, `clippy -D warnings`, an end-to-end integration test (real WebSocket round-trip with signed REST publish), and Linux + macOS release builds on every push.
 - **Load tester** ships in the repo (`examples/bench.rs`, plus a k6 script) — N subscribers, signed REST publishers, delivery / loss / latency report. See [Benchmarks](#benchmarks).
@@ -322,6 +322,7 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 | `max_client_events_per_second` | `10` | Per-connection `client-*` event rate (Pusher's limit). Extra events are dropped; the sender gets `pusher:error` 4301 |
 | `channel_capacity` | `128` | How many messages a client may fall behind on a channel before it is disconnected with `4100`. Raise for bursty channels or slow client networks |
 | `client_message_buffer` | `32` | Per-socket queue for the server's own replies (subscription results, errors, pongs, cached events); channel messages don't use it |
+| `tcp_nodelay` | `true` | Send each message immediately, for the lowest latency. `false` lets the kernel batch small writes: far higher throughput at very high message rates, at the cost of latency (see [Benchmarks](#benchmarks)) |
 | `activity_timeout_secs` | `120` | Sent to clients as their ping interval; a connection silent for twice this long is closed |
 | `max_event_payload_kb` | `100` | Reject inbound frames larger than this |
 | `max_presence_members` | `100` | Per-channel cap on presence members |
@@ -396,8 +397,8 @@ INFO SIGHUP reload applied added=["new-app"] removed=["old-app"] updated=["githu
 ```
 
 - **Added** apps come live on the next connection / publish.
-- **Removed** apps disappear from the registry — every live socket for that tenant receives a Pusher 4200 reconnect frame and closes cleanly; the reconnect gets 4001 (SDKs stop) and REST calls `404`. Other apps' sockets are untouched (per-app drain channel; see `tests/protocol.rs::per_app_drain_on_removal_sends_4200`).
-- **Disabled** apps (`enabled: false`) are closed the same way; their reconnects get 4003 and REST calls `403`. Set `enabled: true` again and they work as before.
+- **Removed** apps disappear from the registry — every live socket for that tenant is closed with Pusher 4001, so SDKs stop instead of reconnecting, and REST calls get `404`. Other apps' sockets are untouched (per-app drain channel; see `tests/protocol.rs::per_app_drain_on_removal_closes_with_4001`).
+- **Disabled** apps (`enabled: false`) are closed the same way with 4003, and REST calls get `403`. Set `enabled: true` again and they work as before.
 - **Updated** apps take effect on the next operation, on open sockets too — a `max_connections` raise lets the next upgrade through, `enable_client_messages: false` denies the next `client-*` frame, and a rotated secret applies to the next subscribe.
 - Global settings (everything outside `apps`: `port`, rate limits, `max_total_connections`, `channel_capacity`, …) **do not** hot-reload; the reloader logs a `WARN` naming the ones that changed on disk, so you know a restart is required.
 
@@ -792,7 +793,7 @@ Delivery semantics:
 
 - POST to `url` with the standard Pusher webhook payload, signed via `X-Pusher-Key` + `X-Pusher-Signature` headers.
 - Bounded in-process queue. If your receiver is slow and the queue fills, jobs are dropped and `pusher_webhook_queue_overflows_total` increments.
-- 3 retries with exponential backoff on non-2xx responses.
+- Up to 4 attempts over about 20 s (after 1 s, 5 s and 15 s) on network errors and 5xx; a 4xx other than 408 / 429 is final. A webhook waiting to retry doesn't hold a delivery slot.
 
 ## Graceful shutdown
 
@@ -971,7 +972,7 @@ Measured on one laptop (Apple M4, 10 cores, 16 GB, macOS), server and bench on t
 
 ¹ One run of three showed a 177 ms p99. ² In two runs of three; the third hit this laptop's limit.
 
-With 10 000 subscribers on one channel every event is 10 000 socket writes, so latency is the time to reach the last one. `TCP_NODELAY` sends each message as its own packet, which keeps latency low; past about 200 000 messages/s this laptop's loopback can't keep up and clients are disconnected as too slow. With `TCP_NODELAY` off the same laptop delivered 495 000 msg/s without loss, at p99 1.5 s. All flags and how to read the output: [docs/guide/operations.md](docs/guide/operations.md) (section 5). The k6 script `scripts/loadtest.js` remains as an alternative.
+With 10 000 subscribers on one channel every event is 10 000 socket writes, so latency is the time to reach the last one. `TCP_NODELAY` sends each message as its own packet, which keeps latency low; past about 200 000 messages/s this laptop's loopback can't keep up and clients are disconnected as too slow. With `tcp_nodelay: false` the same laptop delivered 495 000 msg/s without loss, at p99 1.2–1.5 s. All flags and how to read the output: [docs/guide/operations.md](docs/guide/operations.md) (section 5). The k6 script `scripts/loadtest.js` remains as an alternative.
 
 ## Troubleshooting
 

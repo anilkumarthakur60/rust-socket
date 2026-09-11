@@ -108,6 +108,7 @@ Each entry in the `apps` array represents an isolated application.
 |---|---|---|---|
 | `channel_capacity` | number | `128` | How many messages a client may fall behind on one channel. Past that it is disconnected with code 4100 (SDKs reconnect with backoff) instead of silently missing messages. Raise it for bursty channels or slow networks; slots hold references to shared payloads, so it costs little memory |
 | `client_message_buffer` | number | `32` | Queue for the server's own replies to one connection (subscription results, errors, pongs, cached events). Channel messages don't go through it |
+| `tcp_nodelay` | bool | `true` | Send each message as soon as it's written (TCP_NODELAY), for the lowest latency. `false` lets the kernel hold small writes until the previous one is acknowledged (Nagle's algorithm), so it sends fewer, larger packets: on the [laptop benchmark](/guide/operations#load-testing), 495 000 instead of ~200 000 messages/s without loss, but p99 latency around 1 s instead of ~40 ms |
 | `activity_timeout_secs` | number | `120` | Told to clients in `connection_established` as the silence after which they should ping. A connection that sends nothing for `2 × activity_timeout_secs` is closed. The server itself pings every 60 s |
 
 ### Protocol limits
@@ -126,7 +127,7 @@ Each entry in the `apps` array represents an isolated application.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `webhook_queue_depth` | number | `10000` | Bounded webhook job queue. When it's full, new jobs are dropped, counted in `pusher_webhook_queue_overflows_total` and listed in the dashboard's Errors. Each destination URL also has its own queue of 1 024 jobs |
-| `webhook_concurrency` | number | `16` | Max webhook deliveries in flight. One destination URL gets at most a quarter of them (at least 1), so a slow or dead endpoint can't hold up other apps' webhooks |
+| `webhook_concurrency` | number | `16` | Max webhook deliveries in flight. One destination URL gets at most a quarter of them (at least 1), and a webhook waiting to retry holds none, so a slow or dead endpoint can't hold up other apps' webhooks |
 
 ### Capacity & shutdown
 

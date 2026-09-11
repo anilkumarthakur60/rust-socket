@@ -159,7 +159,7 @@ router.post('/pusher/webhooks', express.raw({ type: 'application/json' }), (req,
 ## Delivery behaviour
 
 - Delivery is **asynchronous** — the REST call or WebSocket event that triggered the webhook returns before the webhook is sent
-- Each webhook is tried up to **3 times**, waiting 200 ms and then 400 ms between attempts
+- Each webhook is tried up to **4 times** over about 20 seconds (after 1 s, 5 s and 15 s), so webhooks sent while your receiver restarts aren't lost. A 4xx answer other than 408 or 429 is final, since retrying can't fix it. A webhook waiting to retry doesn't hold a delivery slot
 - `time_ms` is when the event happened, not when the webhook was sent, so you can order events that queueing or retries delivered late
 - Up to `webhook_concurrency` (default 16) webhooks are delivered in parallel. Each destination URL has its own queue (1 024 jobs) and gets at most a quarter of the delivery slots (at least 1), so a slow or dead endpoint only delays its own webhooks, not other apps'
 - When the shared queue (`webhook_queue_depth`, default 10 000) or a destination's queue is full, new jobs are **dropped**, counted in `pusher_webhook_queue_overflows_total{app_id}` and listed in the dashboard's Errors
@@ -172,7 +172,7 @@ pusher_webhook_deliveries_total{status="failed"}  2
 pusher_webhook_queue_overflows_total{app_id="app-1"} 0
 ```
 
-Monitor `failed` closely. A spike indicates your webhook endpoint is down or too slow. `failed` counts webhooks that failed all 3 attempts; overflows count webhooks that were never sent.
+Monitor `failed` closely. A spike indicates your webhook endpoint is down or too slow. `failed` counts webhooks that failed all their attempts (or got a 4xx); overflows count webhooks that were never sent.
 
 ## Timeouts
 

@@ -90,6 +90,8 @@ cargo run --release --example bench -- \
 | `--connect-concurrency` | `200` | Sockets opened in parallel |
 | `--admin-key` | — | Also print the server's RSS / CPU / FDs at the end |
 
+`bench --help` prints the same list.
+
 Run it from a different machine than the server: on the same machine the client competes for CPU, and its latency numbers include its own work.
 
 What to look for:
@@ -108,7 +110,7 @@ For reference, on one laptop (Apple M4, 10 cores, 16 GB, macOS; server and bench
 
 ¹ One run of three showed a 177 ms p99. ² In two runs of three; the third hit this laptop's limit (below).
 
-A 10 000-subscriber channel means every event is 10 000 socket writes, so latency there is the time to reach the last subscriber. The server sets `TCP_NODELAY`, so each message leaves as its own packet instead of waiting for the previous one to be acknowledged; that is what keeps latency low. Past about 200 000 messages/s this laptop's loopback can't move that many packets: clients fall behind and are disconnected as too slow (at 30 events/s, 10% was lost). With `TCP_NODELAY` off, the same laptop delivered 495 000 msg/s without loss, but at p50 120 ms and p99 1.5 s (and p99 1 s at 200 000 msg/s). Expect a higher limit on a Linux server with the bench on another machine, and measure your own setup.
+A 10 000-subscriber channel means every event is 10 000 socket writes, so latency there is the time to reach the last subscriber. The server sets `TCP_NODELAY`, so each message leaves as its own packet instead of waiting for the previous one to be acknowledged; that is what keeps latency low. Past about 200 000 messages/s this laptop's loopback can't move that many packets: clients fall behind and are disconnected as too slow (at 30 events/s, 10% was lost). With `tcp_nodelay: false` in the config, the same laptop delivered 495 000 msg/s without loss, but at p50 ~115 ms and p99 1.2–1.5 s (and p99 1 s at 200 000 msg/s). Expect a higher limit on a Linux server with the bench on another machine, and measure your own setup.
 
 The older k6 script (`scripts/loadtest.js`) still works if you prefer k6:
 

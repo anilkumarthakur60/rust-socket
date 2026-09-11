@@ -65,14 +65,14 @@ The Errors tab classifies failures into the following kinds. Each is recorded wi
 | `app_limit_reached` | Per-app `max_connections` or `max_connections_per_ip` exceeded at upgrade time |
 | `global_limit_reached` | Process-wide `max_total_connections` exceeded |
 | `subscribe_failed` | Bad subscribe data, invalid or too-long name, channel not allowed, presence full, per-conn sub cap, or a client event on a channel the socket isn't subscribed to |
-| `webhook_failed` | Webhook delivery failed all 3 attempts |
+| `webhook_failed` | Webhook delivery failed all its attempts, or the receiver answered 4xx |
 | `webhook_overflow` | The webhook queue (shared, or the destination's own) was full; the job was dropped |
 | `message_dropped` | A slow client was disconnected (4100, or its SSE stream ended); the entry names the channel and how many messages it missed. More than 50 in the recent window marks the app `degraded` on the dashboard |
 
 ### Memory cost
 
-- Events ring: ~250 KB
-- Errors ring: ~75 KB
+- Events ring: ~250 KB, errors ring: ~75 KB, shared by all apps
+- Per-app rings (each app's last 200 events and 200 errors): up to ~80 KB per app, less while the entries are still in the shared rings
 - Throughput history: ~250 KB at 100 apps
 - Connection registry: ~150 bytes/socket × open connections (= ~150 MB at 1 M connections)
 
@@ -134,7 +134,7 @@ Set `log_format` in `config.json`:
 
 JSON output (one object per line, suitable for Loki, Datadog, CloudWatch):
 
-```json
+```jsonl
 {"timestamp":"2025-05-06T07:00:00Z","level":"INFO","target":"pusher_server","fields":{"message":"connect","socket_id":"123456.654321","app":"app-1"}}
 {"timestamp":"2025-05-06T07:00:01Z","level":"INFO","target":"pusher_server::channel::manager","fields":{"message":"subscribed","socket_id":"123456.654321","channel":"app-1/my-channel"}}
 ```

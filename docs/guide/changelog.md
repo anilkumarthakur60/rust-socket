@@ -9,7 +9,8 @@
 - **WebSocket frames** more than 16 KB over `max_event_payload_kb` are refused by the WebSocket layer (it used to accept up to 64 MB before the size check).
 - **Refused connections close with a code**, so SDKs know whether to retry: over the app's `max_connections` → `4004` (don't retry); over `max_connections_per_ip` (was `4004`) or `max_total_connections` → `4100` (retry with backoff). Before, the socket closed without a code and SDKs reconnected at once, turning a full server into a reconnect storm.
 - **Unknown and disabled app keys** get `pusher:error` and close code `4001` / `4003` instead of an HTTP 404, which SDKs treated as a network error and retried forever.
-- **`enabled: false` turns an app off**: a reload that disables it closes its open sockets (`4200`; their reconnects get `4003`) and its REST calls get `403`. Before, it only refused new connections.
+- **`enabled: false` turns an app off**: a reload that disables it closes its open sockets with `4003` (SDKs stop) and its REST calls get `403`. Before, it only refused new connections.
+- **Removing an app** closes its sockets with `4001`, so SDKs stop. It used to send `4200`, and every client reconnected at once only to be refused.
 - **Client events are limited** to `max_client_events_per_second` per connection (default 10, Pusher's limit). Extra events are dropped and the sender gets `pusher:error` 4301. Before, only the general 200 msg/s limit applied, so one socket could make the server deliver millions of messages a second.
 - **Presence subscriptions need a member**: `channel_data` with a non-empty `user_id`. A signed subscribe without one used to join as an invisible member that received presence events.
 - **Config is validated** at startup and on reload: numeric limits must be in range (`channel_capacity = 0` used to crash the server), app ids and keys are limited to `A-Z a-z 0-9 . _ ~ -`, and webhook URLs and event types are checked. See [Validation](/guide/configuration#validation).
@@ -26,6 +27,10 @@
 - `scripts/deploy_smoke.py`: dependency-free end-to-end check of a live deployment.
 - CI `deploy` job: validates the compose file, Caddyfile, nginx site and systemd unit, then builds and starts the Compose + Caddy stack and runs the smoke test through HTTPS.
 - `max_client_events_per_second`, global and per app.
+- `tcp_nodelay` (default `true`). `false` trades latency for throughput at very high message rates.
+- Dashboard: an expanded app links to the app's own page, which reuses the admin key.
+- `GET /dashboard/api/apps/{id}/channels?limit=` returns the busiest channels first, with `total`.
+- `examples/bench --help`.
 - `/dashboard/api/apps` lists each webhook's URL and event types and whether it has its own secret (never the secret itself).
 - CI `audit` job: `cargo audit` against the RustSec advisory database.
 
@@ -33,8 +38,9 @@
 - Each event is serialized once into a reference-counted frame and written to every subscriber without copying.
 - One writer task per socket reads its channel subscriptions directly (the relay task per subscription is gone) and batches ready frames into one flush.
 - Per-socket WebSocket buffers cut from 128 KB to 4 KB: memory per connection went from ~100 KB to ~15 KB (10 000 sockets: 1 092 MB → ~160 MB).
-- `TCP_NODELAY` on every accepted socket. With Nagle's algorithm on, a small frame could wait for the previous one's ACK: 10 000 subscribers at 10 events/s went from p99 80–280 ms to about 45–60 ms. The trade-off: every message is its own packet, so on the laptop benchmark (bench and server on one machine) the most the server delivers without loss went from ~495 000 to ~200 000 messages/s.
+- `TCP_NODELAY` on every accepted socket. With Nagle's algorithm on, a small frame could wait for the previous one's ACK: 10 000 subscribers at 10 events/s went from p99 80–280 ms to about 45–60 ms. The trade-off: every message is its own packet, so on the laptop benchmark (bench and server on one machine) the most the server delivers without loss went from ~495 000 to ~200 000 messages/s. `tcp_nodelay: false` chooses throughput instead.
 - Per-app channel counts are kept as counters. `/stats` (public), the dashboard and the `max_channels` check used to scan every channel name.
+- Dashboard channel lists return the busiest channels (100 by default) instead of all of them, and the per-app page asks for the 12 it shows instead of every channel every 2 s. Ranking channels no longer copies and sorts the whole list, and REST `GET /apps/{id}/channels` counts subscribers and presence users without building member lists.
 - Graceful shutdown exits as soon as every connection has closed, instead of always waiting the full `shutdown_grace_period_secs` (30 s by default), so restarts are that much shorter.
 - Measured on a laptop (server and bench together): 10 000 subscribers on one channel at 100 000 deliveries/s, 0% loss, p50 ~20 ms, p99 ~45 ms; 200 000 deliveries/s at p99 ~40 ms is this laptop's limit. A 20-minute soak (2 000 subscribers at 40 000 deliveries/s, plus 500 sockets joining and leaving every 15 s) delivered all 48 million messages with flat memory. See [load testing](/guide/operations#load-testing).
 
@@ -43,7 +49,7 @@
 - Client events count toward `pusher_messages_published_total` (and the dashboard's throughput chart).
 - The server no longer answers a client's `pusher:pong` with another pong, or a WebSocket ping with an extra `pusher:pong`.
 - **Reloads reach open connections**: a rotated secret, `channel_allow`, `enable_client_messages`, `max_channels`, presence cap, rate limits and webhooks now apply to sockets that are already connected, not just new ones. Settings outside `apps` still need a restart, and the reload warning now names every one that changed (it used to check only a few).
-- **Webhooks:** each destination URL has its own queue and at most a quarter of the delivery slots, so a slow or dead endpoint no longer holds up other apps' webhooks. `time_ms` is when the event happened, not when the webhook was sent. SSE subscribers fire `channel_occupied` / `channel_vacated` like WebSocket subscribers.
+- **Webhooks:** each destination URL has its own queue and at most a quarter of the delivery slots, so a slow or dead endpoint no longer holds up other apps' webhooks. A webhook is retried for about 20 s (4 attempts) instead of 0.6 s, so a receiver restart doesn't lose them; a 4xx other than 408/429 is final, and waiting to retry holds no delivery slot. `time_ms` is when the event happened, not when the webhook was sent. SSE subscribers fire `channel_occupied` / `channel_vacated` like WebSocket subscribers.
 - **SSE streams end** on shutdown, when the app is removed or disabled, and when the client falls `channel_capacity` messages behind (counted as a slow-client disconnect, like a WebSocket's 4100). They used to skip the missed messages silently. `EventSource` reconnects by itself.
 - Rate-limit notices (`4200`, `4301`) are sent at most once a second per connection, not once per dropped message.
 - Unknown client events and webhook queue overflows are logged at debug, so a client can't flood the logs.
@@ -61,6 +67,8 @@
 - Dashboard: initialized twice (two metric streams, doubled timers), kept streaming and polling after sign-out (retrying a wrong key every 4 s), and the per-app throughput chart didn't render.
 - Heartbeat pings no longer go out in a burst after a stall.
 - An extreme `auth_timestamp` can't overflow the REST timestamp check.
+- A busy app pushed a quiet app's recent events and errors out of the dashboard within seconds: its own page went blank, and its health status could miss its errors. Each app now keeps its own last 200 of each.
+- `examples/bench` panicked on `--help`, an unknown flag or a non-numeric value.
 - Docs: the dashboard page described a Settings tab and app create/delete controls that no longer exist; rate limiting is per app too; webhook overflows are counted in `pusher_webhook_queue_overflows_total`.
 - The `message_dropped` error kind was never recorded, so the dashboard's dropped counts and app "degraded" status could not fire.
 - Per-IP connection counters are removed when they reach zero, so memory no longer grows with every distinct client IP.

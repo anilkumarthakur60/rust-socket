@@ -79,7 +79,7 @@ The "Total in window" badge top-right is the sum across all visible apps.
 
 ## Events
 
-Live tail of the last 1 000 published events.
+Live tail of the last 1 000 published events. Each app also keeps its own last 200 events and 200 errors; its page, its health status and the app filter read those, so a busy app can't push a quiet app's history out.
 
 | Column | What it means |
 |---|---|
@@ -108,7 +108,7 @@ Classified log of the last 500 errors. Each row is timestamped and labelled with
 | `app_limit_reached`    | Per-app `max_connections` or `max_connections_per_ip` exceeded at upgrade |
 | `global_limit_reached` | Process-wide `max_total_connections` exceeded |
 | `subscribe_failed`     | Bad subscribe data, name too long, presence full, or per-conn cap |
-| `webhook_failed`       | Webhook delivery failed all 3 attempts |
+| `webhook_failed`       | Webhook delivery failed all its attempts, or the receiver answered 4xx |
 | `webhook_overflow`     | A webhook queue (shared, or the destination's own) was full, job dropped |
 | `message_dropped`      | A slow client fell more than `channel_capacity` messages behind and was disconnected (4100, or its SSE stream ended); names the channel and the count missed |
 
@@ -138,11 +138,11 @@ The connection registry holds a few hundred bytes per socket (id, app, IP, signe
 
 ## Applications
 
-Lists every app with its status (Enabled / Disabled) and live counts (connections, channels, capacity progress bar). Click a row to expand and see the app's currently-active channels, type-tagged (public / private / presence) with subscriber count.
+Lists every app with its status (Enabled / Disabled) and live counts (connections, channels, capacity progress bar). Click a row to expand it: a link to the app's own page, and the channels with the most subscribers (up to 100, with the total count), type-tagged (public / private / presence).
 
 ## Per-app page
 
-`/dashboard/apps/{id}` shows one app on its own: connections, channels, throughput, recent events and errors, and a health status. It accepts the admin key or the app's `viewer_key`, so a team can watch its own app without seeing the others.
+`/dashboard/apps/{id}` shows one app on its own: connections, channels, throughput, recent events and errors, and a health status. It accepts the admin key or the app's `viewer_key`, so a team can watch its own app without seeing the others. Opened from the app list, it reuses the admin key you signed in with.
 
 ## API equivalents
 
@@ -155,7 +155,7 @@ Every dashboard view is a thin wrapper over a JSON endpoint, so you can build yo
 | Process info     | `GET /dashboard/api/process` |
 | Apps list        | `GET /dashboard/api/apps` (webhooks as URL, event types and whether a secret is set; never the secret) |
 | Config (redacted) | `GET /dashboard/api/config` (the apps as currently loaded, secrets as `"***"`) |
-| Channels list    | `GET /dashboard/api/apps/{id}/channels` |
+| Channels list    | `GET /dashboard/api/apps/{id}/channels?limit=N` (most subscribers first; default 100, max 1 000; with `total`) |
 | Top channels     | `GET /dashboard/api/top-channels?by=subs\|activity&limit=N` |
 | Throughput       | `GET /dashboard/api/throughput?window=1m\|1h\|24h` |
 | Recent events    | `GET /dashboard/api/recent-events?limit=N&app_id=&channel=` |
