@@ -104,7 +104,7 @@ For reference, on one laptop (Apple M4, 10 cores, 16 GB, macOS; server and bench
 
 | Load | Delivered | Loss | Latency p50 | Latency p99 | Server RSS |
 |---|---|---|---|---|---|
-| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.86 ms | 1.6–1.7 ms | 31–35 MB |
+| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.5–1.0 ms | 1.6–3.9 ms | 28–35 MB |
 | 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 19.5–20.6 ms | 44–48 ms ¹ | 149–156 MB |
 | 10 000 subs, 1 channel, 20 events/s | 200 000 msg/s | 0% ² | 19.3 ms | 38–43 ms | ~149 MB |
 
