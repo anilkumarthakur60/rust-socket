@@ -54,7 +54,8 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 bytes = "1"
 
 # Per-connection rate limiting (GCRA)
-governor = "0.6"
+# The std clock only (no quanta): see src/rate_limiter.rs.
+governor = { version = "0.6", default-features = false, features = ["std"] }
 
 # Prometheus metrics
 prometheus = { version = "0.14", features = ["process"] }
