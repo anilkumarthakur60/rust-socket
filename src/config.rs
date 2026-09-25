@@ -202,6 +202,11 @@ pub struct AppConfig {
     /// Per-app override of `max_client_events_per_second`.
     #[serde(default)]
     pub max_client_events_per_second: Option<u32>,
+    /// Send `pusher_internal:subscription_count` to a public or private
+    /// channel's subscribers when their number changes (at most once a
+    /// second per channel), as Pusher does when the feature is turned on.
+    #[serde(default)]
+    pub subscription_count: bool,
     /// Per-app cap on the number of distinct channels this app may have live
     /// at once. `0` (default) = unlimited. Protects against a single tenant
     /// exhausting RAM or metric-label cardinality by subscribing to unbounded
@@ -237,13 +242,14 @@ impl AppConfig {
 }
 
 /// Webhook event types the server can fire.
-pub const WEBHOOK_EVENT_TYPES: [&str; 6] = [
+pub const WEBHOOK_EVENT_TYPES: [&str; 7] = [
     "channel_occupied",
     "channel_vacated",
     "member_added",
     "member_removed",
     "client_event",
     "cache_miss",
+    "subscription_count",
 ];
 
 const MAX_ID_LEN: usize = 128;
@@ -731,6 +737,7 @@ impl Config {
                 viewer_key: None,
                 rate_limit: None,
                 max_client_events_per_second: None,
+                subscription_count: false,
                 max_channels: 0,
                 max_presence_members: None,
                 channel_allow: vec![],

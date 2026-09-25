@@ -13,7 +13,10 @@ use crate::{
         is_valid_id, ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent,
         SubscribeData, SERVER_TO_USER_PREFIX,
     },
-    pubsub::webhook::{self, WebhookEvent, WebhookJob},
+    pubsub::{
+        subscription_count,
+        webhook::{self, WebhookEvent, WebhookJob},
+    },
     rate_limiter::{new_limiter, Limiter},
 };
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -766,10 +769,7 @@ impl ConnectionActor {
         if ch_type == ChannelType::Presence {
             let count = self
                 .channel_manager
-                .channel_info(&self.app.id, &channel)
-                .presence
-                .map(|p| p.len())
-                .unwrap_or(0);
+                .presence_user_count(&self.app.id, &channel);
             let cap = self
                 .app
                 .max_presence_members
@@ -803,6 +803,7 @@ impl ConnectionActor {
 
         let _ = self.sub_tx.send(SubCmd::Subscribe(channel.clone(), sub.rx));
         self.subscribed.insert(channel.clone());
+        self.count_changed(&channel);
         self.entry
             .subscription_count
             .fetch_add(1, Ordering::Relaxed);
@@ -1039,7 +1040,16 @@ impl ConnectionActor {
         }
     }
 
+    /// A socket joined or left `channel`: its subscription count changed.
+    fn count_changed(&self, channel: &str) {
+        if self.app.subscription_count && subscription_count::counted(channel) {
+            self.channel_manager
+                .mark_count_changed(&self.app.id, channel);
+        }
+    }
+
     fn fire_unsubscribe_webhooks(&self, channel: &str, outcome: Unsubscribed) {
+        self.count_changed(channel);
         if let Some(user_id) = outcome.member_removed {
             self.fire_webhook(WebhookEvent {
                 user_id: Some(user_id),

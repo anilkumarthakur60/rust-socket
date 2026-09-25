@@ -4,7 +4,10 @@ use crate::{
     metrics,
     observability::ErrorKind,
     protocol::ChannelType,
-    pubsub::webhook::{self, WebhookEvent},
+    pubsub::{
+        subscription_count,
+        webhook::{self, WebhookEvent},
+    },
     router::state::AppState,
 };
 use axum::{
@@ -114,6 +117,9 @@ pub async fn sse_handler(
     let sub = state
         .channels
         .subscribe(&app.id, &channel_name, &socket_id, None);
+    if app.subscription_count && subscription_count::counted(&channel_name) {
+        state.channels.mark_count_changed(&app.id, &channel_name);
+    }
     if sub.occupied {
         webhook::dispatch(
             &app,
@@ -214,16 +220,22 @@ impl Drop for SseCleanup {
         self.state
             .connections
             .unregister(&self.app_id, Some(self.remote_ip));
+        let Some(app) = self.state.apps.get_by_id(&self.app_id) else {
+            return;
+        };
+        if app.subscription_count && subscription_count::counted(&self.channel_name) {
+            self.state
+                .channels
+                .mark_count_changed(&self.app_id, &self.channel_name);
+        }
         if outcome.vacant {
-            if let Some(app) = self.state.apps.get_by_id(&self.app_id) {
-                webhook::dispatch(
-                    &app,
-                    &self.state.webhook_tx,
-                    &self.state.recorder,
-                    WebhookEvent::new("channel_vacated", &self.channel_name),
-                    Some(&self.socket_id),
-                );
-            }
+            webhook::dispatch(
+                &app,
+                &self.state.webhook_tx,
+                &self.state.recorder,
+                WebhookEvent::new("channel_vacated", &self.channel_name),
+                Some(&self.socket_id),
+            );
         }
     }
 }

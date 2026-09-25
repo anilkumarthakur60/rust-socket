@@ -59,6 +59,9 @@ pub struct ChannelManager {
     /// Live channels per app, so counting them doesn't scan every channel.
     /// Updated after the channel map's entry lock is released.
     app_counts: Arc<DashMap<String, AtomicUsize>>,
+    /// Channels whose subscriber count changed since the last
+    /// `take_count_changes` (apps with `subscription_count` on).
+    count_changes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl ChannelManager {
@@ -68,6 +71,7 @@ impl ChannelManager {
             capacity,
             cache: Arc::new(DashMap::new()),
             app_counts: Arc::new(DashMap::new()),
+            count_changes: Arc::default(),
         }
     }
 
@@ -220,6 +224,39 @@ impl ChannelManager {
             }
         }
         0
+    }
+
+    /// Send a protocol event (e.g. a subscription count) to a channel's
+    /// subscribers. Unlike `publish`, it is not kept as a cache channel's
+    /// last event and not counted as a published message.
+    pub fn send_internal(&self, app_id: &str, channel: &str, frame: Frame) -> usize {
+        self.get(app_id, channel)
+            .and_then(|ch| ch.tx.send(ChannelMessage::new(frame)).ok())
+            .unwrap_or(0)
+    }
+
+    // ── Subscription counts ───────────────────────────────────────────────────
+
+    /// Note that a channel's subscriber count changed.
+    pub fn mark_count_changed(&self, app_id: &str, channel: &str) {
+        if let Ok(mut changed) = self.count_changes.lock() {
+            changed.insert(Self::key(app_id, channel));
+        }
+    }
+
+    /// The `(app_id, channel)`s whose count changed since the last call.
+    pub fn take_count_changes(&self) -> Vec<(String, String)> {
+        let changed = match self.count_changes.lock() {
+            Ok(mut set) => std::mem::take(&mut *set),
+            Err(_) => return Vec::new(),
+        };
+        changed
+            .into_iter()
+            .filter_map(|key| {
+                let (app, channel) = key.split_once('\x00')?;
+                Some((app.to_string(), channel.to_string()))
+            })
+            .collect()
     }
 
     pub fn publish_raw(

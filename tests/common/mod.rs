@@ -36,6 +36,7 @@ pub fn test_app() -> AppConfig {
         viewer_key: None,
         rate_limit: None,
         max_client_events_per_second: None,
+        subscription_count: false,
         max_channels: 0,
         max_presence_members: None,
         channel_allow: vec![],

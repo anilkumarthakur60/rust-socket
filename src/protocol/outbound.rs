@@ -102,6 +102,17 @@ impl ServerEvent {
         }
     }
 
+    /// The number of sockets subscribed to `channel` changed (apps with
+    /// `subscription_count` on). pusher-js keeps it in
+    /// `channel.subscriptionCount` and emits `pusher:subscription_count`.
+    pub fn subscription_count(channel: &str, count: usize) -> Self {
+        Self {
+            event: "pusher_internal:subscription_count".into(),
+            channel: Some(channel.into()),
+            data: encoded(serde_json::json!({ "subscription_count": count })),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
@@ -132,9 +143,19 @@ mod tests {
             ServerEvent::member_added("presence-c", "1", Value::Null),
             ServerEvent::member_removed("presence-c", "1"),
             ServerEvent::pong(),
+            ServerEvent::subscription_count("c", 2),
         ] {
             assert!(frame(&e)["data"].is_string(), "{}", e.to_json());
         }
+    }
+
+    #[test]
+    fn subscription_count_matches_pusher() {
+        let count = frame(&ServerEvent::subscription_count("news", 3));
+        assert_eq!(count["event"], "pusher_internal:subscription_count");
+        assert_eq!(count["channel"], "news");
+        let data: Value = serde_json::from_str(count["data"].as_str().unwrap()).unwrap();
+        assert_eq!(data, serde_json::json!({ "subscription_count": 3 }));
     }
 
     #[test]

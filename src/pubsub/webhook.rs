@@ -29,6 +29,9 @@ pub struct WebhookEvent {
     /// channels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
+    /// For `subscription_count`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_count: Option<usize>,
 }
 
 impl WebhookEvent {
@@ -41,6 +44,7 @@ impl WebhookEvent {
             data: None,
             socket_id: None,
             user_id: None,
+            subscription_count: None,
         }
     }
 }

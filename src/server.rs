@@ -6,7 +6,7 @@ use crate::{
     connection::ConnectionTracker,
     metrics,
     observability::{ConnectionRegistry, ProcessSampler, Recorder, ThroughputHistory},
-    pubsub::webhook::WebhookWorker,
+    pubsub::{subscription_count, webhook::WebhookWorker},
     router::{
         admin,
         auth::auth_handler,
@@ -90,6 +90,12 @@ pub async fn build_with_state(
     let (webhook_tx, webhook_rx) = mpsc::channel(config.webhook_queue_depth);
     tokio::spawn(
         WebhookWorker::new(webhook_rx, config.webhook_concurrency, recorder.clone()).run(),
+    );
+    subscription_count::spawn(
+        channel_manager.clone(),
+        app_registry.clone(),
+        webhook_tx.clone(),
+        recorder.clone(),
     );
 
     let state = Arc::new(AppState {
