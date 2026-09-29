@@ -7,19 +7,32 @@
 //! At 1 M connections the registry holds ~150 MB of strings and atomics.
 //! We accept that cost — operators expect the dashboard to show *who* is
 //! connected, not just how many.
+//!
+//! It also indexes signed-in users (`pusher:signin`) for sending to or
+//! terminating a user, and for Pusher watchlists: a socket's
+//! `user_data.watchlist` names users whose coming online (first socket) and
+//! going offline (last socket) it is told about with
+//! `pusher_internal:watchlist_events`.
 
-use crate::connection::writer::CloseReason;
+use crate::{
+    connection::writer::CloseReason,
+    protocol::{Frame, ServerEvent},
+};
 use chrono::Utc;
 use dashmap::DashMap;
 use serde::Serialize;
 use std::{
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+/// Most user ids a watchlist may hold, as on Pusher.
+pub const MAX_WATCHLIST: usize = 100;
 
 #[derive(Debug)]
 pub struct ConnectionEntry {
@@ -32,11 +45,23 @@ pub struct ConnectionEntry {
     pub user_id: Mutex<Option<String>>,
     /// Close this socket with a Pusher close code (see `CloseReason`).
     pub close: watch::Sender<Option<CloseReason>>,
+    /// The socket's own outgoing queue, for events meant for it alone. Weak,
+    /// so the registry doesn't keep the socket's writer running.
+    pub frames: mpsc::WeakSender<Frame>,
+    /// User ids from `user_data.watchlist` at sign-in.
+    pub watchlist: Mutex<Vec<String>>,
 }
 
 impl ConnectionEntry {
     pub fn close_with(&self, reason: CloseReason) {
         let _ = self.close.send(Some(reason));
+    }
+
+    /// Queue `frame` for this socket; `false` if it's gone or not keeping up.
+    pub fn send(&self, frame: Frame) -> bool {
+        self.frames
+            .upgrade()
+            .is_some_and(|tx| tx.try_send(frame).is_ok())
     }
 
     pub fn user_id(&self) -> Option<String> {
@@ -61,12 +86,28 @@ pub struct ConnectionView {
 #[derive(Clone, Default)]
 pub struct ConnectionRegistry {
     inner: Arc<DashMap<Arc<str>, Arc<ConnectionEntry>>>,
+    /// Signed-in users and watchlists, under one lock so online / offline
+    /// changes and their notifications happen in order.
+    users: Arc<Mutex<Users>>,
+}
+
+#[derive(Default)]
+struct Users {
+    /// "app\0user" → sockets signed in as that user.
+    sockets: HashMap<String, HashSet<Arc<str>>>,
+    /// "app\0user" → sockets whose watchlist names that user.
+    watchers: HashMap<String, HashSet<Arc<str>>>,
+}
+
+fn user_key(app_id: &str, user_id: &str) -> String {
+    format!("{app_id}\x00{user_id}")
 }
 
 impl ConnectionRegistry {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(DashMap::with_shard_amount(64)),
+            users: Arc::default(),
         }
     }
 
@@ -76,10 +117,117 @@ impl ConnectionRegistry {
         arc
     }
 
+    /// Drop a closed socket, signing it out first.
     pub fn remove(&self, socket_id: &str) {
         // DashMap requires the key type, but `Arc<str>` keys can be looked up
-        // with a borrow.
+        // with a borrow. Clone the entry out so no map lock is held below.
+        let entry = self.inner.get(socket_id).map(|e| e.value().clone());
+        if let Some(entry) = entry {
+            if let Ok(mut users) = self.users.lock() {
+                self.sign_out_locked(&mut users, &entry);
+            }
+        }
         self.inner.remove(socket_id);
+    }
+
+    /// The socket signed in as `user_id`, watching `watchlist`. Replaces an
+    /// earlier sign-in of the same socket. If this is the user's first
+    /// socket, its watchers are told it came online. Returns the `online`
+    /// event listing the watched users already online, for this socket.
+    pub fn sign_in(
+        &self,
+        entry: &ConnectionEntry,
+        user_id: &str,
+        watchlist: Vec<String>,
+    ) -> Option<Frame> {
+        let Ok(mut users) = self.users.lock() else {
+            return None;
+        };
+        if entry.user_id().as_deref() == Some(user_id) {
+            // Same user again: only the watchlist may have changed.
+            Self::unwatch_locked(&mut users, entry);
+        } else {
+            self.sign_out_locked(&mut users, entry);
+        }
+
+        for watched in &watchlist {
+            users
+                .watchers
+                .entry(user_key(&entry.app_id, watched))
+                .or_default()
+                .insert(entry.socket_id.clone());
+        }
+        let came_online = {
+            let sockets = users
+                .sockets
+                .entry(user_key(&entry.app_id, user_id))
+                .or_default();
+            sockets.insert(entry.socket_id.clone()) && sockets.len() == 1
+        };
+        if came_online {
+            self.notify_locked(&users, &entry.app_id, user_id, "online");
+        }
+        let online: Vec<String> = watchlist
+            .iter()
+            .filter(|w| users.sockets.contains_key(&user_key(&entry.app_id, w)))
+            .cloned()
+            .collect();
+
+        if let Ok(mut slot) = entry.user_id.lock() {
+            *slot = Some(user_id.to_string());
+        }
+        if let Ok(mut slot) = entry.watchlist.lock() {
+            *slot = watchlist;
+        }
+        (!online.is_empty()).then(|| ServerEvent::watchlist_events("online", &online).to_frame())
+    }
+
+    /// Forget the socket's watchlist.
+    fn unwatch_locked(users: &mut Users, entry: &ConnectionEntry) {
+        let watchlist = entry
+            .watchlist
+            .lock()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default();
+        for watched in watchlist {
+            let key = user_key(&entry.app_id, &watched);
+            if let Some(set) = users.watchers.get_mut(&key) {
+                set.remove(&entry.socket_id);
+                if set.is_empty() {
+                    users.watchers.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Sign the socket out; if it was its user's last socket, the user's
+    /// watchers are told it went offline.
+    fn sign_out_locked(&self, users: &mut Users, entry: &ConnectionEntry) {
+        Self::unwatch_locked(users, entry);
+        let Some(user_id) = entry.user_id.lock().ok().and_then(|mut u| u.take()) else {
+            return;
+        };
+        let key = user_key(&entry.app_id, &user_id);
+        if let Some(set) = users.sockets.get_mut(&key) {
+            set.remove(&entry.socket_id);
+            if set.is_empty() {
+                users.sockets.remove(&key);
+                self.notify_locked(users, &entry.app_id, &user_id, "offline");
+            }
+        }
+    }
+
+    /// Tell the sockets watching `user_id` that it came online / went offline.
+    fn notify_locked(&self, users: &Users, app_id: &str, user_id: &str, name: &str) {
+        let Some(watchers) = users.watchers.get(&user_key(app_id, user_id)) else {
+            return;
+        };
+        let frame = ServerEvent::watchlist_events(name, &[user_id.to_string()]).to_frame();
+        for socket in watchers {
+            if let Some(entry) = self.inner.get(socket) {
+                entry.send(frame.clone());
+            }
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -88,10 +236,17 @@ impl ConnectionRegistry {
 
     /// Live sockets of `app_id` signed in as `user_id`.
     pub fn for_user(&self, app_id: &str, user_id: &str) -> Vec<Arc<ConnectionEntry>> {
-        self.inner
+        let sockets: Vec<Arc<str>> = match self.users.lock() {
+            Ok(users) => users
+                .sockets
+                .get(&user_key(app_id, user_id))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        sockets
             .iter()
-            .filter(|r| r.app_id == app_id && r.user_id().as_deref() == Some(user_id))
-            .map(|r| r.value().clone())
+            .filter_map(|s| self.inner.get(s).map(|e| e.value().clone()))
             .collect()
     }
 
@@ -150,6 +305,8 @@ mod tests {
             subscription_count: AtomicUsize::new(0),
             user_id: Mutex::new(None),
             close: watch::channel(None).0,
+            frames: mpsc::channel(1).0.downgrade(),
+            watchlist: Mutex::new(Vec::new()),
         }
     }
 

@@ -113,6 +113,18 @@ impl ServerEvent {
         }
     }
 
+    /// Users on the signed-in user's watchlist came `online` or went
+    /// `offline` (pusher-js: `pusher.user.watchlist.bind(name, …)`).
+    pub fn watchlist_events(name: &str, user_ids: &[String]) -> Self {
+        Self {
+            event: "pusher_internal:watchlist_events".into(),
+            channel: None,
+            data: encoded(serde_json::json!({
+                "events": [{ "name": name, "user_ids": user_ids }],
+            })),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
@@ -144,18 +156,28 @@ mod tests {
             ServerEvent::member_removed("presence-c", "1"),
             ServerEvent::pong(),
             ServerEvent::subscription_count("c", 2),
+            ServerEvent::watchlist_events("online", &["1".into()]),
         ] {
             assert!(frame(&e)["data"].is_string(), "{}", e.to_json());
         }
     }
 
     #[test]
-    fn subscription_count_matches_pusher() {
+    fn subscription_count_and_watchlist_match_pusher() {
         let count = frame(&ServerEvent::subscription_count("news", 3));
         assert_eq!(count["event"], "pusher_internal:subscription_count");
         assert_eq!(count["channel"], "news");
         let data: Value = serde_json::from_str(count["data"].as_str().unwrap()).unwrap();
         assert_eq!(data, serde_json::json!({ "subscription_count": 3 }));
+
+        let online = frame(&ServerEvent::watchlist_events("online", &["ada".into()]));
+        assert_eq!(online["event"], "pusher_internal:watchlist_events");
+        assert!(online.get("channel").is_none());
+        let data: Value = serde_json::from_str(online["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            data,
+            serde_json::json!({ "events": [{ "name": "online", "user_ids": ["ada"] }] })
+        );
     }
 
     #[test]

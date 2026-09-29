@@ -161,3 +161,103 @@ async fn terminate_requires_signature() {
         .unwrap();
     assert_eq!(r.status(), 403);
 }
+
+// ── Watchlists ───────────────────────────────────────────────────────────────
+
+/// Signed in as `id` with `watchlist` in `user_data`.
+async fn watching(addr: SocketAddr, id: &str, watchlist: &[&str]) -> Ws {
+    let (mut ws, sid) = connect(addr).await;
+    signin(
+        &mut ws,
+        &sid,
+        &json!({ "id": id, "watchlist": watchlist }),
+        true,
+    )
+    .await;
+    next_event(&mut ws, "pusher:signin_success").await;
+    ws
+}
+
+/// The next watchlist event, as `(name, user_ids)` pairs.
+async fn watchlist_event(ws: &mut Ws) -> Vec<(String, Vec<String>)> {
+    let e = next_event(ws, "pusher_internal:watchlist_events").await;
+    e["data"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|ev| {
+            let ids = ev["user_ids"].as_array().unwrap();
+            (
+                ev["name"].as_str().unwrap().to_string(),
+                ids.iter()
+                    .map(|id| id.as_str().unwrap().to_string())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn event(name: &str, ids: &[&str]) -> Vec<(String, Vec<String>)> {
+    vec![(name.into(), ids.iter().map(|s| s.to_string()).collect())]
+}
+
+#[tokio::test]
+async fn watchlist_reports_users_coming_online_and_going_offline() {
+    let addr = start().await;
+    let ada = signed_in(addr, "ada").await;
+    let mut watcher = watching(addr, "watcher", &["ada", "bob"]).await;
+
+    // Right after sign-in: the watched users already online.
+    assert_eq!(
+        watchlist_event(&mut watcher).await,
+        event("online", &["ada"])
+    );
+
+    // A user's first socket brings them online; more sockets change nothing.
+    let bob1 = signed_in(addr, "bob").await;
+    assert_eq!(
+        watchlist_event(&mut watcher).await,
+        event("online", &["bob"])
+    );
+    let bob2 = signed_in(addr, "bob").await;
+    assert_no_event(&mut watcher, "pusher_internal:watchlist_events").await;
+
+    // Offline only when the last socket is gone.
+    drop(bob1);
+    assert_no_event(&mut watcher, "pusher_internal:watchlist_events").await;
+    drop(bob2);
+    assert_eq!(
+        watchlist_event(&mut watcher).await,
+        event("offline", &["bob"])
+    );
+    drop(ada);
+    assert_eq!(
+        watchlist_event(&mut watcher).await,
+        event("offline", &["ada"])
+    );
+
+    // Users not on the watchlist are not reported.
+    let _carol = signed_in(addr, "carol").await;
+    assert_no_event(&mut watcher, "pusher_internal:watchlist_events").await;
+}
+
+#[tokio::test]
+async fn watchlist_must_be_valid() {
+    let addr = start().await;
+    let too_long: Vec<String> = (0..101).map(|i| format!("u{i}")).collect();
+    for watchlist in [json!("ada"), json!(["no spaces"]), json!(too_long)] {
+        let (mut ws, sid) = connect(addr).await;
+        signin(
+            &mut ws,
+            &sid,
+            &json!({ "id": "w", "watchlist": watchlist }),
+            true,
+        )
+        .await;
+        assert_eq!(
+            next_event(&mut ws, "pusher:error").await["data"]["code"],
+            4009
+        );
+        assert_eq!(close_code(&mut ws).await, Some(CloseCode::from(4009)));
+    }
+}

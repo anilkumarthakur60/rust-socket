@@ -8,7 +8,9 @@ use crate::{
     },
     crypto::{constant_time_eq, hmac_sha256, sign_channel_auth},
     metrics,
-    observability::{ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder},
+    observability::{
+        ConnectionEntry, ConnectionRegistry, ErrorKind, EventSource, Recorder, MAX_WATCHLIST,
+    },
     protocol::{
         is_valid_id, ChannelMessage, ChannelType, ClientEvent, Frame, PresenceMember, ServerEvent,
         SubscribeData, SERVER_TO_USER_PREFIX,
@@ -149,6 +151,7 @@ pub async fn run(
     // `close` lets anything holding the registry entry (slow-client
     // detection, user termination) close this socket with a Pusher code.
     let (close_tx, close_rx) = watch::channel::<Option<CloseReason>>(None);
+    let (personal_tx, personal_rx) = mpsc::channel::<Frame>(config.client_message_buffer);
     let entry = conn_registry.insert(ConnectionEntry {
         socket_id: socket_id_arc.clone(),
         app_id: app.id.clone(),
@@ -157,9 +160,10 @@ pub async fn run(
         subscription_count: AtomicUsize::new(0),
         user_id: std::sync::Mutex::new(None),
         close: close_tx,
+        frames: personal_tx.downgrade(),
+        watchlist: std::sync::Mutex::new(Vec::new()),
     });
 
-    let (personal_tx, personal_rx) = mpsc::channel::<Frame>(config.client_message_buffer);
     let (sub_tx, sub_rx) = mpsc::unbounded_channel::<SubCmd>();
     let last_activity = Arc::new(AtomicU64::new(unix_secs()));
     let (ws_sink, mut ws_source) = socket.split();
@@ -208,6 +212,7 @@ pub async fn run(
         last_limit_notice: None,
         recorder: recorder.clone(),
         entry: entry.clone(),
+        conn_registry: conn_registry.clone(),
     };
 
     // ── Reader loop ───────────────────────────────────────────────────────────
@@ -351,6 +356,8 @@ struct ConnectionActor {
     /// Shared with the dashboard's connection registry — bumping this
     /// counter on subscribe makes the live view accurate without a callback.
     entry: Arc<ConnectionEntry>,
+    /// Signed-in users and watchlists.
+    conn_registry: Arc<ConnectionRegistry>,
 }
 
 impl ConnectionActor {
@@ -892,18 +899,22 @@ impl ConnectionActor {
                 &format!("{}::user::{user_data}", self.socket_id)
             )
         );
-        let user_id = serde_json::from_str::<Value>(user_data)
-            .ok()
-            .and_then(|v| match &v["id"] {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
+        let parsed = serde_json::from_str::<Value>(user_data).ok();
+        let user_id = parsed
+            .as_ref()
+            .and_then(|v| user_id_of(&v["id"]))
             // The id becomes part of `#server-to-user-{id}`.
             .filter(|id| is_valid_id(id));
+        let watchlist = parsed
+            .as_ref()
+            .and_then(|v| parse_watchlist(&v["watchlist"]));
 
-        let user_id = match user_id {
-            Some(id) if constant_time_eq(expected.as_bytes(), auth.as_bytes()) => id,
+        let (user_id, watchlist) = match (user_id, watchlist) {
+            (Some(id), Some(watchlist))
+                if constant_time_eq(expected.as_bytes(), auth.as_bytes()) =>
+            {
+                (id, watchlist)
+            }
             _ => {
                 metrics::AUTH_FAILURES
                     .with_label_values(&[&self.app.id])
@@ -930,9 +941,7 @@ impl ConnectionActor {
                 self.unsubscribe_channel(&format!("{SERVER_TO_USER_PREFIX}{old}"));
             }
         }
-        if let Ok(mut slot) = self.entry.user_id.lock() {
-            *slot = Some(user_id.clone());
-        }
+        let online = self.conn_registry.sign_in(&self.entry, &user_id, watchlist);
         self.user_id = Some(user_id.clone());
         crate::audit!(
             "signin",
@@ -944,6 +953,10 @@ impl ConnectionActor {
             .personal_tx
             .send(ServerEvent::signin_success(user_data).to_frame())
             .await;
+        // Watched users already online (Pusher sends this right after sign-in).
+        if let Some(frame) = online {
+            let _ = self.personal_tx.send(frame).await;
+        }
     }
 
     fn relay_client_event(&self, event: &ClientEvent) {
@@ -1078,6 +1091,34 @@ impl ConnectionActor {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// A user id from `user_data`: a string, or a number (Laravel's default).
+fn user_id_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// `user_data.watchlist`: up to `MAX_WATCHLIST` valid user ids, duplicates
+/// dropped. Absent means empty; anything malformed is `None` (sign-in fails).
+fn parse_watchlist(v: &Value) -> Option<Vec<String>> {
+    let items = match v {
+        Value::Null => return Some(Vec::new()),
+        Value::Array(items) if items.len() <= MAX_WATCHLIST => items,
+        _ => return None,
+    };
+    let mut seen = HashSet::new();
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let id = user_id_of(item).filter(|id| is_valid_id(id))?;
+        if seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    }
+    Some(ids)
+}
 
 /// Channel name from a `pusher:unsubscribe` payload's `data`, which pusher-js
 /// sends either as an object or as a JSON-encoded string.

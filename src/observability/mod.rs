@@ -10,7 +10,7 @@ mod process;
 mod recorder;
 mod throughput;
 
-pub use connections::{ConnectionEntry, ConnectionRegistry};
+pub use connections::{ConnectionEntry, ConnectionRegistry, MAX_WATCHLIST};
 pub use process::ProcessSampler;
 pub use recorder::{ErrorKind, EventSource, Recorder};
 pub use throughput::{ThroughputHistory, ThroughputWindow};
