@@ -201,6 +201,29 @@ Sent right after `subscription_succeeded` on a [cache channel](/api/channels#cac
 }
 ```
 
+### pusher_internal:subscription_count
+
+Sent to the subscribers of a public or private channel when the number of connections subscribed to it changes, if the app has [`subscription_count`](/guide/configuration#apps) turned on (off by default, as on Pusher). Changes are coalesced: at most one event per channel per second. pusher-js keeps the number in `channel.subscriptionCount` and emits `pusher:subscription_count`.
+
+```json
+{
+  "event": "pusher_internal:subscription_count",
+  "channel": "my-channel",
+  "data": "{\"subscription_count\":3}"
+}
+```
+
+### pusher_internal:watchlist_events
+
+Sent to a signed-in connection whose `user_data` has a `watchlist`: `online` when a watched user's first connection signs in, `offline` when their last connection closes. Right after `pusher:signin_success`, one `online` event lists the watched users who are already online. pusher-js: `pusher.user.watchlist.bind('online', (event) => event.user_ids)`.
+
+```json
+{
+  "event": "pusher_internal:watchlist_events",
+  "data": "{\"events\":[{\"name\":\"online\",\"user_ids\":[\"42\"]}]}"
+}
+```
+
 ### pusher:subscription_error
 
 Sent when a channel subscription fails.
@@ -283,7 +306,7 @@ Signs the connection in as a user ([user authentication](/api/authentication#use
 
 | Field | Description |
 |---|---|
-| `user_data` | JSON string; must contain `id` (letters, digits and `_-=@,.;`) |
+| `user_data` | JSON string; must contain `id` (letters, digits and `_-=@,.;`). An optional `watchlist` (up to 100 user ids) subscribes the connection to [watchlist events](#pusher-internal-watchlist-events) |
 | `auth` | `app_key:HMAC-SHA256(secret, "{socket_id}::user::{user_data}")` |
 
 Success: [`pusher:signin_success`](#pusher-signin-success). Failure: `pusher:error` 4009, then the connection is closed with code 4009.

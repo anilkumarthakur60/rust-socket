@@ -206,6 +206,7 @@ Channel auth answers "may this connection join this channel?". User authenticati
 
 - **send to the user**: publish to `#server-to-user-{id}`; it reaches every connection of that user (all tabs and devices), whatever channels they're on
 - **terminate the user's connections**: `POST /apps/{app_id}/users/{id}/terminate_connections` closes them all with code `4009` (no reconnect), e.g. on logout or ban
+- **tell the user who is online**: a `watchlist` in `user_data` makes the server report when those users come online or go offline ([watchlists](#watchlists))
 
 The signed-in user also shows up in the dashboard's connection list.
 
@@ -267,6 +268,24 @@ const pusher = new Pusher('my-app-key', {
 pusher.signin()
 pusher.user.bind('notification', (data) => console.log(data.text))
 ```
+
+### Watchlists
+
+Add a `watchlist` of up to 100 user ids to `user_data` when signing a user in, and the connection is told when those users come online (their first connection signs in) or go offline (their last connection closes). Right after sign-in it gets one `online` event with the watched users who are already online.
+
+```js
+// Backend
+pusher.authenticateUser(socketId, {
+  id: String(user.id),
+  watchlist: user.friendIds.map(String),
+})
+
+// Frontend
+pusher.user.watchlist.bind('online', (event) => markOnline(event.user_ids))
+pusher.user.watchlist.bind('offline', (event) => markOffline(event.user_ids))
+```
+
+A `watchlist` that isn't an array of valid user ids, or has more than 100, fails the sign-in like a bad signature (4009).
 
 ---
 

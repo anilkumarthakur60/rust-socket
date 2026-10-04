@@ -41,6 +41,7 @@ Each app can have multiple webhook entries with different URLs and event type fi
 | `member_removed` | A user leaves a presence channel (their last connection) |
 | `client_event` | A `client-*` event is relayed from a WebSocket client (not for REST publishes) |
 | `cache_miss` | A client subscribed to a [cache channel](/api/channels#cache-channels) that has no cached event; publish the current state in response |
+| `subscription_count` | The number of connections subscribed to a public or private channel changed (apps with `subscription_count` on; at most once a second per channel). Carries `subscription_count` |
 
 ::: tip Only the transition fires
 `channel_occupied` fires once when the first subscriber joins — not on every subscribe. Similarly, `channel_vacated` fires once when the last subscriber leaves. SSE subscribers count the same as WebSocket ones.
@@ -84,6 +85,17 @@ On a presence channel, `client_event` also carries the sender's `user_id`. `memb
   "time_ms": 1715000000000,
   "events": [
     { "name": "member_added", "channel": "presence-room-1", "user_id": "42" }
+  ]
+}
+```
+
+`subscription_count` carries the new count:
+
+```json
+{
+  "time_ms": 1715000000000,
+  "events": [
+    { "name": "subscription_count", "channel": "my-channel", "subscription_count": 3 }
   ]
 }
 ```

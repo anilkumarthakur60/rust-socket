@@ -91,6 +91,7 @@ Each entry in the `apps` array represents an isolated application.
 | `max_connections` | number | `10000` | Per-app connection cap. Excess connections get `pusher:error` 4004 and close code 4004, so SDKs don't retry in a loop |
 | `enable_client_messages` | bool | `true` | Allow `client-*` events from WebSocket clients |
 | `max_client_events_per_second` | number | global value | Per-app override of `max_client_events_per_second` |
+| `subscription_count` | bool | `false` | Send [`pusher_internal:subscription_count`](/api/websocket-protocol#pusher-internal-subscription-count) to a public or private channel's subscribers when their number changes (at most once a second per channel), and `subscription_count` webhooks, as Pusher does when the feature is on |
 | `enabled` | bool | `true` | `false` turns the app off without removing it: new connections get 4003 (SDKs stop retrying), REST calls get `403`, and a reload that disables it closes the app's open connections |
 | `webhooks` | array | `[]` | See [Webhooks](/advanced/webhooks) |
 
@@ -164,7 +165,7 @@ The config is checked at startup, and again on every reload. An invalid config s
 | App `id` and `key` | unique; letters, digits and `. _ ~ -`, at most 128 characters (they appear in URLs and signed strings) |
 | `viewer_key`, `channel_allow` entries | not empty |
 | Webhook `url` | an `http://` or `https://` URL |
-| Webhook `event_types` | not empty; each one of `channel_occupied`, `channel_vacated`, `member_added`, `member_removed`, `client_event`, `cache_miss` |
+| Webhook `event_types` | not empty; each one of `channel_occupied`, `channel_vacated`, `member_added`, `member_removed`, `client_event`, `cache_miss`, `subscription_count` |
 
 ## Environment variables
 

@@ -27,6 +27,8 @@
 - `scripts/deploy_smoke.py`: dependency-free end-to-end check of a live deployment.
 - CI `deploy` job: validates the compose file, Caddyfile, nginx site and systemd unit, then builds and starts the Compose + Caddy stack and runs the smoke test through HTTPS.
 - `max_client_events_per_second`, global and per app.
+- **Watchlists** (Pusher user authentication): a `watchlist` of up to 100 user ids in `user_data` makes the connection receive `pusher_internal:watchlist_events` when those users come online or go offline (`pusher.user.watchlist` in pusher-js). Neither Soketi nor Reverb sends these.
+- **Subscription counts** (per app, `subscription_count: true`, off by default as on Pusher): subscribers of a public or private channel receive `pusher_internal:subscription_count` when their number changes, at most once a second per channel (`channel.subscriptionCount` in pusher-js), and a `subscription_count` webhook fires.
 - `tcp_nodelay` (default `true`). `false` trades latency for throughput at very high message rates.
 - Dashboard: an expanded app links to the app's own page, which reuses the admin key.
 - `GET /dashboard/api/apps/{id}/channels?limit=` returns the busiest channels first, with `total`.
@@ -39,6 +41,8 @@
 - One writer task per socket reads its channel subscriptions directly (the relay task per subscription is gone) and batches ready frames into one flush.
 - Per-socket WebSocket buffers cut from 128 KB to 4 KB: memory per connection went from ~100 KB to ~15 KB (10 000 sockets: 1 092 MB → ~160 MB).
 - `TCP_NODELAY` on every accepted socket. With Nagle's algorithm on, a small frame could wait for the previous one's ACK: 10 000 subscribers at 10 events/s went from p99 80–280 ms to about 45–60 ms. The trade-off: every message is its own packet, so on the laptop benchmark (bench and server on one machine) the most the server delivers without loss went from ~495 000 to ~200 000 messages/s. `tcp_nodelay: false` chooses throughput instead.
+- Rate limiters use the standard monotonic clock instead of `quanta`, which calibrated the CPU cycle counter the first time a limiter was built: the first connection to a fresh server took ~220 ms instead of a few. `quanta` and two other dependencies are gone.
+- Signed-in users are indexed, so terminating a user's connections no longer scans every connection; a presence channel's member cap is checked without copying its member list.
 - Per-app channel counts are kept as counters. `/stats` (public), the dashboard and the `max_channels` check used to scan every channel name.
 - Dashboard channel lists return the busiest channels (100 by default) instead of all of them, and the per-app page asks for the 12 it shows instead of every channel every 2 s. Ranking channels no longer copies and sorts the whole list, and REST `GET /apps/{id}/channels` counts subscribers and presence users without building member lists.
 - Graceful shutdown exits as soon as every connection has closed, instead of always waiting the full `shutdown_grace_period_secs` (30 s by default), so restarts are that much shorter.

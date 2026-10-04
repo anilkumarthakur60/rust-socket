@@ -69,7 +69,8 @@ It is **not** a managed service replacement for everything Pusher Cloud offers â
 - HMAC-SHA256 channel authentication for `private-` and `presence-` channels.
 - Presence channels with member tracking (one member per user, however many tabs), member-added / member-removed events, and a configurable cap.
 - **Cache channels** (`cache-`, `private-cache-`, `presence-cache-`, â€¦): new subscribers get the last event immediately, or `pusher:cache_miss`.
-- **User authentication** (`pusher:signin`): send an event to every connection of a user, and terminate a user's connections from your backend.
+- **User authentication** (`pusher:signin`): send an event to every connection of a user, and terminate a user's connections from your backend. **Watchlists**: a user's connection is told when the users on its `watchlist` come online or go offline (`pusher.user.watchlist`).
+- **Subscription counts** (per app, opt-in as on Pusher): subscribers of a channel get its live subscriber count (`channel.subscriptionCount` in pusher-js), plus a `subscription_count` webhook.
 - Client events (`client-*`) relayed to the other subscribers of private/presence channels the sender has joined, gated by per-app `enable_client_messages`.
 - Heartbeat: `pusher:ping` / `pusher:pong`; connections silent for twice `activity_timeout_secs` are closed.
 - Pusher close codes: slow clients get `4100` (reconnect with backoff), terminated users `4009` (stay disconnected).
@@ -308,6 +309,7 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 | `apps[].max_connections` | `10000` | Per-app cap. New connections past this get 4004 and close code 4004 (SDKs don't retry) |
 | `apps[].enable_client_messages` | `true` | Allow `client-*` events to be relayed between subscribers |
 | `apps[].max_client_events_per_second` | inherits global | Per-app override of the `client-*` event limit |
+| `apps[].subscription_count` | `false` | Send `pusher_internal:subscription_count` to a channel's subscribers when their number changes (at most once a second), and `subscription_count` webhooks |
 | `apps[].enabled` | `true` | Kill switch that keeps the config: `false` closes the app's open sockets on reload, refuses new ones (4003, SDKs stop retrying) and REST calls (`403`) |
 | `apps[].viewer_key` | `null` | Optional read-only dashboard key, scoped to `/dashboard/apps/{id}`. Supports `${ENV_VAR}`. |
 | `apps[].rate_limit` | inherits global | Per-app override of inbound msg/s budget |
