@@ -117,3 +117,68 @@ async fn keeping_up_client_gets_everything() {
     }
     assert_eq!(reader.await.unwrap(), 50);
 }
+
+/// A socket whose writes back up (the client isn't reading) while both its
+/// own replies (pongs) and channel messages are queued must, once the client
+/// reads, receive everything or be closed with 4100. It must never stall
+/// with messages left undelivered, e.g. by losing the wake-up for a channel
+/// message that arrived while it was waiting on the socket.
+#[tokio::test]
+async fn backed_up_socket_drains_or_closes_never_stalls() {
+    let addr = start_with(test_app(), "").await;
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/app/{APP_KEY}"))
+        .await
+        .unwrap();
+    let (mut tx, mut rx) = ws.split();
+    tx.send(Message::Text(
+        json!({ "event": "pusher:subscribe", "data": { "channel": "busy" } }).to_string(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        if let Message::Text(t) = rx.next().await.unwrap().unwrap() {
+            if t.contains("subscription_succeeded") {
+                break;
+            }
+        }
+    }
+
+    // ~12 MB without reading, more than the socket buffers hold, with pings
+    // in between so the server's own replies queue up too.
+    let path = format!("/apps/{APP_ID}/events");
+    let body =
+        json!({ "name": "big", "channel": "busy", "data": "x".repeat(40 * 1024) }).to_string();
+    let total = 300;
+    for i in 0..total {
+        if i % 10 == 0 {
+            let ping = json!({ "event": "pusher:ping" }).to_string();
+            tx.send(Message::Text(ping)).await.unwrap();
+        }
+        assert_eq!(post_signed(addr, &path, &body).await, 200);
+    }
+
+    let outcome = timeout(Duration::from_secs(20), async {
+        let mut got = 0;
+        loop {
+            match rx.next().await {
+                Some(Ok(Message::Text(t))) if t.contains("\"big\"") => {
+                    got += 1;
+                    if got == total {
+                        return format!("all {got}");
+                    }
+                }
+                Some(Ok(Message::Close(Some(f)))) => {
+                    return format!("closed {}", u16::from(f.code))
+                }
+                Some(Ok(_)) => {}
+                other => panic!("stream ended after {got} messages: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("stalled: neither every message nor a close within 20 s");
+    assert!(
+        outcome == format!("all {total}") || outcome == "closed 4100",
+        "{outcome}"
+    );
+}
