@@ -10,8 +10,13 @@ use axum::{
 };
 use std::{net::SocketAddr, sync::Arc};
 
-/// Initial read buffer per socket; grows on demand for larger frames.
-const WS_BUFFER_SIZE: usize = 4 * 1024;
+/// Read buffer allocated per socket; it grows on demand for a larger frame.
+/// Pusher clients send small frames (subscribe, ping, sign-in: a few hundred
+/// bytes), so 1 KB is enough, and it is held by every idle socket.
+const WS_READ_BUFFER: usize = 1024;
+/// How much is buffered before a write reaches the socket. Not allocated up
+/// front.
+const WS_WRITE_BUFFER: usize = 4 * 1024;
 /// Room for the JSON envelope (`event`, `channel`, escaping) around the
 /// `max_event_payload_kb` of data.
 const WS_FRAME_OVERHEAD: usize = 16 * 1024;
@@ -30,9 +35,9 @@ pub async fn ws_handler(
     // buffer megabytes before our own size check runs.
     let max_frame = state.config.max_event_payload_kb * 1024 + WS_FRAME_OVERHEAD;
     let ws = ws
-        .read_buffer_size(WS_BUFFER_SIZE)
-        .write_buffer_size(WS_BUFFER_SIZE)
-        .max_write_buffer_size(max_frame.max(WS_BUFFER_SIZE) * 4)
+        .read_buffer_size(WS_READ_BUFFER)
+        .write_buffer_size(WS_WRITE_BUFFER)
+        .max_write_buffer_size(max_frame.max(WS_WRITE_BUFFER) * 4)
         .max_message_size(max_frame)
         .max_frame_size(max_frame);
 
