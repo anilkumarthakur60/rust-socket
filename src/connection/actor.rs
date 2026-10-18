@@ -4,7 +4,9 @@ use crate::{
     config::{AppConfig, Config},
     connection::{
         tracker::{ConnectionTracker, RejectReason},
-        writer::{spawn_writer, unix_secs, CloseReason, SubCmd, WriterConfig, WRITE_TIMEOUT_SECS},
+        writer::{
+            spawn_writer, unix_secs, CloseReason, SubCmd, SubCmds, WriterConfig, WRITE_TIMEOUT_SECS,
+        },
     },
     crypto::{constant_time_eq, hmac_sha256, sign_channel_auth},
     metrics,
@@ -164,7 +166,7 @@ pub async fn run(
         watchlist: std::sync::Mutex::new(Vec::new()),
     });
 
-    let (sub_tx, sub_rx) = mpsc::unbounded_channel::<SubCmd>();
+    let subs = Arc::new(SubCmds::default());
     let last_activity = Arc::new(AtomicU64::new(unix_secs()));
     let (ws_sink, mut ws_source) = socket.split();
 
@@ -173,7 +175,7 @@ pub async fn run(
     let mut write_task = spawn_writer(
         ws_sink,
         personal_rx,
-        sub_rx,
+        subs.clone(),
         close_rx,
         WriterConfig {
             app_id: app.id.clone(),
@@ -204,7 +206,7 @@ pub async fn run(
         channel_manager,
         webhook_tx,
         config,
-        sub_tx,
+        subs,
         user_id: None,
         subscribed: HashSet::new(),
         limiter,
@@ -342,7 +344,7 @@ struct ConnectionActor {
     webhook_tx: mpsc::Sender<WebhookJob>,
     config: Arc<Config>,
     /// Subscribe / unsubscribe commands for the writer task.
-    sub_tx: mpsc::UnboundedSender<SubCmd>,
+    subs: Arc<SubCmds>,
     /// Set by a successful `pusher:signin`.
     user_id: Option<String>,
     subscribed: HashSet<String>,
@@ -808,7 +810,7 @@ impl ConnectionActor {
             presence_member,
         );
 
-        let _ = self.sub_tx.send(SubCmd::Subscribe(channel.clone(), sub.rx));
+        self.subs.send(SubCmd::Subscribe(channel.clone(), sub.rx));
         self.subscribed.insert(channel.clone());
         self.count_changed(&channel);
         self.entry
@@ -1023,7 +1025,7 @@ impl ConnectionActor {
 
     fn unsubscribe_channel(&mut self, channel: &str) {
         if self.subscribed.remove(channel) {
-            let _ = self.sub_tx.send(SubCmd::Unsubscribe(channel.to_string()));
+            self.subs.send(SubCmd::Unsubscribe(channel.to_string()));
             self.entry
                 .subscription_count
                 .fetch_sub(1, Ordering::Relaxed);

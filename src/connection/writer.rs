@@ -20,7 +20,7 @@ use std::sync::{
     Arc,
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, watch, Notify},
     task::JoinHandle,
     time::{interval, timeout, Duration},
 };
@@ -97,6 +97,30 @@ pub enum SubCmd {
     Unsubscribe(String),
 }
 
+/// Subscription changes waiting for the writer. A list plus a `Notify`
+/// rather than a channel: a channel allocates its first block of slots up
+/// front (~1.5 KB) that every idle socket would hold for a command or two.
+#[derive(Default)]
+pub struct SubCmds {
+    pending: std::sync::Mutex<Vec<SubCmd>>,
+    notify: Notify,
+}
+
+impl SubCmds {
+    pub fn send(&self, cmd: SubCmd) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cmd);
+        // Kept as a permit if the writer isn't waiting, so none is missed.
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Vec<SubCmd> {
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 pub struct WriterConfig {
     pub app_id: String,
     pub socket_id: Arc<str>,
@@ -110,7 +134,7 @@ pub struct WriterConfig {
 pub fn spawn_writer(
     mut sink: SplitSink<WebSocket, Message>,
     mut frames: mpsc::Receiver<Frame>,
-    mut subs: mpsc::UnboundedReceiver<SubCmd>,
+    subs: Arc<SubCmds>,
     mut close: watch::Receiver<Option<CloseReason>>,
     cfg: WriterConfig,
 ) -> JoinHandle<()> {
@@ -121,7 +145,6 @@ pub fn spawn_writer(
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // discard the immediate first tick
         let mut close_with: Option<CloseReason> = None;
-        let mut subs_open = true;
         // Channel the client fell behind on, and how many messages it missed.
         let mut lagged: Option<(String, u64)> = None;
 
@@ -140,14 +163,17 @@ pub fn spawn_writer(
                     }
                 }
 
-                cmd = subs.recv(), if subs_open => match cmd {
-                    Some(SubCmd::Subscribe(ch, rx)) => {
-                        channels.insert(ch, BroadcastStream::new(rx));
+                _ = subs.notify.notified() => {
+                    for cmd in subs.take() {
+                        match cmd {
+                            SubCmd::Subscribe(ch, rx) => {
+                                channels.insert(ch, BroadcastStream::new(rx));
+                            }
+                            SubCmd::Unsubscribe(ch) => {
+                                channels.remove(&ch);
+                            }
+                        }
                     }
-                    Some(SubCmd::Unsubscribe(ch)) => {
-                        channels.remove(&ch);
-                    }
-                    None => subs_open = false,
                 },
 
                 frame = frames.recv() => match frame {
