@@ -4,9 +4,7 @@ use crate::{
     config::{AppConfig, Config},
     connection::{
         tracker::{ConnectionTracker, RejectReason},
-        writer::{
-            spawn_writer, unix_secs, CloseReason, SubCmd, SubCmds, WriterConfig, WRITE_TIMEOUT_SECS,
-        },
+        writer::{spawn_writer, unix_secs, CloseReason, Outbox, WriterConfig, WRITE_TIMEOUT_SECS},
     },
     crypto::{constant_time_eq, hmac_sha256, sign_channel_auth},
     metrics,
@@ -150,10 +148,9 @@ pub async fn run(
     // Register this socket in the live-connections view. The Arc<ConnectionEntry>
     // is shared between the registry (for the dashboard list) and the actor
     // (for incrementing subscription_count on subscribe/unsubscribe).
-    // `close` lets anything holding the registry entry (slow-client
-    // detection, user termination) close this socket with a Pusher code.
-    let (close_tx, close_rx) = watch::channel::<Option<CloseReason>>(None);
-    let (personal_tx, personal_rx) = mpsc::channel::<Frame>(config.client_message_buffer);
+    // Its `inbox` lets anything holding the registry entry (user
+    // termination, events for one user) reach this socket's writer.
+    let out = Outbox::new(config.client_message_buffer);
     let entry = conn_registry.insert(ConnectionEntry {
         socket_id: socket_id_arc.clone(),
         app_id: app.id.clone(),
@@ -161,12 +158,10 @@ pub async fn run(
         connected_at_ms: Utc::now().timestamp_millis(),
         subscription_count: AtomicUsize::new(0),
         user_id: std::sync::Mutex::new(None),
-        close: close_tx,
-        frames: personal_tx.downgrade(),
+        inbox: out.inbox(),
         watchlist: std::sync::Mutex::new(Vec::new()),
     });
 
-    let subs = Arc::new(SubCmds::default());
     let last_activity = Arc::new(AtomicU64::new(unix_secs()));
     let (ws_sink, mut ws_source) = socket.split();
 
@@ -174,9 +169,7 @@ pub async fn run(
     // and close signal all go through it.
     let mut write_task = spawn_writer(
         ws_sink,
-        personal_rx,
-        subs.clone(),
-        close_rx,
+        out.inbox(),
         WriterConfig {
             app_id: app.id.clone(),
             socket_id: socket_id_arc.clone(),
@@ -187,7 +180,7 @@ pub async fn run(
     );
     let mut writer_done = false;
 
-    let _ = personal_tx
+    let _ = out
         .send(
             ServerEvent::connection_established(&socket_id, config.activity_timeout_secs)
                 .to_frame(),
@@ -202,11 +195,10 @@ pub async fn run(
         socket_id_arc,
         app: app.clone(),
         apps,
-        personal_tx,
+        out,
         channel_manager,
         webhook_tx,
         config,
-        subs,
         user_id: None,
         subscribed: HashSet::new(),
         limiter,
@@ -222,9 +214,9 @@ pub async fn run(
     // The `shutdown` branch fires either when the watch value flips to `true`
     // or when the sender is dropped. Either case means "exit the connection
     // gracefully": we send the Pusher 4200 frame so the client knows to
-    // reconnect once the server is back, then break. Dropping the
-    // reader's `personal_tx` causes the writer task to drain its queue,
-    // send a Close frame, and exit.
+    // reconnect once the server is back, then break. Dropping the actor's
+    // `out` makes the writer task write what is queued, send a Close frame,
+    // and exit.
     loop {
         // The per-app drain branch sits between the global shutdown and the
         // socket reader so that an app removed from config (or disabled)
@@ -255,7 +247,7 @@ pub async fn run(
 
             _ = shutdown.changed() => {
                 debug!("shutdown signalled, closing socket={}", actor.socket_id);
-                let _ = actor.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
+                let _ = actor.out.send(SHUTDOWN_FRAME.clone()).await;
                 break;
             }
 
@@ -282,7 +274,7 @@ pub async fn run(
                             None,
                             Some(&actor.socket_id),
                         );
-                        let _ = actor.personal_tx
+                        let _ = actor.out
                             .send(ServerEvent::error(4201, "Message too large").to_frame())
                             .await;
                         continue;
@@ -307,9 +299,8 @@ pub async fn run(
     // ── Cleanup ───────────────────────────────────────────────────────────────
     //
     // 1. Tear down channel subscriptions and bridge tasks.
-    // 2. Drop the actor (releases personal_tx) so the writer's rx.recv()
-    //    returns None — the writer then drains any pending frames and emits
-    //    a Close frame on its way out.
+    // 2. Drop the actor: its `out` tells the writer to write any pending
+    //    frames and emit a Close frame on its way out.
     // 3. Await the writer with a hard timeout so a wedged socket can't pin
     //    the connection task forever.
     // 4. Remove from the live-connections registry.
@@ -339,12 +330,12 @@ struct ConnectionActor {
     /// This app's config as of the last inbound frame (see `refresh_app`).
     app: Arc<AppConfig>,
     apps: Arc<AppRegistry>,
-    personal_tx: mpsc::Sender<Frame>,
+    /// The writer's inbox: this socket's own frames and its subscription
+    /// changes. Dropped with the actor, which closes the socket.
+    out: Outbox,
     channel_manager: Arc<ChannelManager>,
     webhook_tx: mpsc::Sender<WebhookJob>,
     config: Arc<Config>,
-    /// Subscribe / unsubscribe commands for the writer task.
-    subs: Arc<SubCmds>,
     /// Set by a successful `pusher:signin`.
     user_id: Option<String>,
     subscribed: HashSet<String>,
@@ -395,12 +386,12 @@ impl ConnectionActor {
             None => CloseReason::APP_NOT_FOUND,
             Some(app) if !app.enabled => CloseReason::APP_DISABLED,
             Some(_) => {
-                let _ = self.personal_tx.send(SHUTDOWN_FRAME.clone()).await;
+                let _ = self.out.send(SHUTDOWN_FRAME.clone()).await;
                 return;
             }
         };
         let error = ServerEvent::error(u32::from(reason.code), reason.reason).to_frame();
-        let _ = self.personal_tx.send(error).await;
+        let _ = self.out.send(error).await;
         self.entry.close_with(reason);
     }
 
@@ -444,7 +435,7 @@ impl ConnectionActor {
                 Some(&self.socket_id),
             );
             let _ = self
-                .personal_tx
+                .out
                 .send(ServerEvent::error(4200, "Rate limit exceeded").to_frame())
                 .await;
         }
@@ -463,7 +454,7 @@ impl ConnectionActor {
                     Some(&self.socket_id),
                 );
                 let _ = self
-                    .personal_tx
+                    .out
                     .send(ServerEvent::error(4200, "Invalid JSON").to_frame())
                     .await;
                 return;
@@ -474,7 +465,7 @@ impl ConnectionActor {
 
         match event.event.as_str() {
             "pusher:ping" => {
-                let _ = self.personal_tx.send(ServerEvent::pong().to_frame()).await;
+                let _ = self.out.send(ServerEvent::pong().to_frame()).await;
             }
             // A client's answer to our ping: activity is already recorded.
             "pusher:pong" => {}
@@ -494,7 +485,7 @@ impl ConnectionActor {
             name if name.starts_with("client-") => {
                 if !self.app.enable_client_messages {
                     let _ = self
-                        .personal_tx
+                        .out
                         .send(ServerEvent::error(4301, "Client messages are disabled").to_frame())
                         .await;
                 } else if self.client_limiter.check().is_err() {
@@ -512,7 +503,7 @@ impl ConnectionActor {
                             Some(&self.socket_id),
                         );
                         let _ = self
-                            .personal_tx
+                            .out
                             .send(
                                 ServerEvent::error(4301, "Client event rejected due to rate limit")
                                     .to_frame(),
@@ -542,7 +533,7 @@ impl ConnectionActor {
                 Some(&self.socket_id),
             );
             let _ = self
-                .personal_tx
+                .out
                 .send(
                     ServerEvent::error(4004, "Max subscriptions per connection exceeded")
                         .to_frame(),
@@ -566,7 +557,7 @@ impl ConnectionActor {
                     Some(&self.socket_id),
                 );
                 let _ = self
-                    .personal_tx
+                    .out
                     .send(ServerEvent::error(4200, "Invalid subscribe data").to_frame())
                     .await;
                 return;
@@ -584,7 +575,7 @@ impl ConnectionActor {
                 Some(&self.socket_id),
             );
             let _ = self
-                .personal_tx
+                .out
                 .send(ServerEvent::subscription_error(&channel, "Channel name too long").to_frame())
                 .await;
             return;
@@ -599,7 +590,7 @@ impl ConnectionActor {
                 Some(&self.socket_id),
             );
             let _ = self
-                .personal_tx
+                .out
                 .send(ServerEvent::subscription_error(&channel, "Invalid channel name").to_frame())
                 .await;
             return;
@@ -611,7 +602,7 @@ impl ConnectionActor {
                 let id = ChannelType::server_to_user_id(&channel);
                 if id.is_none() || id != self.user_id.as_deref() {
                     let _ = self
-                        .personal_tx
+                        .out
                         .send(
                             ServerEvent::subscription_error(
                                 &channel,
@@ -625,7 +616,7 @@ impl ConnectionActor {
             }
             ChannelType::Reserved => {
                 let _ = self
-                    .personal_tx
+                    .out
                     .send(
                         ServerEvent::subscription_error(&channel, "Reserved channel name")
                             .to_frame(),
@@ -649,7 +640,7 @@ impl ConnectionActor {
                 Some(&self.socket_id),
             );
             let _ = self
-                .personal_tx
+                .out
                 .send(
                     ServerEvent::subscription_error(&channel, "Channel not allowed for this app")
                         .to_frame(),
@@ -689,7 +680,7 @@ impl ConnectionActor {
                         Some(&self.socket_id),
                     );
                     let _ = self
-                        .personal_tx
+                        .out
                         .send(
                             ServerEvent::subscription_error(&channel, "App channel cap reached")
                                 .to_frame(),
@@ -724,7 +715,7 @@ impl ConnectionActor {
                     Some(&self.socket_id),
                 );
                 let _ = self
-                    .personal_tx
+                    .out
                     .send(
                         ServerEvent::subscription_error(&channel, "Invalid auth signature")
                             .to_frame(),
@@ -765,7 +756,7 @@ impl ConnectionActor {
                 Some(&self.socket_id),
             );
             let _ = self
-                .personal_tx
+                .out
                 .send(
                     ServerEvent::subscription_error(&channel, "Invalid presence channel_data")
                         .to_frame(),
@@ -792,7 +783,7 @@ impl ConnectionActor {
                     Some(&self.socket_id),
                 );
                 let _ = self
-                    .personal_tx
+                    .out
                     .send(
                         ServerEvent::subscription_error(&channel, "Presence channel is full")
                             .to_frame(),
@@ -810,7 +801,7 @@ impl ConnectionActor {
             presence_member,
         );
 
-        self.subs.send(SubCmd::Subscribe(channel.clone(), sub.rx));
+        self.out.subscribe(channel.clone(), sub.rx);
         self.subscribed.insert(channel.clone());
         self.count_changed(&channel);
         self.entry
@@ -849,7 +840,7 @@ impl ConnectionActor {
         };
 
         let _ = self
-            .personal_tx
+            .out
             .send(ServerEvent::subscription_succeeded(&channel, data).to_frame())
             .await;
 
@@ -857,11 +848,11 @@ impl ConnectionActor {
         if ChannelType::is_cache(&channel) {
             match self.channel_manager.cached(&self.app.id, &channel) {
                 Some(frame) => {
-                    let _ = self.personal_tx.send(frame).await;
+                    let _ = self.out.send(frame).await;
                 }
                 None => {
                     let _ = self
-                        .personal_tx
+                        .out
                         .send(ServerEvent::cache_miss(&channel).to_frame())
                         .await;
                     self.fire_webhook(WebhookEvent::new("cache_miss", &channel));
@@ -929,7 +920,7 @@ impl ConnectionActor {
                     Some(&self.socket_id),
                 );
                 let _ = self
-                    .personal_tx
+                    .out
                     .send(ServerEvent::error(4009, "Invalid user authentication").to_frame())
                     .await;
                 self.entry.close_with(CloseReason::UNAUTHORIZED);
@@ -952,12 +943,12 @@ impl ConnectionActor {
             user_id = %user_id,
         );
         let _ = self
-            .personal_tx
+            .out
             .send(ServerEvent::signin_success(user_data).to_frame())
             .await;
         // Watched users already online (Pusher sends this right after sign-in).
         if let Some(frame) = online {
-            let _ = self.personal_tx.send(frame).await;
+            let _ = self.out.send(frame).await;
         }
     }
 
@@ -1025,7 +1016,7 @@ impl ConnectionActor {
 
     fn unsubscribe_channel(&mut self, channel: &str) {
         if self.subscribed.remove(channel) {
-            self.subs.send(SubCmd::Unsubscribe(channel.to_string()));
+            self.out.unsubscribe(channel.to_string());
             self.entry
                 .subscription_count
                 .fetch_sub(1, Ordering::Relaxed);

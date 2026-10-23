@@ -1,9 +1,10 @@
 //! Per-connection writer task.
 //!
 //! One task per socket owns the WebSocket sink and reads, directly:
-//! - the connection's own frames (replies, errors, subscription results),
-//! - every channel it is subscribed to (broadcast receivers),
-//! - a close signal (slow client, user termination, shutdown).
+//! - its [`Inbox`]: the connection's own frames (replies, errors,
+//!   subscription results), subscription changes and a close code (user
+//!   termination, app removed),
+//! - every channel it is subscribed to (broadcast receivers).
 //!
 //! Reading channel broadcasts here, rather than through a relay task per
 //! subscription, makes each delivery a single task wake-up.
@@ -20,7 +21,7 @@ use std::sync::{
     Arc,
 };
 use tokio::{
-    sync::{broadcast, mpsc, watch, Notify},
+    sync::{broadcast, Notify},
     task::JoinHandle,
     time::{interval, timeout, Duration},
 };
@@ -92,32 +93,188 @@ impl CloseReason {
 }
 
 /// Subscription changes from the connection actor.
-pub enum SubCmd {
+#[derive(Debug)]
+enum SubCmd {
     Subscribe(String, broadcast::Receiver<ChannelMessage>),
     Unsubscribe(String),
 }
 
-/// Subscription changes waiting for the writer. A list plus a `Notify`
-/// rather than a channel: a channel allocates its first block of slots up
-/// front (~1.5 KB) that every idle socket would hold for a command or two.
-#[derive(Default)]
-pub struct SubCmds {
-    pending: std::sync::Mutex<Vec<SubCmd>>,
-    notify: Notify,
+/// Everything the writer is told besides channel broadcasts: the socket's
+/// own frames (replies, errors, events for this socket alone), subscription
+/// changes and a close code. Lists behind a `Notify` rather than channels: a
+/// tokio channel allocates its state and first block of slots up front
+/// (~2 KB for a frame queue, ~0.5 KB for a `watch`), which every idle socket
+/// would hold for the few messages it gets.
+#[derive(Debug)]
+pub struct Inbox {
+    state: std::sync::Mutex<InboxState>,
+    /// Wakes the writer. One sent while it isn't waiting is kept as a
+    /// permit, so none is missed.
+    wake: Notify,
+    /// Wakes a sender waiting for room in the frame queue.
+    room: Notify,
+    /// Most frames queued at once (`client_message_buffer`).
+    capacity: usize,
 }
 
-impl SubCmds {
-    pub fn send(&self, cmd: SubCmd) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(cmd);
-        // Kept as a permit if the writer isn't waiting, so none is missed.
-        self.notify.notify_one();
+#[derive(Debug, Default)]
+struct InboxState {
+    frames: Vec<Frame>,
+    subs: Vec<SubCmd>,
+    close: Option<CloseReason>,
+    /// The actor is done: write what is queued, then close.
+    finished: bool,
+    /// The writer has stopped: nothing more is queued.
+    gone: bool,
+}
+
+/// What the writer takes from its inbox in one go.
+struct Taken {
+    frames: Vec<Frame>,
+    subs: Vec<SubCmd>,
+    close: Option<CloseReason>,
+    finished: bool,
+}
+
+impl Inbox {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            state: Default::default(),
+            wake: Notify::new(),
+            room: Notify::new(),
+            capacity: capacity.max(1),
+        }
     }
 
-    fn take(&self) -> Vec<SubCmd> {
-        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+    fn lock(&self) -> std::sync::MutexGuard<'_, InboxState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue `frame`, waiting while the queue is full. `false` if the
+    /// writer has stopped.
+    pub async fn send(&self, frame: Frame) -> bool {
+        loop {
+            let room = self.room.notified();
+            tokio::pin!(room);
+            {
+                let mut state = self.lock();
+                if state.gone {
+                    return false;
+                }
+                if state.frames.len() < self.capacity {
+                    state.frames.push(frame);
+                    drop(state);
+                    self.wake.notify_one();
+                    return true;
+                }
+                // Registered before the lock is released, so the writer
+                // emptying the queue in between still wakes us.
+                room.as_mut().enable();
+            }
+            room.await;
+        }
+    }
+
+    /// Queue `frame` without waiting; `false` if the socket is closing or
+    /// not keeping up.
+    pub fn try_send(&self, frame: Frame) -> bool {
+        let mut state = self.lock();
+        if state.gone || state.finished || state.frames.len() >= self.capacity {
+            return false;
+        }
+        state.frames.push(frame);
+        drop(state);
+        self.wake.notify_one();
+        true
+    }
+
+    /// Start delivering a channel's broadcasts to this socket.
+    pub fn subscribe(&self, channel: String, rx: broadcast::Receiver<ChannelMessage>) {
+        self.command(SubCmd::Subscribe(channel, rx));
+    }
+
+    pub fn unsubscribe(&self, channel: String) {
+        self.command(SubCmd::Unsubscribe(channel));
+    }
+
+    fn command(&self, cmd: SubCmd) {
+        let mut state = self.lock();
+        if state.gone {
+            return;
+        }
+        state.subs.push(cmd);
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    /// Close the socket with a Pusher close code, after the frames already
+    /// queued (e.g. the `pusher:error` explaining it).
+    pub fn close(&self, reason: CloseReason) {
+        self.lock().close = Some(reason);
+        self.wake.notify_one();
+    }
+
+    fn finish(&self) {
+        self.lock().finished = true;
+        self.wake.notify_one();
+    }
+
+    fn take(&self) -> Taken {
+        let mut state = self.lock();
+        let taken = Taken {
+            frames: std::mem::take(&mut state.frames),
+            subs: std::mem::take(&mut state.subs),
+            close: state.close,
+            finished: state.finished,
+        };
+        drop(state);
+        if !taken.frames.is_empty() {
+            self.room.notify_waiters();
+        }
+        taken
+    }
+
+    /// The writer is stopping: refuse new frames, let a waiting sender
+    /// return, and hand back what is still queued.
+    fn shut(&self) -> Vec<Frame> {
+        let mut state = self.lock();
+        state.gone = true;
+        let frames = std::mem::take(&mut state.frames);
+        state.subs.clear();
+        drop(state);
+        self.room.notify_waiters();
+        frames
+    }
+}
+
+/// The connection actor's handle on its writer's inbox. Dropping it
+/// (however the actor ends) tells the writer to write what is queued and
+/// close the socket.
+#[derive(Debug)]
+pub struct Outbox(Arc<Inbox>);
+
+impl Outbox {
+    pub fn new(capacity: usize) -> Self {
+        Self(Arc::new(Inbox::new(capacity)))
+    }
+
+    /// The shared inbox, for the writer and the connection registry.
+    pub fn inbox(&self) -> Arc<Inbox> {
+        self.0.clone()
+    }
+}
+
+impl std::ops::Deref for Outbox {
+    type Target = Inbox;
+
+    fn deref(&self) -> &Inbox {
+        &self.0
+    }
+}
+
+impl Drop for Outbox {
+    fn drop(&mut self) {
+        self.0.finish();
     }
 }
 
@@ -133,9 +290,7 @@ pub struct WriterConfig {
 
 pub fn spawn_writer(
     mut sink: SplitSink<WebSocket, Message>,
-    mut frames: mpsc::Receiver<Frame>,
-    subs: Arc<SubCmds>,
-    mut close: watch::Receiver<Option<CloseReason>>,
+    inbox: Arc<Inbox>,
     cfg: WriterConfig,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -145,6 +300,8 @@ pub fn spawn_writer(
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // discard the immediate first tick
         let mut close_with: Option<CloseReason> = None;
+        // Frames queued with the close code, written before it.
+        let mut unsent: Vec<Frame> = Vec::new();
         // Channel the client fell behind on, and how many messages it missed.
         let mut lagged: Option<(String, u64)> = None;
 
@@ -152,19 +309,14 @@ pub fn spawn_writer(
             tokio::select! {
                 biased;
 
-                changed = close.changed() => {
-                    if changed.is_err() {
-                        // Sender gone: the actor is finished.
-                        break;
-                    }
-                    if let Some(reason) = *close.borrow() {
+                _ = inbox.wake.notified() => {
+                    let Taken { frames, subs, close, finished } = inbox.take();
+                    if let Some(reason) = close {
                         close_with = Some(reason);
+                        unsent = frames;
                         break;
                     }
-                }
-
-                _ = subs.notify.notified() => {
-                    for cmd in subs.take() {
+                    for cmd in subs {
                         match cmd {
                             SubCmd::Subscribe(ch, rx) => {
                                 channels.insert(ch, BroadcastStream::new(rx));
@@ -174,16 +326,8 @@ pub fn spawn_writer(
                             }
                         }
                     }
-                },
-
-                frame = frames.recv() => match frame {
-                    None => break,
-                    Some(f) => {
-                        let ok = write_batch(&mut sink, Message::Text(f), || {
-                            frames.try_recv().ok().map(Message::Text)
-                        })
-                        .await;
-                        if !ok { break; }
+                    if !write_frames(&mut sink, frames).await || finished {
+                        break;
                     }
                 },
 
@@ -228,6 +372,7 @@ pub fn spawn_writer(
             }
         }
 
+        unsent.extend(inbox.shut());
         match close_with {
             Some(reason) => {
                 if let Some((channel, missed)) = &lagged {
@@ -250,12 +395,7 @@ pub fn spawn_writer(
                 }
                 // Deliver frames the actor already queued (e.g. the
                 // pusher:error explaining the close) before the close code.
-                if let Ok(f) = frames.try_recv() {
-                    let _ = write_batch(&mut sink, Message::Text(f), || {
-                        frames.try_recv().ok().map(Message::Text)
-                    })
-                    .await;
-                }
+                let _ = write_frames(&mut sink, unsent).await;
                 let frame = Message::Close(Some(CloseFrame {
                     code: reason.code,
                     reason: reason.reason.into(),
@@ -295,6 +435,18 @@ fn deliverable(
     }
 }
 
+/// Write the socket's own frames, flushing once per `write_batch`. Returns
+/// `false` if the socket failed or timed out.
+async fn write_frames(sink: &mut SplitSink<WebSocket, Message>, frames: Vec<Frame>) -> bool {
+    let mut frames = frames.into_iter().map(Message::Text);
+    while let Some(first) = frames.next() {
+        if !write_batch(sink, first, || frames.next()).await {
+            return false;
+        }
+    }
+    true
+}
+
 /// Write `first` plus up to `WRITE_BATCH` more ready frames from `more`, then
 /// flush once. Returns `false` if the socket failed or timed out.
 async fn write_batch(
@@ -321,4 +473,87 @@ pub fn unix_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(s: &'static str) -> Frame {
+        Frame::from_static(s)
+    }
+
+    /// A lost wakeup fails the test instead of hanging it.
+    async fn within_1s<T>(f: impl std::future::Future<Output = T>) -> T {
+        timeout(Duration::from_secs(1), f).await.expect("not woken")
+    }
+
+    #[tokio::test]
+    async fn send_waits_for_room_until_the_writer_takes() {
+        let inbox = Arc::new(Inbox::new(2));
+        assert!(inbox.send(frame("a")).await);
+        assert!(inbox.send(frame("b")).await);
+        assert!(!inbox.try_send(frame("x")), "full");
+
+        let sender = {
+            let inbox = inbox.clone();
+            tokio::spawn(async move { inbox.send(frame("c")).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!sender.is_finished(), "waits while the queue is full");
+
+        let taken = inbox.take();
+        assert_eq!(taken.frames, [frame("a"), frame("b")]);
+        assert!(
+            within_1s(sender).await.unwrap(),
+            "room again once the writer took the queue"
+        );
+        assert_eq!(inbox.take().frames, [frame("c")]);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_writer_releases_a_waiting_sender() {
+        let inbox = Arc::new(Inbox::new(1));
+        assert!(inbox.send(frame("a")).await);
+        let sender = {
+            let inbox = inbox.clone();
+            tokio::spawn(async move { inbox.send(frame("b")).await })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(inbox.shut(), [frame("a")]);
+        assert!(!within_1s(sender).await.unwrap(), "refused, not stuck");
+        assert!(!inbox.send(frame("c")).await);
+        assert!(!inbox.try_send(frame("d")));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_outbox_finishes_after_what_is_queued() {
+        let out = Outbox::new(4);
+        let inbox = out.inbox();
+        assert!(out.send(frame("last words")).await);
+        drop(out);
+        assert!(!inbox.try_send(frame("late")), "nothing after finish");
+        // The writer is woken, and gets the queued frame with `finished`.
+        within_1s(inbox.wake.notified()).await;
+        let taken = inbox.take();
+        assert!(taken.finished);
+        assert_eq!(taken.frames, [frame("last words")]);
+    }
+
+    #[tokio::test]
+    async fn close_and_subscription_changes_wake_the_writer() {
+        let inbox = Inbox::new(4);
+        let (tx, rx) = broadcast::channel(1);
+        inbox.subscribe("ch".into(), rx);
+        inbox.unsubscribe("ch".into());
+        inbox.close(CloseReason::TERMINATED);
+        within_1s(inbox.wake.notified()).await;
+        let taken = inbox.take();
+        assert_eq!(taken.close, Some(CloseReason::TERMINATED));
+        assert!(matches!(
+            taken.subs.as_slice(),
+            [SubCmd::Subscribe(a, _), SubCmd::Unsubscribe(b)] if a == "ch" && b == "ch"
+        ));
+        drop(tx);
+    }
 }

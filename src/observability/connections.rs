@@ -15,7 +15,7 @@
 //! `pusher_internal:watchlist_events`.
 
 use crate::{
-    connection::writer::CloseReason,
+    connection::writer::{CloseReason, Inbox},
     protocol::{Frame, ServerEvent},
 };
 use chrono::Utc;
@@ -29,7 +29,6 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::{mpsc, watch};
 
 /// Most user ids a watchlist may hold, as on Pusher.
 pub const MAX_WATCHLIST: usize = 100;
@@ -43,25 +42,21 @@ pub struct ConnectionEntry {
     pub subscription_count: AtomicUsize,
     /// Set after a successful `pusher:signin` (user authentication).
     pub user_id: Mutex<Option<String>>,
-    /// Close this socket with a Pusher close code (see `CloseReason`).
-    pub close: watch::Sender<Option<CloseReason>>,
-    /// The socket's own outgoing queue, for events meant for it alone. Weak,
-    /// so the registry doesn't keep the socket's writer running.
-    pub frames: mpsc::WeakSender<Frame>,
+    /// The socket writer's inbox: events meant for this socket alone, and
+    /// closing it with a Pusher close code (see `CloseReason`).
+    pub inbox: Arc<Inbox>,
     /// User ids from `user_data.watchlist` at sign-in.
     pub watchlist: Mutex<Vec<String>>,
 }
 
 impl ConnectionEntry {
     pub fn close_with(&self, reason: CloseReason) {
-        let _ = self.close.send(Some(reason));
+        self.inbox.close(reason);
     }
 
     /// Queue `frame` for this socket; `false` if it's gone or not keeping up.
     pub fn send(&self, frame: Frame) -> bool {
-        self.frames
-            .upgrade()
-            .is_some_and(|tx| tx.try_send(frame).is_ok())
+        self.inbox.try_send(frame)
     }
 
     pub fn user_id(&self) -> Option<String> {
@@ -304,8 +299,7 @@ mod tests {
             connected_at_ms: at,
             subscription_count: AtomicUsize::new(0),
             user_id: Mutex::new(None),
-            close: watch::channel(None).0,
-            frames: mpsc::channel(1).0.downgrade(),
+            inbox: Arc::new(Inbox::new(1)),
             watchlist: Mutex::new(Vec::new()),
         }
     }
