@@ -23,7 +23,10 @@ use crate::{
 };
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use chrono::Utc;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    SinkExt, StreamExt,
+};
 use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::{
@@ -49,12 +52,50 @@ static SHUTDOWN_FRAME: Lazy<Frame> =
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
-// 10 args is past clippy's 7-arg threshold but bundling them into a config
+// Past clippy's 7-arg threshold, but bundling the arguments into a config
 // struct just to satisfy the lint trades clarity for ceremony — every field
 // is genuinely independent state owned by the caller.
+//
+// A plain `fn` that splits the socket before the async part: an async fn
+// keeps its arguments for as long as it runs, and the two halves take 64
+// bytes against the socket's 368, in every open connection.
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
+pub fn run(
     socket: WebSocket,
+    app: Arc<AppConfig>,
+    apps: Arc<AppRegistry>,
+    channel_manager: Arc<ChannelManager>,
+    connection_tracker: Arc<ConnectionTracker>,
+    webhook_tx: mpsc::Sender<WebhookJob>,
+    config: Arc<Config>,
+    shutdown: watch::Receiver<bool>,
+    app_drain: Option<watch::Receiver<bool>>,
+    recorder: Arc<Recorder>,
+    conn_registry: Arc<ConnectionRegistry>,
+    remote_ip: Option<IpAddr>,
+) -> impl std::future::Future<Output = ()> {
+    let (ws_sink, ws_source) = socket.split();
+    serve(
+        ws_sink,
+        ws_source,
+        app,
+        apps,
+        channel_manager,
+        connection_tracker,
+        webhook_tx,
+        config,
+        shutdown,
+        app_drain,
+        recorder,
+        conn_registry,
+        remote_ip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    ws_sink: SplitSink<WebSocket, Message>,
+    mut ws_source: SplitStream<WebSocket>,
     app: Arc<AppConfig>,
     apps: Arc<AppRegistry>,
     channel_manager: Arc<ChannelManager>,
@@ -84,7 +125,7 @@ pub async fn run(
                 None,
                 None,
             );
-            reject(socket, CloseReason::APP_OVER_QUOTA).await;
+            Box::pin(reject_with(ws_sink, CloseReason::APP_OVER_QUOTA)).await;
             return;
         }
         Err(RejectReason::PerIpLimit) => {
@@ -105,7 +146,7 @@ pub async fn run(
                 None,
                 None,
             );
-            reject(socket, CloseReason::IP_OVER_QUOTA).await;
+            Box::pin(reject_with(ws_sink, CloseReason::IP_OVER_QUOTA)).await;
             return;
         }
         Err(RejectReason::GlobalLimit) => {
@@ -120,7 +161,7 @@ pub async fn run(
                 None,
                 None,
             );
-            reject(socket, CloseReason::SERVER_OVER_CAPACITY).await;
+            Box::pin(reject_with(ws_sink, CloseReason::SERVER_OVER_CAPACITY)).await;
             return;
         }
     }
@@ -163,7 +204,6 @@ pub async fn run(
     });
 
     let last_activity = Arc::new(AtomicU64::new(unix_secs()));
-    let (ws_sink, mut ws_source) = socket.split();
 
     // One writer task per socket: own frames, channel broadcasts, heartbeat
     // and close signal all go through it.
@@ -285,7 +325,9 @@ pub async fn run(
                     if actor.rate_limited().await {
                         continue;
                     }
-                    actor.dispatch(&text).await;
+                    // Boxed: the handlers' state is only needed while one
+                    // runs, not held by every idle connection.
+                    Box::pin(actor.dispatch(&text)).await;
                 }
                 // WebSocket-level pings: tungstenite answers them itself.
                 Some(Ok(Message::Ping(_))) => {
@@ -1135,7 +1177,10 @@ fn build_client_limiter(app: &AppConfig, config: &Config) -> Limiter {
 /// 4004: no; 4100: yes, with backoff). Without a close code SDKs reconnect
 /// promptly, which turns a server at capacity into a storm.
 pub async fn reject(socket: WebSocket, reason: CloseReason) {
-    let (mut sink, _) = socket.split();
+    reject_with(socket.split().0, reason).await;
+}
+
+async fn reject_with(mut sink: SplitSink<WebSocket, Message>, reason: CloseReason) {
     let error = ServerEvent::error(u32::from(reason.code), reason.reason).to_frame();
     let _ = sink.send(Message::Text(error)).await;
     let close = Message::Close(Some(CloseFrame {
