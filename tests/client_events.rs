@@ -32,6 +32,26 @@ async fn client_events_require_subscription() {
     assert_eq!(got["channel"], "private-room");
 }
 
+/// A frame much larger than the per-socket read buffer arrives whole.
+#[tokio::test]
+async fn large_client_event_is_relayed_intact() {
+    let addr = start_with(test_app(), "").await;
+    let (mut a, a_id) = connect(addr).await;
+    let (mut b, b_id) = connect(addr).await;
+    subscribe(&mut a, &a_id, "private-room", None).await;
+    subscribe(&mut b, &b_id, "private-room", None).await;
+
+    let text = "0123456789".repeat(800); // 8 KB
+    let evt = json!({ "event": "client-note", "channel": "private-room", "data": {"text": text} });
+    send(&mut b, evt).await;
+    let got = next_event(&mut a, "client-note").await;
+    let data: Value = match &got["data"] {
+        Value::String(s) => serde_json::from_str(s).unwrap(),
+        other => other.clone(),
+    };
+    assert_eq!(data["text"].as_str(), Some(text.as_str()));
+}
+
 #[tokio::test]
 async fn unsubscribe_with_data_channel() {
     let addr = start_with(test_app(), "").await;

@@ -10,10 +10,10 @@ use axum::{
 };
 use std::{net::SocketAddr, sync::Arc};
 
-/// Read buffer allocated per socket; it grows on demand for a larger frame.
-/// Pusher clients send small frames (subscribe, ping, sign-in: a few hundred
-/// bytes), so 1 KB is enough, and it is held by every idle socket.
-const WS_READ_BUFFER: usize = 1024;
+/// Read buffer allocated per socket and held by every idle one. Pusher
+/// clients send small frames (subscribe, ping, sign-in: a few hundred
+/// bytes); a larger frame is read whole into a buffer grown for it.
+const WS_READ_BUFFER: usize = 512;
 /// How much is buffered before a write reaches the socket. Not allocated up
 /// front.
 const WS_WRITE_BUFFER: usize = 4 * 1024;
