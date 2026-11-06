@@ -40,17 +40,21 @@ struct Args {
     payload: usize,
     connect_concurrency: usize,
     admin_key: Option<String>,
+    timeline: bool,
 }
 
 const USAGE: &str = "\
 Usage: bench [--url URL] [--app-id ID] [--key KEY] [--secret SECRET]
              [--subs N] [--channels N] [--rate EVENTS_PER_SEC] [--duration SECS]
              [--payload BYTES] [--connect-concurrency N] [--admin-key KEY]
+             [--timeline]
 
 Defaults: --url http://127.0.0.1:6001 --app-id app-1 --key app-key
           --secret app-secret --subs 1000 --channels 10 --rate 100
           --duration 20 --payload 100 --connect-concurrency 200
-With --admin-key, the server's RSS, CPU and open files are printed at the end.";
+With --admin-key, the server's RSS, CPU and open files are printed at the end.
+With --timeline, latency is also printed for each second of publishing, to
+tell a stall from a steady slowdown.";
 
 /// Print `message` and the usage, then exit with status 2.
 fn usage_error(message: &str) -> ! {
@@ -71,6 +75,7 @@ fn parse_args() -> Args {
         payload: 100,
         connect_concurrency: 200,
         admin_key: None,
+        timeline: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -98,6 +103,7 @@ fn parse_args() -> Args {
             "--payload" => a.payload = number(val()),
             "--connect-concurrency" => a.connect_concurrency = number(val()),
             "--admin-key" => a.admin_key = Some(val()),
+            "--timeline" => a.timeline = true,
             other => usage_error(&format!("unknown flag {other}")),
         }
     }
@@ -217,7 +223,7 @@ async fn main() {
                         .take_while(|c| c.is_ascii_digit())
                         .collect();
                     if let Ok(sent) = digits.parse::<u64>() {
-                        lat.push(recv.saturating_sub(sent));
+                        lat.push((sent, recv.saturating_sub(sent)));
                         received.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -267,13 +273,15 @@ async fn main() {
     let path = format!("/apps/{}/events", a.app_id);
     let pad = "x".repeat(a.payload.saturating_sub(30));
     let pub_gate = Arc::new(Semaphore::new(64));
-    let rest_lat = Arc::new(tokio::sync::Mutex::new(Vec::<u64>::new()));
+    // (start, latency) of each REST publish, in µs.
+    let rest_lat = Arc::new(tokio::sync::Mutex::new(Vec::<(u64, u64)>::new()));
     let rest_errors = Arc::new(AtomicU64::new(0));
     let mut expected = 0u64;
     let mut sent = 0u64;
 
     let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / a.rate as f64));
     let pub_start = Instant::now();
+    let pub_start_micros = now_micros();
     let deadline = pub_start + Duration::from_secs(a.duration);
     let mut pubs = Vec::new();
     while Instant::now() < deadline {
@@ -292,6 +300,7 @@ async fn main() {
         );
         pubs.push(tokio::spawn(async move {
             let _p = gate.acquire_owned().await.unwrap();
+            let started_at = now_micros();
             let t0 = Instant::now();
             let r = client
                 .post(url)
@@ -301,7 +310,8 @@ async fn main() {
                 .await;
             match r {
                 Ok(r) if r.status().is_success() => {
-                    rest_lat.lock().await.push(t0.elapsed().as_micros() as u64)
+                    let took = t0.elapsed().as_micros() as u64;
+                    rest_lat.lock().await.push((started_at, took));
                 }
                 _ => {
                     rest_errors.fetch_add(1, Ordering::Relaxed);
@@ -317,12 +327,14 @@ async fn main() {
     // Let in-flight deliveries land, then stop readers.
     tokio::time::sleep(Duration::from_secs(2)).await;
     stop.store(true, Ordering::Relaxed);
-    let mut lat: Vec<u64> = Vec::new();
+    let mut timed: Vec<(u64, u64)> = Vec::new();
     for r in readers {
-        lat.extend(r.await.unwrap_or_default());
+        timed.extend(r.await.unwrap_or_default());
     }
+    let mut lat: Vec<u64> = timed.iter().map(|&(_, l)| l).collect();
     lat.sort_unstable();
-    let mut rest = rest_lat.lock().await.clone();
+    let rest_timed = rest_lat.lock().await.clone();
+    let mut rest: Vec<u64> = rest_timed.iter().map(|&(_, l)| l).collect();
     rest.sort_unstable();
 
     let delivered = lat.len() as u64;
@@ -350,6 +362,10 @@ async fn main() {
         pct(&rest, 0.99)
     );
 
+    if a.timeline {
+        print_timeline(pub_start_micros, a.duration, &timed, &rest_timed);
+    }
+
     if let Some(key) = &a.admin_key {
         if let Ok(r) = client
             .get(format!("{}/dashboard/api/process", a.url))
@@ -364,5 +380,33 @@ async fn main() {
                 );
             }
         }
+    }
+}
+
+/// Latency by the second each event was published in: deliveries, their
+/// p50 / p99 / max, and the slowest REST publish started that second.
+fn print_timeline(start: u64, duration: u64, deliveries: &[(u64, u64)], rest: &[(u64, u64)]) {
+    let seconds = duration as usize + 1;
+    let second = |t: u64| ((t.saturating_sub(start) / 1_000_000) as usize).min(seconds - 1);
+    let mut lat = vec![Vec::new(); seconds];
+    for &(sent, l) in deliveries {
+        lat[second(sent)].push(l);
+    }
+    let mut rest_max = vec![0u64; seconds];
+    for &(started, l) in rest {
+        let m = &mut rest_max[second(started)];
+        *m = (*m).max(l);
+    }
+    println!("second  deliveries  p50 ms  p99 ms  max ms  REST max ms");
+    for (i, l) in lat.iter_mut().enumerate() {
+        l.sort_unstable();
+        println!(
+            "{i:>6}  {:>10}  {:>6.1}  {:>6.1}  {:>6.1}  {:>11.1}",
+            l.len(),
+            pct(l, 0.50),
+            pct(l, 0.99),
+            pct(l, 1.0),
+            rest_max[i] as f64 / 1000.0
+        );
     }
 }

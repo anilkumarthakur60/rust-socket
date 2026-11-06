@@ -89,6 +89,7 @@ cargo run --release --example bench -- \
 | `--payload` | `100` | Approximate event size in bytes |
 | `--connect-concurrency` | `200` | Sockets opened in parallel |
 | `--admin-key` | — | Also print the server's RSS / CPU / FDs at the end |
+| `--timeline` | off | Also print latency for each second of publishing, to tell a stall from a steady slowdown |
 
 `bench --help` prints the same list.
 
