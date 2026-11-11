@@ -101,15 +101,16 @@ What to look for:
 - End-to-end p99 latency at the rates you expect in production.
 - Server RSS ÷ connections, to size `max_total_connections` for your RAM.
 
-For reference, on one laptop (Apple M4, 10 cores, 16 GB, macOS; server and bench on the same machine, so pessimistic). Ranges are across repeated runs:
+For reference, on one laptop (Apple M4, 10 cores, 16 GB, macOS; server and bench on the same machine, so pessimistic). Ranges are across three runs:
 
 | Load | Delivered | Loss | Latency p50 | Latency p99 | Server RSS |
 |---|---|---|---|---|---|
-| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.5–1.0 ms | 1.6–3.9 ms | 28–35 MB |
-| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 19.5–20.6 ms | 44–48 ms ¹ | 149–156 MB |
-| 10 000 subs, 1 channel, 20 events/s | 200 000 msg/s | 0% ² | 19.3 ms | 38–43 ms | ~149 MB |
+| 900 subs, 10 channels, 200 events/s | 18 000 msg/s | 0% | 0.73–0.86 ms | 2.4–2.5 ms ¹ | 21 MB |
+| 900 subs, 1 channel, 100 events/s | 90 000 msg/s | 0% | 2.30–2.42 ms | 5.8–24 ms | 17–22 MB |
+| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 19.3–21.2 ms | 46–140 ms | 56–73 MB |
+| 10 000 subs, 1 channel, 20 events/s | 200 000 msg/s | 0% | 18.8–21.7 ms | 36–62 ms | 65–73 MB |
 
-¹ One run of three showed a 177 ms p99. ² In two runs of three; the third hit this laptop's limit (below).
+¹ A third run stalled for about 2 s (p99 1.97 s); five more runs didn't (p99 1.9–4.6 ms). On this laptop such stalls come and go whichever server runs, and `--timeline` shows them as one or two slow seconds. The same loads against Soketi and Reverb: [Compared with Soketi and Reverb](/guide/comparison).
 
 A 10 000-subscriber channel means every event is 10 000 socket writes, so latency there is the time to reach the last subscriber. The server sets `TCP_NODELAY`, so each message leaves as its own packet instead of waiting for the previous one to be acknowledged; that is what keeps latency low. Past about 200 000 messages/s this laptop's loopback can't move that many packets: clients fall behind and are disconnected as too slow (at 30 events/s, 10% was lost). With `tcp_nodelay: false` in the config, the same laptop delivered 495 000 msg/s without loss, but at p50 ~115 ms and p99 1.2–1.5 s (and p99 1 s at 200 000 msg/s). Expect a higher limit on a Linux server with the bench on another machine, and measure your own setup.
 

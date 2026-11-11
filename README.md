@@ -49,7 +49,7 @@ Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binar
 
 `pusher-server` is a real-time messaging server. Clients connect over WebSocket, subscribe to channels, and receive broadcasts published from your backend over an HTTP REST API. The wire protocol is **Pusher** — meaning every existing Pusher-compatible client SDK (`pusher-js`, Laravel Echo, `pusher` for Node/Python/Ruby/Go/PHP, the iOS / Android SDKs, …) speaks to it without modification.
 
-It exists because the popular self-hosted options (Soketi on Node.js, Reverb on PHP) work — but each WebSocket consumes 30–80 KB of memory plus a runtime, and neither ships with operational tooling out of the box. This server is one Rust binary doing the same job at ~15 KB per connection (measured: 10 000 subscribed sockets in ~160 MB), with a built-in dashboard that means you don't need Grafana to see what's happening. It runs as a single instance: no Redis, no database.
+It exists because the popular self-hosted options (Soketi on Node.js, Reverb on PHP) work, but each needs its runtime and neither has a built-in dashboard. This server is one Rust binary doing the same job: 13 MB at start and about 6 KB per connection (10 000 subscribed sockets in ~70 MB; Soketi used 153 MB on the same machine), with a built-in dashboard that means you don't need Grafana to see what's happening. It runs as a single instance: no Redis, no database.
 
 It is appropriate for:
 
@@ -132,23 +132,27 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 
 ## How it compares
 
-| | **pusher-server** | Soketi (Node) | Reverb (PHP) | Pusher Cloud |
-|---|:---:|:---:|:---:|:---:|
-| Open source | ✅ | ✅ | ✅ | ❌ |
-| Self-hosted | ✅ | ✅ | ✅ | ❌ |
-| Single binary, no runtime | ✅ | ❌ Node | ❌ PHP-FPM | n/a |
-| Memory per connection (approx) ¹ | **~15 KB** | ~30 KB | ~80 KB | n/a |
-| Embedded admin dashboard | ✅ | ❌ | ❌ | ✅ |
-| In-browser Debug Console | ✅ | ❌ | ❌ | ✅ |
-| Live event tail | ✅ | ❌ | ❌ | ✅ |
-| Prometheus `/metrics` | ✅ | partial | partial | n/a |
-| Webhook retry + DLQ counter | ✅ | ❌ | ❌ | ✅ |
-| Graceful drain on `SIGTERM` | ✅ | ❌ | partial | n/a |
-| Declarative apps (GitOps, no runtime mutation) | ✅ | ❌ | ❌ | ❌ |
-| Per-app dashboard URL + viewer key | ✅ | ❌ | ❌ | partial |
-| Distroless container | ~25 MB | ~150 MB | ~250 MB | n/a |
+Soketi and Laravel Reverb are the other self-hosted servers that speak the Pusher protocol. All three were run side by side on one laptop under the same load (medians of three runs; method, ranges and caveats in [docs/guide/comparison.md](docs/guide/comparison.md)):
 
-¹ pusher-server measured with `examples/bench.rs`; the other columns are rough published figures, not measured here.
+| | **pusher-server** | Soketi 1.6 (Node.js) | Reverb 1.12 (PHP) |
+|---|:---:|:---:|:---:|
+| Memory with 1 connection | **13 MB** | 114 MB | 61 MB |
+| Memory with 10 000 subscribed connections | **~70 MB** | 153 MB | — ¹ |
+| Latency p50 / p99, 900 subscribers on 10 channels, 200 events/s | **0.76 / 2.5 ms** | 1.68 / 4.8 ms | 2.14 / 5.3 ms |
+| Latency p50 / p99, 10 000 subscribers on 1 channel, 10 events/s | **19.3** / 53 ms | 23.9 / **48** ms | — ¹ |
+| Latency p50 / p99, 10 000 subscribers on 1 channel, 20 events/s | **18.9 / 41 ms** | 24.1 / 55 ms | — ¹ |
+| CPU cycles per message, 900 subscribers on 10 channels | **27–31 k** | 38 k | 57–65 k |
+| CPU cycles per message, 900 subscribers on 1 channel | 20–21 k | **19–20 k** | 23–26 k |
+| Several nodes behind a load balancer | ❌ one instance | ✅ Redis, NATS | ✅ Redis |
+| User sign-in · watchlists · subscription counts | ✅ · ✅ · ✅ | ✅ · ❌ · ❌ | ❌ · ❌ · ❌ |
+| Webhooks, retried | ✅ | with the Redis or SQS queue | ❌ no webhooks |
+| Prometheus `/metrics` | ✅ | ✅ | ❌ |
+| Built-in dashboard, Debug Console, live event tail | ✅ | ❌ | Laravel Pulse cards |
+| Apps changed without a restart | ✅ | with a database app store | ❌ |
+
+¹ Reverb's default event loop holds at most ~1 000 connections; more needs the `ev`, `event` or `uv` PHP extension.
+
+Soketi's memory grows by about 4 KB per connection against about 6 KB here, so somewhere past 55 000 connections it would use less (extrapolated). And Soketi and Reverb can spread one app over several servers through Redis; pusher-server runs as one instance.
 
 ## Security model
 
@@ -869,20 +873,20 @@ Dockerfile                  — 3-stage multi-stage, distroless runtime
 - An event is serialized once into a reference-counted frame; `tokio::broadcast` hands every subscriber a refcount bump, and the frame is written to each socket without copying.
 - One writer task per socket reads all its channel subscriptions directly (no relay task per subscription) and batches whatever is ready into a single flush.
 - Publishing never waits on a socket: a client that falls `channel_capacity` messages behind is disconnected with 4100 instead.
-- Small per-socket buffers (4 KB) keep memory at ~15 KB per connection.
+- Little state per socket keeps memory at about 6 KB per connection: a 512-byte read buffer, one queue for the socket's own frames, and message handlers allocated only while they run.
 - App and channel registries are `DashMap` with 1 024 shards — minimum lock contention at high concurrency.
 - The runtime uses the **mimalloc** allocator (faster small allocations and lower fragmentation than glibc malloc on many WebSocket workloads).
 
 ## Sizing guidance
 
-Server memory is about **15 KB per connection** (measured: 10 000 subscribed sockets ≈ 160 MB RSS), plus kernel socket buffers.
+Server memory is about **13 MB plus 6 KB per connection** (measured: 10 000 subscribed sockets ≈ 70 MB peak RSS), plus kernel socket buffers.
 
 | Concurrent connections | Server RSS (≈) | Suggested instance |
 |---|---|---|
-| 1 k     | 30 MB   | 1 vCPU / 512 MB / 4 k file descriptors |
-| 10 k    | 160 MB  | 1–2 vCPU / 1 GB / 32 k file descriptors |
-| 100 k   | 1.5 GB  | 4 vCPU / 4 GB / 200 k file descriptors |
-| 1 M     | 15 GB   | 8+ vCPU / 32 GB / 1.1 M file descriptors (raise `LimitNOFILE`) |
+| 1 k     | 21 MB   | 1 vCPU / 512 MB / 4 k file descriptors |
+| 10 k    | 70 MB   | 1–2 vCPU / 1 GB / 32 k file descriptors |
+| 100 k   | 600 MB  | 4 vCPU / 4 GB / 200 k file descriptors |
+| 1 M     | 6 GB    | 8+ vCPU / 16 GB / 1.1 M file descriptors (raise `LimitNOFILE`) |
 
 The 1k and 10k rows are measured; 100k and 1M are extrapolated, not tested. CPU depends on message rate more than connection count: each delivered message is one socket write, and a laptop sustained ~200 000 deliveries/s at low latency. Run the [benchmark](#benchmarks) against your workload before committing to a size.
 
@@ -964,15 +968,16 @@ cargo run --release --example bench -- \
   --subs 10000 --channels 1 --rate 10 --duration 15 --admin-key "$ADMIN_KEY"
 ```
 
-Measured on one laptop (Apple M4, 10 cores, 16 GB, macOS), server and bench on the same machine, so pessimistic. Ranges are across repeated runs:
+Measured on one laptop (Apple M4, 10 cores, 16 GB, macOS), server and bench on the same machine, so pessimistic. Ranges are across three runs:
 
 | Load | Delivered | Loss | Latency p50 | Latency p99 | Server RSS |
 |---|---|---|---|---|---|
-| 1 000 subs, 10 channels, 200 events/s | 20 000 msg/s | 0% | 0.5–1.0 ms | 1.6–3.9 ms | 28–35 MB |
-| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 19.5–20.6 ms | 44–48 ms ¹ | 149–156 MB |
-| 10 000 subs, 1 channel, 20 events/s | 200 000 msg/s | 0% ² | 19.3 ms | 38–43 ms | ~149 MB |
+| 900 subs, 10 channels, 200 events/s | 18 000 msg/s | 0% | 0.73–0.86 ms | 2.4–2.5 ms ¹ | 21 MB |
+| 900 subs, 1 channel, 100 events/s | 90 000 msg/s | 0% | 2.30–2.42 ms | 5.8–24 ms | 17–22 MB |
+| 10 000 subs, 1 channel, 10 events/s | 100 000 msg/s | 0% | 19.3–21.2 ms | 46–140 ms | 56–73 MB |
+| 10 000 subs, 1 channel, 20 events/s | 200 000 msg/s | 0% | 18.8–21.7 ms | 36–62 ms | 65–73 MB |
 
-¹ One run of three showed a 177 ms p99. ² In two runs of three; the third hit this laptop's limit.
+¹ A third run stalled for about 2 s (p99 1.97 s); five more runs didn't (p99 1.9–4.6 ms). The same loads against Soketi and Reverb: [docs/guide/comparison.md](docs/guide/comparison.md).
 
 With 10 000 subscribers on one channel every event is 10 000 socket writes, so latency is the time to reach the last one. `TCP_NODELAY` sends each message as its own packet, which keeps latency low; past about 200 000 messages/s this laptop's loopback can't keep up and clients are disconnected as too slow. With `tcp_nodelay: false` the same laptop delivered 495 000 msg/s without loss, at p99 1.2–1.5 s. All flags and how to read the output: [docs/guide/operations.md](docs/guide/operations.md) (section 5). The k6 script `scripts/loadtest.js` remains as an alternative.
 

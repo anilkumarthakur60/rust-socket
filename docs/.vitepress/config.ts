@@ -37,6 +37,7 @@ export default defineConfig({
           text: 'Getting started',
           items: [
             { text: 'Introduction', link: '/guide/introduction' },
+            { text: 'Compared with Soketi and Reverb', link: '/guide/comparison' },
             { text: 'Quick start',  link: '/guide/quick-start' },
             { text: 'Configuration', link: '/guide/configuration' },
             { text: 'Connect your app', link: '/guide/connect-your-app' },

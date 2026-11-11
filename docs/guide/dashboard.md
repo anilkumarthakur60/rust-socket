@@ -133,7 +133,7 @@ Paginated list of every live WebSocket. 50 rows per page, newest first.
 Combined with the Events tab, this answers questions like "is socket X still connected?" and "how many channels has client Y subscribed to?". Filter by app to narrow to a single tenant.
 
 ::: tip Memory footprint
-The connection registry holds a few hundred bytes per socket (id, app, IP, signed-in user, counters): around 25 MB per 100 000 connections, a small part of the ~15 KB each connection costs in total. It also backs `terminate_connections` for signed-in users, so it is always on.
+The connection registry holds a few hundred bytes per socket (id, app, IP, signed-in user, counters): around 25 MB per 100 000 connections, a small part of the ~6 KB each connection costs in total. It also backs `terminate_connections` for signed-in users, so it is always on.
 :::
 
 ## Applications

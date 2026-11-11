@@ -32,21 +32,22 @@
 - `tcp_nodelay` (default `true`). `false` trades latency for throughput at very high message rates.
 - Dashboard: an expanded app links to the app's own page, which reuses the admin key.
 - `GET /dashboard/api/apps/{id}/channels?limit=` returns the busiest channels first, with `total`.
-- `examples/bench --help`.
+- `examples/bench --help`, and `--timeline` for latency by the second, to tell a stall from a steady slowdown.
+- [Compared with Soketi and Reverb](/guide/comparison): features checked against their source, and memory, latency and CPU measured on one machine under the same load.
 - `/dashboard/api/apps` lists each webhook's URL and event types and whether it has its own secret (never the secret itself).
 - CI `audit` job: `cargo audit` against the RustSec advisory database.
 
 ### Performance
 - Each event is serialized once into a reference-counted frame and written to every subscriber without copying.
 - One writer task per socket reads its channel subscriptions directly (the relay task per subscription is gone) and batches ready frames into one flush.
-- Per-socket WebSocket buffers cut from 128 KB to 4 KB: memory per connection went from ~100 KB to ~15 KB (10 000 sockets: 1 092 MB → ~160 MB).
+- Memory per connection went from ~100 KB to ~6 KB (10 000 subscribed sockets: 1 092 MB → ~70 MB). WebSocket buffers went from 128 KB to a 512-byte read buffer; each socket's writer is fed by one queue instead of three channels that allocated up front; and the connection task went from 2.7 KB to 1.2 KB by allocating message handling only while a message is handled.
 - `TCP_NODELAY` on every accepted socket. With Nagle's algorithm on, a small frame could wait for the previous one's ACK: 10 000 subscribers at 10 events/s went from p99 80–280 ms to about 45–60 ms. The trade-off: every message is its own packet, so on the laptop benchmark (bench and server on one machine) the most the server delivers without loss went from ~495 000 to ~200 000 messages/s. `tcp_nodelay: false` chooses throughput instead.
 - Rate limiters use the standard monotonic clock instead of `quanta`, which calibrated the CPU cycle counter the first time a limiter was built: the first connection to a fresh server took ~220 ms instead of a few. `quanta` and two other dependencies are gone.
 - Signed-in users are indexed, so terminating a user's connections no longer scans every connection; a presence channel's member cap is checked without copying its member list.
 - Per-app channel counts are kept as counters. `/stats` (public), the dashboard and the `max_channels` check used to scan every channel name.
 - Dashboard channel lists return the busiest channels (100 by default) instead of all of them, and the per-app page asks for the 12 it shows instead of every channel every 2 s. Ranking channels no longer copies and sorts the whole list, and REST `GET /apps/{id}/channels` counts subscribers and presence users without building member lists.
 - Graceful shutdown exits as soon as every connection has closed, instead of always waiting the full `shutdown_grace_period_secs` (30 s by default), so restarts are that much shorter.
-- Measured on a laptop (server and bench together): 10 000 subscribers on one channel at 100 000 deliveries/s, 0% loss, p50 ~20 ms, p99 ~45 ms; 200 000 deliveries/s at p99 ~40 ms is this laptop's limit. A 20-minute soak (2 000 subscribers at 40 000 deliveries/s, plus 500 sockets joining and leaving every 15 s) delivered all 48 million messages with flat memory. See [load testing](/guide/operations#load-testing).
+- Measured on a laptop (server and bench together): 10 000 subscribers on one channel at 100 000 deliveries/s, 0% loss, p50 ~20 ms, p99 ~50 ms; 200 000 deliveries/s at p99 ~40 ms is this laptop's limit. A 20-minute soak (2 000 subscribers at 40 000 deliveries/s, plus 500 sockets joining and leaving every 15 s) delivered all 48 million messages with flat memory. See [load testing](/guide/operations#load-testing).
 
 ### Changed
 - **Wire format:** `pusher:connection_established`, `pusher_internal:subscription_succeeded`, `member_added`, `member_removed` and `pusher:pong` now carry `data` as a JSON-encoded string, as the Pusher protocol specifies. Native mobile SDKs (Swift, Android, Flutter) expect this; pusher-js accepts both. Error events still carry an object.

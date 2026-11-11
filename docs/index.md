@@ -4,7 +4,7 @@ layout: home
 hero:
   name: pusher-server
   text: WebSocket at any scale
-  tagline: A drop-in Pusher-protocol server in Rust for any app's realtime features. One binary on one VPS, ~15 KB per connection, built-in telemetry and dashboard, hot-reload of tenants.
+  tagline: A drop-in Pusher-protocol server in Rust for any app's realtime features. One binary on one VPS, ~6 KB per connection, built-in telemetry and dashboard, hot-reload of tenants.
   image:
     src: /icon.svg
     alt: pusher-server
@@ -83,13 +83,16 @@ docker run -p 6001:6001 ghcr.io/anilkumarthakur60/pusher-server:0.5.0
 |---|:---:|:---:|:---:|:---:|
 | Self-hosted              | ✅ | ✅ | ✅ | ❌ |
 | Single binary deploy     | ✅ (~5 MB)  | ❌ | ❌ | n/a |
-| Built-in dashboard       | ✅ | partial | ❌ | ✅ |
-| In-app Debug Console     | ✅ | ❌ | ❌ | ✅ ($) |
-| Live event tail          | ✅ | ❌ | ❌ | ✅ ($) |
-| Hot-reload of tenants    | ✅ | partial | ❌ | n/a |
-| Prometheus metrics       | ✅ | ✅ | partial | ❌ |
-| Memory per connection ¹  | ~15 KB | ~25 KB | ~50 KB | n/a |
+| Memory, 10 000 subscribed connections ¹ | ~70 MB | 153 MB | — ² | n/a |
+| Latency p50, 900 subscribers on 10 channels ¹ | 0.76 ms | 1.68 ms | 2.14 ms | n/a |
+| Built-in dashboard       | ✅ | ❌ | Laravel Pulse cards | ✅ |
+| In-app Debug Console     | ✅ | ❌ | ❌ | ✅ |
+| Live event tail          | ✅ | ❌ | ❌ | ✅ |
+| Apps changed without a restart | ✅ | with a database app store | ❌ | ✅ |
+| Prometheus metrics       | ✅ | ✅ | ❌ | ❌ |
+| User sign-in, watchlists, subscription counts | ✅ | sign-in only | ❌ | ✅ |
+| Several nodes behind a load balancer | ❌ | ✅ | ✅ | ✅ |
 
-¹ pusher-server measured with `examples/bench.rs` (10 000 subscribed sockets ≈ 160 MB); other columns are rough published figures, not measured here.
+¹ Measured on one laptop with the same load for each: see [Compared with Soketi and Reverb](/guide/comparison). ² Reverb's default event loop holds at most ~1 000 connections.
 
 </div>

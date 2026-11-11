@@ -206,4 +206,4 @@ sysctl -w net.ipv4.tcp_max_syn_backlog=65535
 sysctl -w net.ipv4.ip_local_port_range="1024 65535"
 ```
 
-**Memory estimate:** about **15 KB per connection** in the server process, measured with `examples/bench.rs` (10,000 sockets, each subscribed to a channel: ~160 MB RSS). Extrapolated, 100,000 connections need ~1.5 GB and 1M ~15 GB, plus kernel socket buffers; the 1M figure is an extrapolation, not a tested result. Load-test your own hardware before relying on it: see [load testing](/guide/operations#load-testing).
+**Memory estimate:** about **6 KB per connection** on top of ~13 MB for the process, measured with `examples/bench.rs` (10,000 sockets, each subscribed to a channel: ~70 MB peak RSS). Extrapolated, 100,000 connections need ~600 MB and 1M ~6 GB, plus kernel socket buffers; the 1M figure is an extrapolation, not a tested result. Load-test your own hardware before relying on it: see [load testing](/guide/operations#load-testing).

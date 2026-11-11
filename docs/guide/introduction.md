@@ -6,32 +6,31 @@
 - [Soketi](https://soketi.app/)
 - [Pusher Channels](https://pusher.com/channels) (hosted)
 
-It is written entirely in Rust on Tokio + Axum and ships as a single ~5 MB stripped binary that runs as **one instance** — no Redis, no database. Measured with the bundled load tester, it uses about **15 KB per connection** (10 000 subscribed sockets ≈ 160 MB) and fans out ~100 000 messages/s with 0% loss on a laptop. Larger figures, such as 1M connections in ~15 GB, are extrapolations: load-test your own hardware ([load testing](/guide/operations#load-testing)) before counting on them.
+It is written entirely in Rust on Tokio + Axum and ships as a single ~5 MB stripped binary that runs as **one instance** — no Redis, no database. Measured with the bundled load tester, it uses about **6 KB per connection** on top of 13 MB (10 000 subscribed sockets ≈ 70 MB) and fans out ~100 000 messages/s with 0% loss on a laptop. Larger figures, such as 1M connections in ~6 GB, are extrapolations: load-test your own hardware ([load testing](/guide/operations#load-testing)) before counting on them.
 
 ## What sets it apart
 
 | | pusher-server | Soketi (Node.js) | Laravel Reverb (PHP) |
 |---|:---:|:---:|:---:|
-| Language                       | Rust    | Node.js | PHP    |
-| Memory per connection ¹        | ~15 KB  | ~25 KB  | ~50 KB |
-| Stripped binary size           | ~5 MB   | n/a     | n/a    |
-| Built-in admin dashboard       | ✅      | partial | ❌     |
-| In-browser Debug Console       | ✅      | ❌      | ❌     |
-| Pulse-style event tail         | ✅      | ❌      | ❌     |
-| Pulse-style error classifier   | ✅      | ❌      | ❌     |
-| Hot-reload of tenants          | ✅      | partial | ❌     |
-| Prometheus metrics             | ✅      | ✅      | partial |
-| Structured JSON logs           | ✅      | partial | ❌     |
-| Zero-copy broadcast (refcounted frames) | ✅ | ❌ | ❌ |
-| WebSocket-aware graceful shutdown | ✅   | ❌      | ❌     |
+| What you deploy                | one ~5 MB binary | a Node.js app | a PHP process in a Laravel app |
+| Memory with 1 connection ¹     | 13 MB   | 114 MB  | 61 MB  |
+| Memory with 10 000 subscribed connections ¹ | ~70 MB | 153 MB | — ² |
+| Latency p50, 900 subscribers on 10 channels ¹ | 0.76 ms | 1.68 ms | 2.14 ms |
+| Several nodes behind a load balancer | ❌ | ✅ | ✅ |
+| User sign-in, watchlists, subscription counts | ✅ | sign-in only | ❌ |
+| Webhooks                       | ✅      | ✅      | ❌     |
+| Prometheus metrics             | ✅      | ✅      | ❌     |
+| Built-in admin dashboard, Debug Console, event tail, error log | ✅ | ❌ | Laravel Pulse cards |
+| Apps changed without a restart | ✅      | with a database app store | ❌ |
+| Graceful shutdown on `SIGTERM` | ✅      | ✅      | ✅     |
 
-¹ pusher-server's figure is measured with `examples/bench.rs`; the other columns are rough published figures, not measured here.
+¹ Measured on one laptop with the same load for each: see [Compared with Soketi and Reverb](/guide/comparison), which also covers CPU and the features in detail. ² Reverb's default event loop holds at most ~1 000 connections.
 
 ## Core concepts
 
 ### Apps (multi-tenancy)
 
-A single server instance hosts **multiple apps**. Each app has its own `id`, `key`, and `secret`. Client SDKs connect using the `key`; REST API calls authenticate using the `id` and `secret`. Apps can be added, edited, or removed at runtime via the dashboard API — no restart required.
+A single server instance hosts **multiple apps**. Each app has its own `id`, `key`, and `secret`. Client SDKs connect using the `key`; REST API calls authenticate using the `id` and `secret`. Apps are defined in files (`config.json`, or one file per app in `apps.d/`): add, edit or remove one and reload with `SIGHUP` (or let `auto_reload` pick up `apps.d/` changes), no restart required. No API, the dashboard's included, can change them.
 
 ### Channels
 
