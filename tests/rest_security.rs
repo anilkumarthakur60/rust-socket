@@ -5,7 +5,7 @@
 mod common;
 
 use common::{signed_url, start, APP_ID, APP_KEY, SECRET};
-use pusher_server::crypto::hmac_sha256;
+use rust_socket::crypto::hmac_sha256;
 use serde_json::Value;
 
 #[tokio::test]

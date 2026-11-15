@@ -9,7 +9,7 @@ use common::{
     SECRET,
 };
 use futures_util::StreamExt;
-use pusher_server::crypto::hmac_sha256;
+use rust_socket::crypto::hmac_sha256;
 use serde_json::{json, Value};
 use std::{net::SocketAddr, time::Duration};
 use tokio::time::timeout;

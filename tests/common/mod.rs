@@ -5,7 +5,7 @@
 
 use axum::{routing::post, Router};
 use futures_util::{SinkExt, StreamExt};
-use pusher_server::{
+use rust_socket::{
     app::AppRegistry,
     config::{AppConfig, Config},
     crypto::hmac_sha256,

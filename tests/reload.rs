@@ -4,7 +4,7 @@
 mod common;
 
 use common::{connect, next_event, send, start_with, start_with_registry, test_app, Ws, APP_KEY};
-use pusher_server::{config::WebhookConfig, crypto::hmac_sha256};
+use rust_socket::{config::WebhookConfig, crypto::hmac_sha256};
 use serde_json::json;
 use std::time::Duration;
 use tokio::time::timeout;

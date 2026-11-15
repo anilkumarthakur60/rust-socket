@@ -1,6 +1,6 @@
 # Deployment
 
-pusher-server runs as a **single instance**. All channel and presence state lives in memory, so there is no Redis or database to run. Scale by giving the machine more CPU and RAM.
+rust-socket runs as a **single instance**. All channel and presence state lives in memory, so there is no Redis or database to run. Scale by giving the machine more CPU and RAM.
 
 ## VPS (recommended)
 
@@ -8,10 +8,10 @@ The repo's [`deploy/`](https://github.com/anilkumarthakur60/rust-socket/tree/mai
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` + `Caddyfile` | pusher-server behind Caddy with automatic Let's Encrypt HTTPS |
+| `docker-compose.yml` + `Caddyfile` | rust-socket behind Caddy with automatic Let's Encrypt HTTPS |
 | `config.json` | Hardened config: connection caps, per-IP cap, `trusted_proxies`, JSON logs, `auto_reload` |
 | `apps.d/my-app.json.example`, `.env.example` | One app + its secret |
-| `pusher-server.service` + `nginx.conf` | The same without Docker (systemd + nginx + certbot) |
+| `rust-socket.service` + `nginx.conf` | The same without Docker (systemd + nginx + certbot) |
 
 ```bash
 cd deploy
@@ -41,12 +41,12 @@ The repo ships with a production `Dockerfile` at the project root. It's a 3-stag
 Final image size is ~25 MB. Build and run:
 
 ```bash
-docker build -t pusher-server:0.5.0 .
+docker build -t rust-socket:0.5.0 .
 docker run --rm -p 6001:6001 \
   -e APP_ID=my-app \
   -e APP_KEY=my-key \
   -e APP_SECRET=my-secret \
-  pusher-server:0.5.0
+  rust-socket:0.5.0
 ```
 
 For real deployments, mount a config file instead of using env vars:
@@ -56,21 +56,21 @@ docker run --rm -p 6001:6001 \
   -v "$(pwd)/config.json:/app/config.json:ro" \
   -e CONFIG_PATH=/app/config.json \
   -e ADMIN_KEY="$(openssl rand -hex 24)" \
-  pusher-server:0.5.0
+  rust-socket:0.5.0
 ```
 
 Push to a registry the way you push any image:
 
 ```bash
-docker tag pusher-server:0.5.0 ghcr.io/<your-org>/pusher-server:0.5.0
-docker push ghcr.io/<your-org>/pusher-server:0.5.0
+docker tag rust-socket:0.5.0 ghcr.io/<your-org>/rust-socket:0.5.0
+docker push ghcr.io/<your-org>/rust-socket:0.5.0
 ```
 
 ### Docker Compose
 
 ```yaml
 services:
-  pusher-server:
+  rust-socket:
     build: .
     ports:
       - "6001:6001"
@@ -90,17 +90,17 @@ ADMIN_KEY="$(openssl rand -hex 24)" docker compose up -d
 ## systemd
 
 ```ini
-# /etc/systemd/system/pusher-server.service
+# /etc/systemd/system/rust-socket.service
 [Unit]
-Description=pusher-server WebSocket server
+Description=rust-socket WebSocket server
 After=network.target
 
 [Service]
 Type=simple
 User=pusher
 Group=pusher
-WorkingDirectory=/opt/pusher-server
-ExecStart=/opt/pusher-server/pusher-server
+WorkingDirectory=/opt/rust-socket
+ExecStart=/opt/rust-socket/rust-socket
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=1100000
@@ -109,7 +109,7 @@ LimitNOFILE=1100000
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/pusher-server
+ReadWritePaths=/opt/rust-socket
 
 [Install]
 WantedBy=multi-user.target
@@ -117,16 +117,16 @@ WantedBy=multi-user.target
 
 ```bash
 # Install binary
-sudo cp target/release/pusher-server /opt/pusher-server/
-sudo cp config.json /opt/pusher-server/
+sudo cp target/release/rust-socket /opt/rust-socket/
+sudo cp config.json /opt/rust-socket/
 
 # Create service user
 sudo useradd -r -s /bin/false pusher
 
 # Enable and start
 sudo systemctl daemon-reload
-sudo systemctl enable --now pusher-server
-sudo journalctl -u pusher-server -f
+sudo systemctl enable --now rust-socket
+sudo journalctl -u rust-socket -f
 ```
 
 ## Nginx reverse proxy
@@ -177,24 +177,24 @@ nginx on the same host connects from `127.0.0.1`, which is in the default `trust
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: pusher-server
+  name: rust-socket
 spec:
   replicas: 1   # single instance — state is in memory
   selector:
     matchLabels:
-      app: pusher-server
+      app: rust-socket
   template:
     metadata:
       labels:
-        app: pusher-server
+        app: rust-socket
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "6001"
         prometheus.io/path: "/metrics"
     spec:
       containers:
-        - name: pusher-server
-          image: your-registry/pusher-server:latest
+        - name: rust-socket
+          image: your-registry/rust-socket:latest
           ports:
             - containerPort: 6001
           env:
@@ -226,10 +226,10 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: pusher-server
+  name: rust-socket
 spec:
   selector:
-    app: pusher-server
+    app: rust-socket
   ports:
     - port: 6001
       targetPort: 6001
@@ -267,7 +267,7 @@ For Kubernetes, set `terminationGracePeriodSeconds` *higher* than `shutdown_grac
 spec:
   terminationGracePeriodSeconds: 45   # > shutdown_grace_period_secs
   containers:
-    - name: pusher-server
+    - name: rust-socket
       lifecycle:
         preStop:
           exec:

@@ -1303,45 +1303,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pusher-server"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "chrono",
- "dashmap",
- "dotenvy",
- "form_urlencoded",
- "futures-util",
- "governor",
- "hex",
- "hmac",
- "hyper",
- "hyper-util",
- "md5",
- "mimalloc",
- "notify",
- "once_cell",
- "prometheus",
- "rand 0.8.6",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "sysinfo",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tokio-tungstenite 0.24.0",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1499,6 +1460,45 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rust-socket"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "dotenvy",
+ "form_urlencoded",
+ "futures-util",
+ "governor",
+ "hex",
+ "hmac",
+ "hyper",
+ "hyper-util",
+ "md5",
+ "mimalloc",
+ "notify",
+ "once_cell",
+ "prometheus",
+ "rand 0.8.6",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sysinfo",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite 0.24.0",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

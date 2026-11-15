@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test for a deployed pusher-server.
+"""End-to-end smoke test for a deployed rust-socket.
 
 Standard library only, so it runs on any VPS or CI runner:
 

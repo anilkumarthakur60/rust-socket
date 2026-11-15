@@ -1,6 +1,6 @@
 # Introduction
 
-**pusher-server** is a high-performance, production-ready WebSocket server that speaks the [Pusher protocol](https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol). It is a drop-in self-hosted replacement for:
+**rust-socket** is a high-performance, production-ready WebSocket server that speaks the [Pusher protocol](https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol). It is a drop-in self-hosted replacement for:
 
 - [Laravel Reverb](https://reverb.laravel.com/)
 - [Soketi](https://soketi.app/)
@@ -10,7 +10,7 @@ It is written entirely in Rust on Tokio + Axum and ships as a single ~5 MB strip
 
 ## What sets it apart
 
-| | pusher-server | Soketi (Node.js) | Laravel Reverb (PHP) |
+| | rust-socket | Soketi (Node.js) | Laravel Reverb (PHP) |
 |---|:---:|:---:|:---:|
 | What you deploy                | one ~5 MB binary | a Node.js app | a PHP process in a Laravel app |
 | Memory with 1 connection ¹     | 13 MB   | 114 MB  | 61 MB  |

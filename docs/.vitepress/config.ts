@@ -1,7 +1,7 @@
 import { defineConfig } from 'vitepress'
 
 export default defineConfig({
-  title: 'pusher-server',
+  title: 'rust-socket',
   description: 'High-performance Pusher-protocol WebSocket server in Rust, with built-in Pulse-style telemetry and Debug Console',
 
   head: [
@@ -15,7 +15,7 @@ export default defineConfig({
 
   themeConfig: {
     logo: '🔌',
-    siteTitle: 'pusher-server',
+    siteTitle: 'rust-socket',
 
     nav: [
       { text: 'Guide',     link: '/guide/introduction' },
@@ -98,7 +98,7 @@ export default defineConfig({
 
     footer: {
       message: 'Released under the Apache-2.0 OR MIT license.',
-      copyright: 'Copyright © 2026 pusher-server contributors',
+      copyright: 'Copyright © 2026 rust-socket contributors',
     },
 
     search: {

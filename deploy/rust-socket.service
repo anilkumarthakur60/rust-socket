@@ -1,12 +1,12 @@
 # systemd unit for running the binary directly (no Docker), behind nginx or
 # Caddy on the same host. See deploy/README.md, "Option B".
 #
-#   sudo cp pusher-server.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now pusher-server
-#   sudo systemctl reload pusher-server     # re-read apps.d/ (SIGHUP)
+#   sudo cp rust-socket.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now rust-socket
+#   sudo systemctl reload rust-socket     # re-read apps.d/ (SIGHUP)
 
 [Unit]
-Description=pusher-server (Pusher-compatible WebSocket server)
+Description=rust-socket (Pusher-compatible WebSocket server)
 After=network-online.target
 Wants=network-online.target
 
@@ -14,12 +14,12 @@ Wants=network-online.target
 Type=simple
 User=pusher
 Group=pusher
-WorkingDirectory=/etc/pusher-server
-Environment=CONFIG_PATH=/etc/pusher-server/config.json
+WorkingDirectory=/etc/rust-socket
+Environment=CONFIG_PATH=/etc/rust-socket/config.json
 Environment=RUST_LOG=info
 # ADMIN_KEY and app secrets live here (chmod 600, owned by root).
-EnvironmentFile=/etc/pusher-server/env
-ExecStart=/usr/local/bin/pusher-server serve
+EnvironmentFile=/etc/rust-socket/env
+ExecStart=/usr/local/bin/rust-socket serve
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
@@ -39,7 +39,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadOnlyPaths=/etc/pusher-server
+ReadOnlyPaths=/etc/rust-socket
 
 [Install]
 WantedBy=multi-user.target

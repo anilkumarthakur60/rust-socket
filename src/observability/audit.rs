@@ -13,7 +13,7 @@
 //!   RUST_LOG="warn,audit=info"            # audit-only (quietest)
 //!
 //! grep example (pretty-format):
-//!   journalctl -u pusher-server | grep 'target="audit"'
+//!   journalctl -u rust-socket | grep 'target="audit"'
 //!
 //! Field contract (stable, additive):
 //!   action     — connect | subscribe | unsubscribe | publish | disconnect

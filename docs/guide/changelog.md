@@ -3,6 +3,7 @@
 ## Unreleased (next)
 
 ### Breaking
+- **Project, Rust package, and executable renamed** from `pusher-server` to `rust-socket`. Update build, deployment, Docker image, and systemd service references accordingly. The Pusher wire protocol and client compatibility are unchanged.
 - **Channel names** must follow Pusher's rule: ASCII letters, digits and `_ - = @ , . ;` (plus the `#server-to-user-` prefix). Enforced on subscribe, REST publish and SSE; REST also applies `max_channel_name_length`. The docs always stated this rule; it is now enforced.
 - **Event names** starting with `pusher:` or `pusher_internal:` (or empty) are rejected on publish, so a publish can't spoof subscriptions or presence members.
 - **Slow clients are disconnected** with close code `4100` (SDKs reconnect with backoff) when they fall more than `channel_capacity` messages behind on a channel, instead of silently missing messages. `client_message_buffer` now only sizes the queue for the server's own replies.
@@ -82,7 +83,7 @@
 
 ## Previous release (single-instance focus)
 
-**Single-instance focus and security hardening.** pusher-server now targets one instance on a VPS; the multi-node Redis adapter is gone.
+**Single-instance focus and security hardening.** rust-socket now targets one instance on a VPS; the multi-node Redis adapter is gone.
 
 ### Breaking
 - **Redis adapter removed.** The `redis` config block (and `REDIS_ENABLED` / `REDIS_URL`) is ignored. Run a single instance.

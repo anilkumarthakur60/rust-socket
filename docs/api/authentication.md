@@ -1,9 +1,9 @@
 # Authentication
 
-There are three authentication systems in pusher-server, all based on the app secret, which only your backend and pusher-server know:
+There are three authentication systems in rust-socket, all based on the app secret, which only your backend and rust-socket know:
 
-1. **REST API auth** — HMAC-SHA256 signature on every HTTP request (your backend → pusher-server)
-2. **Channel auth** — a signature that lets one connection subscribe to one private/presence channel (signed by your backend, checked by pusher-server)
+1. **REST API auth** — HMAC-SHA256 signature on every HTTP request (your backend → rust-socket)
+2. **Channel auth** — a signature that lets one connection subscribe to one private/presence channel (signed by your backend, checked by rust-socket)
 3. **User authentication** — a signature that signs a connection in as a user, so your backend can send to that user and terminate their connections
 
 ---
@@ -108,10 +108,10 @@ Private (`private-*`) and presence (`presence-*`) channels require the connectin
 2. Client tries to subscribe to private-channel
 3. Pusher SDK sends POST to your auth endpoint (e.g. /broadcasting/auth)
 4. Your backend verifies the user is authorized, then signs a token — locally with its
-   Pusher library, or with a signed call to pusher-server's POST /apps/{id}/auth
+   Pusher library, or with a signed call to rust-socket's POST /apps/{id}/auth
 5. Your backend returns the token to the client
 6. Client sends pusher:subscribe with the token
-7. pusher-server verifies the token and completes the subscription
+7. rust-socket verifies the token and completes the subscription
 ```
 
 ### Auth signature format
@@ -130,7 +130,7 @@ auth = app_key + ":" + HMAC-SHA256(app_secret, socket_id + ":" + channel_name + 
 
 The recommended approach is to compute the signature in your backend — every Pusher server library (Laravel, `pusher-http-node`, `pusher-http-python`, …) does this locally with the app secret, and no extra network call is needed.
 
-If you'd rather not, your backend can ask pusher-server to sign. This is a **server-to-server** call: it must be signed like any other REST request (`auth_key`, `auth_timestamp`, `auth_version`, `body_md5`, `auth_signature` — see [REST API](/api/rest-api)). Unsigned requests get `403`. Never point a browser's `authEndpoint` at it.
+If you'd rather not, your backend can ask rust-socket to sign. This is a **server-to-server** call: it must be signed like any other REST request (`auth_key`, `auth_timestamp`, `auth_version`, `body_md5`, `auth_signature` — see [REST API](/api/rest-api)). Unsigned requests get `403`. Never point a browser's `authEndpoint` at it.
 
 ```
 POST /apps/{app_id}/auth?auth_key=…&auth_timestamp=…&auth_version=1.0&body_md5=…&auth_signature=…
@@ -217,7 +217,7 @@ The signed-in user also shows up in the dashboard's connection list.
 2. Client calls pusher.signin(); pusher-js POSTs socket_id to your user-auth endpoint
 3. Your backend checks the session and signs user_data (must include a string "id")
 4. Client sends pusher:signin { auth, user_data }
-5. pusher-server verifies → pusher:signin_success; pusher-js subscribes to #server-to-user-{id}
+5. rust-socket verifies → pusher:signin_success; pusher-js subscribes to #server-to-user-{id}
 ```
 
 A bad signature, missing `id`, or an `id` with characters other than letters, digits and `_-=@,.;` gets `pusher:error` 4009 and the connection is closed with code 4009.

@@ -1,6 +1,6 @@
 # Webhooks
 
-Webhooks let pusher-server notify your backend when channel lifecycle events occur. They are delivered as signed HTTP POST requests.
+Webhooks let rust-socket notify your backend when channel lifecycle events occur. They are delivered as signed HTTP POST requests.
 
 ## Configuration
 

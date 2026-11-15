@@ -1,6 +1,6 @@
 # Laravel / PHP
 
-pusher-server works as a drop-in backend for Laravel Broadcasting, Laravel Echo, and the official Pusher PHP SDK.
+rust-socket works as a drop-in backend for Laravel Broadcasting, Laravel Echo, and the official Pusher PHP SDK.
 
 ## Laravel Broadcasting
 

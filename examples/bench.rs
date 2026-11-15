@@ -1,4 +1,4 @@
-//! Load test / benchmark for a running pusher-server.
+//! Load test / benchmark for a running rust-socket.
 //!
 //! Opens `--subs` WebSocket subscribers spread over `--channels` public
 //! channels, publishes signed REST events at `--rate` per second for
@@ -16,7 +16,7 @@
 //! the same machine the client competes with the server for CPU.
 
 use futures_util::{SinkExt, StreamExt};
-use pusher_server::crypto::hmac_sha256;
+use rust_socket::crypto::hmac_sha256;
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -148,7 +148,7 @@ async fn main() {
     let channel = |i: usize| format!("bench-{run_id}-{}", i % a.channels);
 
     println!(
-        "pusher-server bench: {} subs over {} channels, {} msg/s for {}s, {} B payload",
+        "rust-socket bench: {} subs over {} channels, {} msg/s for {}s, {} B payload",
         a.subs, a.channels, a.rate, a.duration, a.payload
     );
 

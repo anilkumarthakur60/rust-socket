@@ -1,6 +1,6 @@
 # Deploying to a VPS
 
-Everything needed to run pusher-server as a **single instance** on one VPS,
+Everything needed to run rust-socket as a **single instance** on one VPS,
 with HTTPS, serving any number of applications.
 
 ```
@@ -8,19 +8,19 @@ with HTTPS, serving any number of applications.
  browsers /      │  Caddy :443 (TLS, Let's Encrypt)     │
  mobile apps ───▶│     │  wss://ws.example.com/app/…    │
                  │     ▼                                │
- your backends ─▶│  pusher-server :6001 (not exposed)  │
+ your backends ─▶│  rust-socket :6001 (not exposed)  │
   (REST, signed) │     config.json + apps.d/*.json      │
                  └──────────────────────────────────────┘
 ```
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | pusher-server + Caddy (Option A) |
+| `docker-compose.yml` | rust-socket + Caddy (Option A) |
 | `Caddyfile` | TLS + reverse proxy; hides `/metrics` and `/stats` |
 | `config.json` | Hardened server config (no secrets; uses `${VAR}`) |
 | `apps.d/my-app.json.example` | Template for one application |
 | `.env.example` | Domain, admin key and app secrets |
-| `pusher-server.service` | systemd unit (Option B) |
+| `rust-socket.service` | systemd unit (Option B) |
 | `nginx.conf` | nginx site (Option B) |
 
 ## Before you start
@@ -43,7 +43,7 @@ cp apps.d/my-app.json.example apps.d/my-app.json
 # edit apps.d/my-app.json: id, key, name
 
 GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
-docker compose logs -f pusher-server
+docker compose logs -f rust-socket
 ```
 
 Check it:
@@ -95,32 +95,32 @@ themselves once the new container is up (a few seconds).
 ```bash
 # Build (on the VPS or in CI) and install
 cargo build --release
-sudo install -m 755 target/release/pusher-server /usr/local/bin/
+sudo install -m 755 target/release/rust-socket /usr/local/bin/
 
 # Service user and config
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin pusher
-sudo mkdir -p /etc/pusher-server/apps.d
-sudo cp deploy/config.json /etc/pusher-server/
-sudo cp deploy/apps.d/my-app.json.example /etc/pusher-server/apps.d/my-app.json
+sudo mkdir -p /etc/rust-socket/apps.d
+sudo cp deploy/config.json /etc/rust-socket/
+sudo cp deploy/apps.d/my-app.json.example /etc/rust-socket/apps.d/my-app.json
 ```
 
-In `/etc/pusher-server/config.json`, set `"host": "127.0.0.1"` and
+In `/etc/rust-socket/config.json`, set `"host": "127.0.0.1"` and
 `"trusted_proxies": ["127.0.0.1", "::1"]` (nginx runs on the same host).
 
 ```bash
 # Secrets (root-only)
-sudo tee /etc/pusher-server/env >/dev/null <<EOF
+sudo tee /etc/rust-socket/env >/dev/null <<EOF
 ADMIN_KEY=$(openssl rand -hex 24)
 MY_APP_SECRET=$(openssl rand -hex 32)
 EOF
-sudo chmod 600 /etc/pusher-server/env
+sudo chmod 600 /etc/rust-socket/env
 
 # Validate before starting
-sudo bash -c 'set -a; . /etc/pusher-server/env; CONFIG_PATH=/etc/pusher-server/config.json pusher-server check'
+sudo bash -c 'set -a; . /etc/rust-socket/env; CONFIG_PATH=/etc/rust-socket/config.json rust-socket check'
 
-sudo cp deploy/pusher-server.service /etc/systemd/system/
+sudo cp deploy/rust-socket.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now pusher-server
+sudo systemctl enable --now rust-socket
 
 # nginx + certificate
 sudo cp deploy/nginx.conf /etc/nginx/sites-available/pusher   # replace ws.example.com
@@ -129,7 +129,7 @@ sudo certbot --nginx -d ws.example.com
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-Reload apps after editing `apps.d/`: `sudo systemctl reload pusher-server`.
+Reload apps after editing `apps.d/`: `sudo systemctl reload rust-socket`.
 
 Building on macOS for a Linux x86-64 VPS:
 
@@ -138,11 +138,11 @@ rustup target add x86_64-unknown-linux-musl
 brew install filosottile/musl-cross/musl-cross
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc \
   cargo build --release --target x86_64-unknown-linux-musl
-scp target/x86_64-unknown-linux-musl/release/pusher-server user@vps:/tmp/
+scp target/x86_64-unknown-linux-musl/release/rust-socket user@vps:/tmp/
 ```
 
-Updating: copy the new binary to `/usr/local/bin/pusher-server`, then
-`sudo systemctl restart pusher-server`. Clients get a `4200` reconnect frame
+Updating: copy the new binary to `/usr/local/bin/rust-socket`, then
+`sudo systemctl restart rust-socket`. Clients get a `4200` reconnect frame
 and come back within seconds.
 
 ## OS tuning (above a few thousand connections)

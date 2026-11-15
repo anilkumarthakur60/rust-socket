@@ -1,6 +1,6 @@
 # WebSocket Protocol
 
-pusher-server implements the [Pusher Channels WebSocket Protocol](https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol) (version 7).
+rust-socket implements the [Pusher Channels WebSocket Protocol](https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol) (version 7).
 
 ## Connection
 

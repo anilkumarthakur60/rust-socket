@@ -5,7 +5,7 @@ mod common;
 
 use axum::{routing::post, Router};
 use futures_util::{SinkExt, StreamExt};
-use pusher_server::{app::AppRegistry, config::Config, server};
+use rust_socket::{app::AppRegistry, config::Config, server};
 use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, time::timeout};

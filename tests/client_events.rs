@@ -8,7 +8,7 @@ use common::{
     assert_no_event, connect, next_event, next_hook, send, signed_url, start_with, subscribe,
     test_app, webhook_sink, APP_ID,
 };
-use pusher_server::config::WebhookConfig;
+use rust_socket::config::WebhookConfig;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -191,7 +191,7 @@ async fn signin_with_invalid_user_id_is_rejected() {
     let (mut ws, sid) = connect(addr).await;
     let user_data = json!({ "id": "has space" }).to_string();
     let sig =
-        pusher_server::crypto::hmac_sha256(common::SECRET, &format!("{sid}::user::{user_data}"));
+        rust_socket::crypto::hmac_sha256(common::SECRET, &format!("{sid}::user::{user_data}"));
     send(
         &mut ws,
         json!({ "event": "pusher:signin",

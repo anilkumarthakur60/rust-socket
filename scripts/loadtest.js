@@ -1,4 +1,4 @@
-// k6 load test for pusher-server.
+// k6 load test for rust-socket.
 //
 // Two scenarios run side by side:
 //

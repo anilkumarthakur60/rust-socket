@@ -51,7 +51,7 @@ A user who joins from several tabs or devices is one member: they appear once in
 
 Prefix: `private-encrypted-`
 
-Auth required. Reserved for end-to-end encrypted payloads. pusher-server accepts subscriptions but does not currently perform encryption or decryption — that is handled client-side.
+Auth required. Reserved for end-to-end encrypted payloads. rust-socket accepts subscriptions but does not currently perform encryption or decryption — that is handled client-side.
 
 ### Cache channels
 

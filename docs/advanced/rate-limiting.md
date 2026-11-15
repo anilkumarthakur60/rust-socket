@@ -1,6 +1,6 @@
 # Rate Limiting
 
-pusher-server includes per-connection inbound rate limiting to prevent a single misbehaving client from overwhelming the server.
+rust-socket includes per-connection inbound rate limiting to prevent a single misbehaving client from overwhelming the server.
 
 ## How it works
 

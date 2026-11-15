@@ -1,6 +1,6 @@
 # Connect your app
 
-Once pusher-server runs on your VPS (see [Deployment](/guide/deployment)), any application can use it for realtime features with the standard Pusher SDKs. This page lists the production settings in one place, assuming the server is at `ws.example.com` behind HTTPS.
+Once rust-socket runs on your VPS (see [Deployment](/guide/deployment)), any application can use it for realtime features with the standard Pusher SDKs. This page lists the production settings in one place, assuming the server is at `ws.example.com` behind HTTPS.
 
 ## What each side needs
 
@@ -23,7 +23,7 @@ const pusher = new Pusher('my-app-key', {
   enabledTransports: ['ws', 'wss'],
   disableStats: true,
   cluster: 'mt1',                      // required by the SDK, ignored by the server
-  authEndpoint: '/broadcasting/auth',  // on YOUR backend, not on pusher-server
+  authEndpoint: '/broadcasting/auth',  // on YOUR backend, not on rust-socket
 })
 
 pusher.subscribe('news').bind('headline', (data) => console.log(data))
@@ -85,8 +85,8 @@ Channels named `private-*` / `presence-*` need a signature from **your backend**
 
 1. pusher-js connects and gets a `socket_id`.
 2. It POSTs `socket_id` + `channel_name` to your `authEndpoint`.
-3. Your backend checks the user is logged in and allowed on that channel, then signs with the app secret, using the Pusher library (no call to pusher-server needed).
-4. pusher-js subscribes with that signature; pusher-server verifies it.
+3. Your backend checks the user is logged in and allowed on that channel, then signs with the app secret, using the Pusher library (no call to rust-socket needed).
+4. pusher-js subscribes with that signature; rust-socket verifies it.
 
 ```js
 // Express: POST /broadcasting/auth
@@ -107,7 +107,7 @@ app.post('/broadcasting/auth', requireLogin, (req, res) => {
 Laravel does all of this for you via `routes/channels.php`.
 
 ::: warning
-Don't point `authEndpoint` at pusher-server's own `/apps/{id}/auth`. That endpoint only accepts signed server-to-server calls (it returns 403 to browsers), and calling it from your backend is unnecessary when your Pusher library can sign locally.
+Don't point `authEndpoint` at rust-socket's own `/apps/{id}/auth`. That endpoint only accepts signed server-to-server calls (it returns 403 to browsers), and calling it from your backend is unnecessary when your Pusher library can sign locally.
 :::
 
 ## Sending to a specific user

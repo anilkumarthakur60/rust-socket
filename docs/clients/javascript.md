@@ -1,6 +1,6 @@
 # JavaScript / Browser
 
-pusher-server is fully compatible with the official [pusher-js](https://github.com/pusher/pusher-js) SDK.
+rust-socket is fully compatible with the official [pusher-js](https://github.com/pusher/pusher-js) SDK.
 
 ## Installation
 
@@ -18,13 +18,13 @@ pnpm add pusher-js
 import Pusher from 'pusher-js'
 
 const pusher = new Pusher('YOUR_APP_KEY', {
-  wsHost: 'localhost',       // your pusher-server host
-  wsPort: 6001,              // your pusher-server port
+  wsHost: 'localhost',       // your rust-socket host
+  wsPort: 6001,              // your rust-socket port
   wssPort: 6001,             // same for TLS (handled by reverse proxy)
   forceTLS: false,           // true when using wss:// via reverse proxy
   disableStats: true,        // disable Pusher's hosted stats collection
   enabledTransports: ['ws'], // disable SockJS fallback
-  cluster: 'mt1',            // required but ignored by pusher-server
+  cluster: 'mt1',            // required but ignored by rust-socket
 })
 ```
 

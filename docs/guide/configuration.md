@@ -181,7 +181,7 @@ When no config file is present, the server reads individual environment variable
 | `ADMIN_KEY` | `admin.key`; the dashboard is enabled only when this is set |
 | `PUSHER_CONFIG` | Full JSON override (highest priority) |
 | `CONFIG_PATH` | Path to a JSON config file |
-| `RUST_LOG` | Log filter (e.g. `info`, `pusher_server=debug`) |
+| `RUST_LOG` | Log filter (e.g. `info`, `rust_socket=debug`) |
 
 ## Tuning for large connection counts
 

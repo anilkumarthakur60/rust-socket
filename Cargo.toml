@@ -1,5 +1,5 @@
 [package]
-name = "pusher-server"
+name = "rust-socket"
 version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
@@ -11,7 +11,7 @@ keywords = ["websocket", "pusher", "real-time", "broadcasting", "soketi"]
 categories = ["network-programming", "web-programming::websocket"]
 
 [[bin]]
-name = "pusher-server"
+name = "rust-socket"
 path = "src/main.rs"
 
 [dependencies]

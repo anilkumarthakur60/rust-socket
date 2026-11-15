@@ -6,7 +6,7 @@ A short, opinionated list of what to verify before you point a real client at th
 
 ```bash
 # Confirm what the server actually loaded — log every config field at startup.
-RUST_LOG=info ./target/release/pusher-server 2>&1 | head -20
+RUST_LOG=info ./target/release/rust-socket 2>&1 | head -20
 ```
 
 The first log line should show `host`, `port`, `apps`, `worker_threads`, `global_cap`, `grace_secs`. If `apps=0`, the server is up but useless — your config didn't parse.
@@ -56,7 +56,7 @@ Two layers, used together:
 
 ```yaml
 scrape_configs:
-  - job_name: pusher-server
+  - job_name: rust-socket
     metrics_path: /metrics
     static_configs:
       - targets: ['localhost:6001']   # scrape from the VPS itself; /metrics is not public

@@ -69,14 +69,14 @@ jobs:
 
       - name: Strip and report size
         run: |
-          strip target/release/pusher-server || true
-          ls -lh target/release/pusher-server
+          strip target/release/rust-socket || true
+          ls -lh target/release/rust-socket
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pusher-server-linux-x86_64
-          path: target/release/pusher-server
+          name: rust-socket-linux-x86_64
+          path: target/release/rust-socket
           retention-days: 7
 
   deploy:
@@ -118,7 +118,7 @@ jobs:
         # The runner has no `pusher` user or installed binary; anything
         # else systemd complains about fails the job.
         run: |
-          out=$(systemd-analyze verify deploy/pusher-server.service 2>&1 || true)
+          out=$(systemd-analyze verify deploy/rust-socket.service 2>&1 || true)
           echo "$out"
           if echo "$out" | grep -viE "user|group|not executable|No such file|^$" | grep -q .; then
             exit 1

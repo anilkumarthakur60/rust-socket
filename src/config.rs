@@ -763,7 +763,7 @@ impl Config {
             log_format: LogFormat::default(),
             webhook_concurrency: default_webhook_concurrency(),
             // No config file: the dashboard is on only when ADMIN_KEY is set,
-            // so a bare `pusher-server` never exposes it unauthenticated.
+            // so a bare `rust-socket` never exposes it unauthenticated.
             admin: {
                 let key = std::env::var("ADMIN_KEY").ok().filter(|k| !k.is_empty());
                 AdminConfig {

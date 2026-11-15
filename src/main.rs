@@ -1,6 +1,6 @@
 use axum::serve::ListenerExt;
 use config::{Config, LogFormat};
-use pusher_server::{app::AppRegistry, config, serve, server};
+use rust_socket::{app::AppRegistry, config, serve, server};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
     match args.next().as_deref() {
         Some("check") => return cmd_check(),
         Some("version") | Some("--version") | Some("-V") => {
-            println!("pusher-server {}", env!("CARGO_PKG_VERSION"));
+            println!("rust-socket {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some("help") | Some("--help") | Some("-h") => {
@@ -63,12 +63,12 @@ fn main() -> anyhow::Result<()> {
 
 fn print_help() {
     println!(
-        "pusher-server {}\n\n\
+        "rust-socket {}\n\n\
          USAGE:\n  \
-           pusher-server [serve]    Run the WebSocket server (default)\n  \
-           pusher-server check      Load + validate config and apps.d/, print redacted, exit\n  \
-           pusher-server version    Print the version\n  \
-           pusher-server help       This help\n\n\
+           rust-socket [serve]    Run the WebSocket server (default)\n  \
+           rust-socket check      Load + validate config and apps.d/, print redacted, exit\n  \
+           rust-socket version    Print the version\n  \
+           rust-socket help       This help\n\n\
          ENVIRONMENT:\n  \
            CONFIG_PATH     Path to config.json (default: ./config.json)\n  \
            PUSHER_CONFIG   Inline JSON config (overrides CONFIG_PATH)\n  \
@@ -78,7 +78,7 @@ fn print_help() {
     );
 }
 
-/// `pusher-server check` — load the same config the server would load, run
+/// `rust-socket check` — load the same config the server would load, run
 /// every validation pass, print the redacted effective config to stdout, exit
 /// non-zero on any error. Wire this into CI before a deploy so a bad config
 /// never reaches a running process.
@@ -115,7 +115,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         worker_threads = config.worker_threads(),
         global_cap     = config.max_total_connections,
         grace_secs     = config.shutdown_grace_period_secs,
-        "Starting pusher-server"
+        "Starting rust-socket"
     );
     for app in &config.apps {
         info!(

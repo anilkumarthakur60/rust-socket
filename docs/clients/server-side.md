@@ -1,6 +1,6 @@
 # Server-Side Publishing
 
-Use any Pusher-compatible server SDK to publish events from your backend. pusher-server is wire-compatible with the Pusher Channels HTTP API.
+Use any Pusher-compatible server SDK to publish events from your backend. rust-socket is wire-compatible with the Pusher Channels HTTP API.
 
 ## Node.js
 

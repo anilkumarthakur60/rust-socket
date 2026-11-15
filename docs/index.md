@@ -2,12 +2,12 @@
 layout: home
 
 hero:
-  name: pusher-server
+  name: rust-socket
   text: WebSocket at any scale
   tagline: A drop-in Pusher-protocol server in Rust for any app's realtime features. One binary on one VPS, ~6 KB per connection, built-in telemetry and dashboard, hot-reload of tenants.
   image:
     src: /icon.svg
-    alt: pusher-server
+    alt: rust-socket
   actions:
     - theme: brand
       text: Quick start
@@ -63,7 +63,7 @@ features:
 
 <div style="max-width: 960px; margin: 80px auto 0; padding: 0 24px;">
 
-## Why pusher-server?
+## Why rust-socket?
 
 If you've outgrown Pusher's hosted pricing, found Soketi too memory-hungry, or want to monitor your real-time tier without bolting Prometheus + Grafana on top of a Node.js process, this is the alternative.
 
@@ -72,14 +72,14 @@ If you've outgrown Pusher's hosted pricing, found Soketi too memory-hungry, or w
 cargo run --release
 
 # Or with Docker
-docker run -p 6001:6001 ghcr.io/anilkumarthakur60/pusher-server:0.5.0
+docker run -p 6001:6001 ghcr.io/anilkumarthakur60/rust-socket:0.5.0
 
 # Open http://localhost:6001/dashboard
 ```
 
 ## What's actually different
 
-| | pusher-server | Soketi (Node.js) | Reverb (PHP) | Pusher Cloud |
+| | rust-socket | Soketi (Node.js) | Reverb (PHP) | Pusher Cloud |
 |---|:---:|:---:|:---:|:---:|
 | Self-hosted              | ✅ | ✅ | ✅ | ❌ |
 | Single binary deploy     | ✅ (~5 MB)  | ❌ | ❌ | n/a |

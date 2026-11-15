@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 #
-# Multi-stage build for `pusher-server`. The first stage caches the dependency
+# Multi-stage build for `rust-socket`. The first stage caches the dependency
 # graph by compiling a stub `main.rs` against the real `Cargo.toml`/`Cargo.lock`,
 # so subsequent rebuilds only recompile this crate, not all 200 deps.
 #
@@ -22,8 +22,8 @@ RUN mkdir -p src && \
     echo '' > src/lib.rs && \
     echo 'fn main() {}' > build.rs && \
     cargo build --release && \
-    rm -rf src build.rs target/release/deps/pusher_server* target/release/pusher-server* \
-           target/release/build/pusher-server-*
+    rm -rf src build.rs target/release/deps/rust_socket* target/release/rust-socket* \
+           target/release/build/rust-socket-*
 
 # ── 2. Build the real binary ──────────────────────────────────────────────────
 FROM chef AS builder
@@ -36,13 +36,13 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY tests ./tests
 # `--locked` ensures the build matches the committed Cargo.lock exactly.
-RUN cargo build --release --locked --bin pusher-server && \
-    strip target/release/pusher-server
+RUN cargo build --release --locked --bin rust-socket && \
+    strip target/release/rust-socket
 
 # ── 3. Runtime ────────────────────────────────────────────────────────────────
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 WORKDIR /app
-COPY --from=builder /app/target/release/pusher-server /usr/local/bin/pusher-server
+COPY --from=builder /app/target/release/rust-socket /usr/local/bin/rust-socket
 
 # 6001 = WebSocket + REST + dashboard
 EXPOSE 6001
@@ -53,4 +53,4 @@ USER nonroot
 # `tini` would be nice for PID 1 signal handling but distroless doesn't ship
 # it. The server installs its own SIGTERM/SIGINT handler in main.rs, so PID 1
 # behaviour is correct without it.
-ENTRYPOINT ["/usr/local/bin/pusher-server"]
+ENTRYPOINT ["/usr/local/bin/rust-socket"]

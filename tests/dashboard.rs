@@ -88,7 +88,7 @@ async fn channel_list_is_capped_busiest_first() {
 #[tokio::test]
 async fn admin_key_only_in_header_and_no_secrets_leak() {
     let mut app = test_app();
-    app.webhooks = vec![pusher_server::config::WebhookConfig {
+    app.webhooks = vec![rust_socket::config::WebhookConfig {
         url: "https://example.com/hook".into(),
         event_types: vec!["channel_occupied".into()],
         secret: Some("webhook-signing-secret".into()),

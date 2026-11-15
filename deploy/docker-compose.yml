@@ -1,4 +1,4 @@
-# Single-instance VPS deployment: pusher-server behind Caddy (automatic
+# Single-instance VPS deployment: rust-socket behind Caddy (automatic
 # HTTPS via Let's Encrypt). Only Caddy is exposed to the internet.
 #
 #   cp .env.example .env            # set PUSHER_DOMAIN, ADMIN_KEY, app secrets
@@ -8,13 +8,13 @@
 # See deploy/README.md for the full walkthrough.
 
 services:
-  pusher-server:
+  rust-socket:
     build:
       context: ..
       args:
         # Shown by GET /version: GIT_SHA=$(git rev-parse --short HEAD) docker compose up -d --build
         GIT_SHA: ${GIT_SHA:-}
-    image: pusher-server:local
+    image: rust-socket:local
     restart: unless-stopped
     env_file: .env
     environment:
@@ -38,7 +38,7 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
-    depends_on: [pusher-server]
+    depends_on: [rust-socket]
     env_file: .env
     ports:
       - "80:80"

@@ -1,4 +1,4 @@
-# pusher-server
+# rust-socket
 
 **A production-ready WebSocket server that speaks the Pusher protocol — written in Rust.**
 
@@ -47,7 +47,7 @@ Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binar
 
 ## What is this
 
-`pusher-server` is a real-time messaging server. Clients connect over WebSocket, subscribe to channels, and receive broadcasts published from your backend over an HTTP REST API. The wire protocol is **Pusher** — meaning every existing Pusher-compatible client SDK (`pusher-js`, Laravel Echo, `pusher` for Node/Python/Ruby/Go/PHP, the iOS / Android SDKs, …) speaks to it without modification.
+`rust-socket` is a real-time messaging server. Clients connect over WebSocket, subscribe to channels, and receive broadcasts published from your backend over an HTTP REST API. The wire protocol is **Pusher** — meaning every existing Pusher-compatible client SDK (`pusher-js`, Laravel Echo, `pusher` for Node/Python/Ruby/Go/PHP, the iOS / Android SDKs, …) speaks to it without modification.
 
 It exists because the popular self-hosted options (Soketi on Node.js, Reverb on PHP) work, but each needs its runtime and neither has a built-in dashboard. This server is one Rust binary doing the same job: 13 MB at start and about 6 KB per connection (10 000 subscribed sockets in ~70 MB; Soketi used 153 MB on the same machine), with a built-in dashboard that means you don't need Grafana to see what's happening. It runs as a single instance: no Redis, no database.
 
@@ -117,7 +117,7 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 - **Per-IP connection cap** — process-wide `max_connections_per_ip` shed-counter. New connections past the cap get Pusher 4100 ("Too many connections from this IP") and close code 4100, so SDKs back off before retrying, plus a `connections_shed{reason="per_ip_cap"}` increment. Defends against a misconfigured client loop or single-host abuse without touching per-app caps.
 - **`/version` HTTP endpoint** — public read-only `{ "version", "name", "git_sha", "build_time" }`. Same posture as `/health` — useful for confirming which build is deployed.
 - **Audit log (`target = "audit"`)** — every connect / subscribe / unsubscribe / publish / disconnect emits a structured `tracing::info!` event on a dedicated target. Tail-grep friendly. Filter with `RUST_LOG="warn,audit=info"` to get the audit stream alone, or feed into Loki/Datadog/CloudWatch via the JSON `log_format`.
-- **`pusher-server check`** — pre-deploy validator. Loads the same config the server would load, expands `${VAR}` references, runs duplicate-id / duplicate-key / empty-secret checks, prints the redacted effective config, exits non-zero on any error. Wire into CI so a broken config can't reach prod.
+- **`rust-socket check`** — pre-deploy validator. Loads the same config the server would load, expands `${VAR}` references, runs duplicate-id / duplicate-key / empty-secret checks, prints the redacted effective config, exits non-zero on any error. Wire into CI so a broken config can't reach prod.
 - **Per-app rate limits, channel caps, allowlists** — every app file can override the global rate-limit, cap distinct channels, and pin which channel names this app is allowed to publish or subscribe to (glob patterns). One noisy tenant can't starve quieter ones, and a stolen app secret can't be used to subscribe outside its agreed channel namespace.
 - **Graceful shutdown** — `SIGTERM` triggers a coordinated drain. Clients receive `error(4200)` "please reconnect", so SDKs reconnect automatically once the server is back up.
 - **Load shedding** — process-wide `max_total_connections` cap with structured rejection logs and `503 Retry-After`.
@@ -134,7 +134,7 @@ It is **not** a managed service replacement for everything Pusher Cloud offers �
 
 Soketi and Laravel Reverb are the other self-hosted servers that speak the Pusher protocol. All three were run side by side on one laptop under the same load (medians of three runs; method, ranges and caveats in [docs/guide/comparison.md](docs/guide/comparison.md)):
 
-| | **pusher-server** | Soketi 1.6 (Node.js) | Reverb 1.12 (PHP) |
+| | **rust-socket** | Soketi 1.6 (Node.js) | Reverb 1.12 (PHP) |
 |---|:---:|:---:|:---:|
 | Memory with 1 connection | **13 MB** | 114 MB | 61 MB |
 | Memory with 10 000 subscribed connections | **~70 MB** | 153 MB | — ¹ |
@@ -152,7 +152,7 @@ Soketi and Laravel Reverb are the other self-hosted servers that speak the Pushe
 
 ¹ Reverb's default event loop holds at most ~1 000 connections; more needs the `ev`, `event` or `uv` PHP extension.
 
-Soketi's memory grows by about 4 KB per connection against about 6 KB here, so somewhere past 55 000 connections it would use less (extrapolated). And Soketi and Reverb can spread one app over several servers through Redis; pusher-server runs as one instance.
+Soketi's memory grows by about 4 KB per connection against about 6 KB here, so somewhere past 55 000 connections it would use less (extrapolated). And Soketi and Reverb can spread one app over several servers through Redis; rust-socket runs as one instance.
 
 ## Security model
 
@@ -169,7 +169,7 @@ What this means in practice:
 - **No runtime mutation.** There is no `POST/PATCH/DELETE` on apps. Apps come from files; changes need a deploy or reload. The Debug Console's `/dashboard/api/sign` and `/dashboard/api/publish` exist only when `admin.debug_console` is `true` (off by default), so by default a leaked admin key can read, but cannot publish or reshape the system.
 - **Two key tiers.** `admin.key` (full read) and per-app `viewer_key` (single-tenant read). Both compared in constant time. The middleware refuses a `viewer_key` on any path that isn't `/dashboard/api/apps/{its own id}/*`.
 - **Secrets stay out of disk.** Every secret-bearing field accepts `${VAR}` indirection: `admin.key`, `apps[].secret`, `apps[].viewer_key`, `webhooks[].secret`. The validator resolves these and the dashboard never returns the raw value — `GET /dashboard/api/config` and `GET /dashboard/api/apps/{id}` return a redacted view with `"***"` in their place.
-- **Pre-deploy validation.** `pusher-server check` exits non-zero on any error (duplicate id, duplicate key, empty secret, missing env var). Wire it into CI; a broken config never starts a real server.
+- **Pre-deploy validation.** `rust-socket check` exits non-zero on any error (duplicate id, duplicate key, empty secret, missing env var). Wire it into CI; a broken config never starts a real server.
 - **Audit trail = git history.** Every app change is one commit. There is no "drift" between what's running and what's checked in, because the only way to change what's running is to change what's checked in.
 
 What this does **not** cover (yet): scoped tokens per consumer (one CI key vs one browser key with different patterns), structured audit log to an external sink (today: the `audit` log target, shipped via your log collector). See [Roadmap](#roadmap).
@@ -198,7 +198,7 @@ Requires [Rust 1.80+](https://rustup.rs/).
 git clone https://github.com/anilkumarthakur60/rust-socket.git
 cd rust-socket
 cargo build --release
-./target/release/pusher-server
+./target/release/rust-socket
 ```
 
 The release build links with LTO, single codegen unit, and `panic=abort`, so the first build takes ~30 s. Subsequent builds are incremental.
@@ -206,13 +206,13 @@ The release build links with LTO, single codegen unit, and `panic=abort`, so the
 ### Option B — Docker
 
 ```bash
-docker build -t pusher-server:0.5.0 .
+docker build -t rust-socket:0.5.0 .
 docker run --rm -p 6001:6001 \
   -e APP_ID=my-app \
   -e APP_KEY=my-app-key \
   -e APP_SECRET=my-app-secret \
   -e ADMIN_KEY="$(openssl rand -hex 24)" \
-  pusher-server:0.5.0
+  rust-socket:0.5.0
 ```
 
 The Dockerfile is a 3-stage build (chef → planner → builder → distroless runtime) with dependency caching. Final image is `gcr.io/distroless/cc-debian12:nonroot` — no shell, no package manager, runs as UID 65532.
@@ -224,14 +224,14 @@ docker run --rm -p 6001:6001 \
   -v "$(pwd)/config.json:/app/config.json:ro" \
   -e CONFIG_PATH=/app/config.json \
   -e ADMIN_KEY="$(openssl rand -hex 24)" \
-  pusher-server:0.5.0
+  rust-socket:0.5.0
 ```
 
 ### Option C — Docker Compose
 
 ```yaml
 services:
-  pusher-server:
+  rust-socket:
     build: .
     ports: ["6001:6001"]
     environment:
@@ -343,7 +343,7 @@ Apps may also be declared inline as `"apps": [...]` for one-shot setups, but the
 Each application lives in its own JSON file under `apps.d/` (next to `config.json`, or wherever `apps_dir` points). One file per app means one PR per change, CODEOWNERS-routable reviews, and isolated parse-error blast radius.
 
 ```
-/etc/pusher-server/
+/etc/rust-socket/
   config.json              # global settings only
   apps.d/
     github-app.json        # per-app credentials + settings
@@ -393,7 +393,7 @@ Each application lives in its own JSON file under `apps.d/` (next to `config.jso
 ### Hot reload (`SIGHUP`)
 
 ```bash
-sudo systemctl reload pusher-server   # or: kill -HUP $(pidof pusher-server)
+sudo systemctl reload rust-socket   # or: kill -HUP $(pidof rust-socket)
 ```
 
 The reloader re-reads `config.json` + `apps.d/` and applies a diff:
@@ -416,7 +416,7 @@ INFO SIGHUP reload applied added=["new-app"] removed=["old-app"] updated=["githu
 
 ### Constraints and validation
 
-The loader enforces these at startup (and inside `pusher-server check`):
+The loader enforces these at startup (and inside `rust-socket check`):
 
 - `id`, `key`, `secret` must be non-empty.
 - `id` must be unique across all files (and any inline `apps[]`).
@@ -429,17 +429,17 @@ When the same `id` appears both inline in `config.json` and in `apps.d/`, the fi
 ## CLI subcommands
 
 ```bash
-pusher-server [serve]    # default — run the WebSocket server
-pusher-server check      # load + validate config and apps.d/, print redacted effective config, exit
-pusher-server version    # print version
-pusher-server help       # this help
+rust-socket [serve]    # default — run the WebSocket server
+rust-socket check      # load + validate config and apps.d/, print redacted effective config, exit
+rust-socket version    # print version
+rust-socket help       # this help
 ```
 
 `check` is the one to wire into CI. It runs the same loader the server uses, expands env, runs every validation, prints the effective redacted config to stdout, and exits non-zero on any error. A bad config never reaches a running process.
 
 ```bash
-$ ADMIN_KEY=$(openssl rand -hex 24) CONFIG_PATH=/etc/pusher-server/config.json \
-    pusher-server check
+$ ADMIN_KEY=$(openssl rand -hex 24) CONFIG_PATH=/etc/rust-socket/config.json \
+    rust-socket check
 { "host": "0.0.0.0", "admin": { "key": "***" }, "apps": [ ... "secret": "***" ... ] }
 ok — 3 app(s) loaded, admin dashboard enabled
 ```
@@ -607,7 +607,7 @@ Channel names may use ASCII letters, digits and `_ - = @ , . ;` only (the same r
 For private/presence channels, the standard Pusher flow is:
 
 1. `pusher-js` calls your app's auth endpoint (e.g. `POST /broadcasting/auth` in Laravel).
-2. Your endpoint authorizes the user, then signs the token — either locally with the app secret (what every Pusher server library does), or by asking `pusher-server` with a **signed** REST call:
+2. Your endpoint authorizes the user, then signs the token — either locally with the app secret (what every Pusher server library does), or by asking `rust-socket` with a **signed** REST call:
    ```
    POST /apps/{id}/auth?auth_key=…&auth_timestamp=…&auth_version=1.0&body_md5=…&auth_signature=…
    { "socket_id": "...", "channel_name": "private-x" }
@@ -767,7 +767,7 @@ Scrape `/metrics` every 15 s. Notable metric families:
 
 ## Scaling
 
-pusher-server is designed to run as **one instance**. All channel, presence, and connection state lives in that process's memory, so there is no external broker to operate. A single node on a modest VPS comfortably handles tens of thousands of concurrent sockets; scale vertically (more cores / RAM, higher `ulimit -n`) and set `max_total_connections` to what the box can take.
+rust-socket is designed to run as **one instance**. All channel, presence, and connection state lives in that process's memory, so there is no external broker to operate. A single node on a modest VPS comfortably handles tens of thousands of concurrent sockets; scale vertically (more cores / RAM, higher `ulimit -n`) and set `max_total_connections` to what the box can take.
 
 Running several instances behind a load balancer is **not** supported: a publish to one instance would only reach sockets connected to that instance.
 
@@ -1008,7 +1008,7 @@ You hit `apps[].max_connections`. Raise it in the app's `apps.d/` file and reloa
 `4001`: no app has the key the client uses (check `key` in the client and in `apps.d/`). `4003`: the app has `enabled: false`.
 
 **`apps=0` in the startup log.**
-Config didn't parse, or `apps.d/` is empty. Run `pusher-server check` to see the exact error. Common causes: `${ENV_VAR}` referenced but not exported; JSON typo in one `apps.d/*.json`; `CONFIG_PATH` pointing at a missing file; `apps.d/` next to the wrong config file.
+Config didn't parse, or `apps.d/` is empty. Run `rust-socket check` to see the exact error. Common causes: `${ENV_VAR}` referenced but not exported; JSON typo in one `apps.d/*.json`; `CONFIG_PATH` pointing at a missing file; `apps.d/` next to the wrong config file.
 
 **Admin endpoint returns `401` even though I set `X-Admin-Key`.**
 Two cases. (1) You're using the global `admin.key` — check it matches `config.json` exactly. (2) You're using a per-app `viewer_key` — these only authorize `/dashboard/api/apps/{their own id}/*`, never `/overview`, `/config`, `/apps` (collection), or another app's namespace. That's by design.

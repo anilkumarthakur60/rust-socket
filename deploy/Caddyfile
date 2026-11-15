@@ -10,7 +10,7 @@
 
 	# WebSockets, SSE, REST and the dashboard. Caddy upgrades WebSockets,
 	# streams SSE unbuffered, and sets X-Forwarded-For automatically.
-	reverse_proxy pusher-server:6001 {
+	reverse_proxy rust-socket:6001 {
 		# Keep open sockets alive across `caddy reload`.
 		stream_close_delay 5m
 	}

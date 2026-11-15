@@ -82,7 +82,7 @@ The connection registry is the only one that scales with load; the rest are cons
 
 ```yaml
 scrape_configs:
-  - job_name: pusher-server
+  - job_name: rust-socket
     static_configs:
       - targets: ['localhost:6001']
     metrics_path: /metrics
@@ -135,14 +135,14 @@ Set `log_format` in `config.json`:
 JSON output (one object per line, suitable for Loki, Datadog, CloudWatch):
 
 ```jsonl
-{"timestamp":"2025-05-06T07:00:00Z","level":"INFO","target":"pusher_server","fields":{"message":"connect","socket_id":"123456.654321","app":"app-1"}}
-{"timestamp":"2025-05-06T07:00:01Z","level":"INFO","target":"pusher_server::channel::manager","fields":{"message":"subscribed","socket_id":"123456.654321","channel":"app-1/my-channel"}}
+{"timestamp":"2025-05-06T07:00:00Z","level":"INFO","target":"rust_socket","fields":{"message":"connect","socket_id":"123456.654321","app":"app-1"}}
+{"timestamp":"2025-05-06T07:00:01Z","level":"INFO","target":"rust_socket::channel::manager","fields":{"message":"subscribed","socket_id":"123456.654321","channel":"app-1/my-channel"}}
 ```
 
 Pretty output (default, for local development):
 
 ```
-2025-05-06T07:00:00Z  INFO pusher_server: connect socket=123456.654321 app=app-1
+2025-05-06T07:00:00Z  INFO rust_socket: connect socket=123456.654321 app=app-1
 ```
 
 ### Log levels
@@ -160,7 +160,7 @@ RUST_LOG=info
 RUST_LOG=error
 
 # Per-module granularity
-RUST_LOG=info,pusher_server::connection::actor=debug
+RUST_LOG=info,rust_socket::connection::actor=debug
 ```
 
 ---
@@ -223,4 +223,4 @@ Per-app connection and channel counts. Reflects the local node only.
 | Connections near limit | `pusher_connections_active / {max_connections} > 0.9` | Warning |
 | Auth failures spike | `rate(pusher_auth_failures_total[5m]) > 10` | Warning |
 | Webhook failures | `rate(pusher_webhook_deliveries_total{status="failed"}[5m]) > 1` | Warning |
-| Server down | `up{job="pusher-server"} == 0` | Critical |
+| Server down | `up{job="rust-socket"} == 0` | Critical |

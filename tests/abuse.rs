@@ -6,7 +6,7 @@ mod common;
 
 use common::{connect, next_event, send, start_with, subscribe, test_app, Ws, APP_KEY, SECRET};
 use futures_util::StreamExt;
-use pusher_server::crypto::hmac_sha256;
+use rust_socket::crypto::hmac_sha256;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::timeout;

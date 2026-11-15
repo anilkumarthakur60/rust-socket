@@ -11,7 +11,7 @@
 //! protocol regression slips in, this fails on every PR.
 
 use futures_util::{SinkExt, StreamExt};
-use pusher_server::{
+use rust_socket::{
     app::AppRegistry,
     config::{AppConfig, Config, LogFormat},
     crypto::hmac_sha256,

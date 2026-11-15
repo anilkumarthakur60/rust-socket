@@ -7,7 +7,7 @@ use common::{
     connect, next_event, next_hook, post_signed, start_with, subscribe, test_app, webhook_sink,
     APP_ID,
 };
-use pusher_server::config::WebhookConfig;
+use rust_socket::config::WebhookConfig;
 use serde_json::json;
 
 async fn publish(addr: std::net::SocketAddr, channel: &str, data: &str) {

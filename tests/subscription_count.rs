@@ -7,7 +7,7 @@ mod common;
 
 use common::{connect, next_event, next_hook, start_with, subscribe, test_app, webhook_sink, Ws};
 use futures_util::StreamExt;
-use pusher_server::config::{AppConfig, WebhookConfig};
+use rust_socket::config::{AppConfig, WebhookConfig};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::timeout;
