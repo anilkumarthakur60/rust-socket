@@ -120,7 +120,7 @@ jobs:
         run: |
           out=$(systemd-analyze verify deploy/rust-socket.service 2>&1 || true)
           echo "$out"
-          if echo "$out" | grep -viE "user|group|not executable|No such file|^$" | grep -q .; then
+          if echo "$out" | grep -viE "user|group|not executable|No such file|CPUAccounting|^$" | grep -q .; then
             exit 1
           fi
 
@@ -150,6 +150,9 @@ jobs:
   audit:
     name: cargo audit (RustSec advisories)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2

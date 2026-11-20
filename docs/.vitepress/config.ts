@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitepress'
 
 export default defineConfig({
+  base: process.env.GITHUB_ACTIONS === 'true' ? '/rust-socket/' : '/',
   title: 'rust-socket',
   description: 'High-performance Pusher-protocol WebSocket server in Rust, with built-in Pulse-style telemetry and Debug Console',
 

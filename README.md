@@ -9,7 +9,7 @@ Drop-in alternative to Laravel Reverb, Soketi, or Pusher Cloud. One single binar
 [![CI](https://github.com/anilkumarthakur60/rust-socket/actions/workflows/ci.yml/badge.svg)](https://github.com/anilkumarthakur60/rust-socket/actions/workflows/ci.yml)
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
 
-📘 **Full docs:** `npm --prefix docs run docs:dev` (VitePress site at `http://localhost:5173`).
+📘 **[Documentation](https://anilkumarthakur60.github.io/rust-socket/)** · Local preview: `npm --prefix docs run docs:dev` (`http://localhost:5173`).
 
 ---
 
