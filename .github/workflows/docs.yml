@@ -26,17 +26,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.18.0
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: docs/package-lock.json
+          cache: pnpm
+          cache-dependency-path: docs/pnpm-lock.yaml
 
       - name: Install documentation dependencies
-        run: npm ci --prefix docs
+        working-directory: docs
+        run: pnpm install --frozen-lockfile
 
       - name: Build VitePress site
-        run: npm --prefix docs run docs:build
+        working-directory: docs
+        run: pnpm run docs:build
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
