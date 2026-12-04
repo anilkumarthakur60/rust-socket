@@ -17,19 +17,6 @@ use tokio::{
 };
 use tracing::debug;
 
-fn saturating_decrement(counter: &AtomicUsize, success: Ordering, failure: Ordering) -> usize {
-    let mut current = counter.load(failure);
-    loop {
-        if current == 0 {
-            return 0;
-        }
-        match counter.compare_exchange_weak(current, current - 1, success, failure) {
-            Ok(_) => return current,
-            Err(actual) => current = actual,
-        }
-    }
-}
-
 // ── Channel ───────────────────────────────────────────────────────────────────
 
 pub struct Channel {
@@ -183,8 +170,10 @@ impl ChannelManager {
                 }
             }
             // Saturating: an unbalanced unsubscribe must not wrap the count.
-            let prev =
-                saturating_decrement(&ch.subscriber_count, Ordering::AcqRel, Ordering::Acquire);
+            let prev = ch
+                .subscriber_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+                .unwrap_or(0);
             debug!(
                 "unsubscribed socket={socket_id} channel={app_id}/{channel} remaining={}",
                 prev.saturating_sub(1)
@@ -206,7 +195,7 @@ impl ChannelManager {
         if vacant {
             metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).dec();
             if let Some(n) = self.app_counts.get(app_id) {
-                saturating_decrement(n.value(), Ordering::Relaxed, Ordering::Relaxed);
+                let _ = n.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
             }
         }
 
@@ -579,21 +568,6 @@ mod tests {
         assert!(cm.get("app", "news").is_none());
         // A second unsubscribe of the same socket must not underflow.
         assert!(!cm.unsubscribe("app", "news", "a").vacant);
-    }
-
-    #[test]
-    fn saturating_decrement_does_not_underflow() {
-        let counter = AtomicUsize::new(1);
-        assert_eq!(
-            saturating_decrement(&counter, Ordering::AcqRel, Ordering::Acquire),
-            1
-        );
-        assert_eq!(counter.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            saturating_decrement(&counter, Ordering::Relaxed, Ordering::Relaxed),
-            0
-        );
-        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 
     /// The last subscriber leaving while a new one joins must never leave
