@@ -41,12 +41,12 @@ The repo ships with a production `Dockerfile` at the project root. It's a 3-stag
 Final image size is ~25 MB. Build and run:
 
 ```bash
-docker build -t rust-socket:0.5.0 .
+docker build -t rust-socket:0.1.0 .
 docker run --rm -p 6001:6001 \
   -e APP_ID=my-app \
   -e APP_KEY=my-key \
   -e APP_SECRET=my-secret \
-  rust-socket:0.5.0
+  rust-socket:0.1.0
 ```
 
 For real deployments, mount a config file instead of using env vars:
@@ -56,14 +56,14 @@ docker run --rm -p 6001:6001 \
   -v "$(pwd)/config.json:/app/config.json:ro" \
   -e CONFIG_PATH=/app/config.json \
   -e ADMIN_KEY="$(openssl rand -hex 24)" \
-  rust-socket:0.5.0
+  rust-socket:0.1.0
 ```
 
 Push to a registry the way you push any image:
 
 ```bash
-docker tag rust-socket:0.5.0 ghcr.io/<your-org>/rust-socket:0.5.0
-docker push ghcr.io/<your-org>/rust-socket:0.5.0
+docker tag rust-socket:0.1.0 ghcr.io/<your-org>/rust-socket:0.1.0
+docker push ghcr.io/<your-org>/rust-socket:0.1.0
 ```
 
 ### Docker Compose

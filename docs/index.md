@@ -72,7 +72,7 @@ If you've outgrown Pusher's hosted pricing, found Soketi too memory-hungry, or w
 cargo run --release
 
 # Or with Docker
-docker run -p 6001:6001 ghcr.io/anilkumarthakur60/rust-socket:0.5.0
+docker run -p 6001:6001 ghcr.io/anilkumarthakur60/rust-socket:0.1.0
 
 # Open http://localhost:6001/dashboard
 ```

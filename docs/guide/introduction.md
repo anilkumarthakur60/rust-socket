@@ -127,7 +127,7 @@ src/
 
 ## What "production-ready" means here
 
-The 0.5.0 release went through:
+The 0.1.0 release went through:
 
 - `cargo clippy --all-targets -- -D warnings` clean
 - An integration test (`tests/protocol.rs`) that boots the router, opens a real WebSocket, signs a real REST request, and asserts the broadcast round-trips

@@ -206,13 +206,13 @@ The release build links with LTO, single codegen unit, and `panic=abort`, so the
 ### Option B — Docker
 
 ```bash
-docker build -t rust-socket:0.5.0 .
+docker build -t rust-socket:0.1.0 .
 docker run --rm -p 6001:6001 \
   -e APP_ID=my-app \
   -e APP_KEY=my-app-key \
   -e APP_SECRET=my-app-secret \
   -e ADMIN_KEY="$(openssl rand -hex 24)" \
-  rust-socket:0.5.0
+  rust-socket:0.1.0
 ```
 
 The Dockerfile is a 3-stage build (chef → planner → builder → distroless runtime) with dependency caching. Final image is `gcr.io/distroless/cc-debian12:nonroot` — no shell, no package manager, runs as UID 65532.
@@ -224,7 +224,7 @@ docker run --rm -p 6001:6001 \
   -v "$(pwd)/config.json:/app/config.json:ro" \
   -e CONFIG_PATH=/app/config.json \
   -e ADMIN_KEY="$(openssl rand -hex 24)" \
-  rust-socket:0.5.0
+  rust-socket:0.1.0
 ```
 
 ### Option C — Docker Compose

@@ -24,7 +24,7 @@ export default defineConfig({
       { text: 'Advanced',  link: '/advanced/webhooks' },
       { text: 'Clients',   link: '/clients/javascript' },
       {
-        text: 'v0.5.0',
+        text: 'v0.1.0',
         items: [
           { text: 'Changelog', link: '/guide/changelog' },
           { text: 'GitHub',    link: 'https://github.com/anilkumarthakur60/rust-socket' },

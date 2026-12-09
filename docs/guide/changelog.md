@@ -1,8 +1,21 @@
 # Changelog
 
-## Unreleased (next)
+## v0.1.0
 
-### Breaking
+rust-socket is a single-instance, Pusher-compatible WebSocket server for one VPS. Its only users so far are the author's own apps, so everything below ships as one first release: `0.1.0`. Work happened in three stretches, May 2026 (core, dashboard, CI, Docker), October 2026 (Pusher-spec compliance, hardening, performance, deploy kit) and December 2026 (rename to `rust-socket`, docs deployment, counter-underflow fix).
+
+### Foundation
+- Full Pusher WebSocket protocol: subscribe, unsubscribe, ping/pong and client events on public, private and presence channels, with HMAC-SHA256 channel auth.
+- REST API: `/apps/{id}/events`, `/batch_events`, channel and presence introspection, `/auth`, with Pusher signature checks (timestamp window, `body_md5`).
+- SSE fallback (`/sse/{key}/{channel}`), Prometheus metrics (`/metrics`), `/health`, `/stats` and `/version` (git sha and build time).
+- Domain-module layout (`app`, `channel`, `connection`, `protocol`, `pubsub`, `router`, `observability`), a manual Tokio runtime and `mimalloc`.
+- Per-connection rate limiting, global, per-app and per-IP connection caps, with load shedding (`503` plus `Retry-After`).
+- Graceful shutdown: connections get a reconnect frame and a clean close, within `shutdown_grace_period_secs`.
+- Concurrent, per-destination webhook delivery with `channel_occupied` and `channel_vacated` fired on the 0 to 1 and 1 to 0 transitions; `log_format: "json"` and `X-Request-ID`.
+- Built-in dashboard at `/dashboard` (admin key required): throughput chart, live events, errors, active connections, top channels, process CPU, memory and file descriptors, and a per-app page. Everything is in memory and bounded.
+- VitePress documentation site, CI (check, test, build, `cargo audit`, deploy-kit test), Docker image and a single-VPS deploy kit (Compose and Caddy, or systemd and nginx).
+
+### Pusher-compatibility and limits (enforced behaviour)
 - **Project, Rust package, and executable renamed** from `pusher-server` to `rust-socket`. Update build, deployment, Docker image, and systemd service references accordingly. The Pusher wire protocol and client compatibility are unchanged.
 - **Channel names** must follow Pusher's rule: ASCII letters, digits and `_ - = @ , . ;` (plus the `#server-to-user-` prefix). Enforced on subscribe, REST publish and SSE; REST also applies `max_channel_name_length`. The docs always stated this rule; it is now enforced.
 - **Event names** starting with `pusher:` or `pusher_internal:` (or empty) are rejected on publish, so a publish can't spoof subscriptions or presence members.
@@ -18,7 +31,7 @@
 - **The admin key is accepted in the `X-Admin-Key` header only**; `?key=` on the dashboard stream is gone, since proxies log URLs.
 - **HTTP/1.1 only.** HTTP/2 with prior knowledge (h2c), which neither the SDKs nor the deploy kit's proxies use, is no longer accepted.
 
-### Added
+### Features
 - **Cache channels** (`cache-`, `private-cache-`, `private-encrypted-cache-`, `presence-cache-`): the last event is kept for 30 minutes and sent to new subscribers (WebSocket and SSE), or `pusher:cache_miss` plus a `cache_miss` webhook.
 - **User authentication**: `pusher:signin`, per-user `#server-to-user-{id}` channels (send to a user on every device), and `POST /apps/{id}/users/{user_id}/terminate_connections` (closes with `4009`). Signed-in users appear in the dashboard's connection lists.
 - **`info` on publish**: `/events` and `/batch_events` return `subscription_count` / `user_count` when asked, as in Pusher.
@@ -50,7 +63,7 @@
 - Graceful shutdown exits as soon as every connection has closed, instead of always waiting the full `shutdown_grace_period_secs` (30 s by default), so restarts are that much shorter.
 - Measured on a laptop (server and bench together): 10 000 subscribers on one channel at 100 000 deliveries/s, 0% loss, p50 ~20 ms, p99 ~50 ms; 200 000 deliveries/s at p99 ~40 ms is this laptop's limit. A 20-minute soak (2 000 subscribers at 40 000 deliveries/s, plus 500 sockets joining and leaving every 15 s) delivered all 48 million messages with flat memory. See [load testing](/guide/operations#load-testing).
 
-### Changed
+### Protocol, reload, webhook and SSE behaviour
 - **Wire format:** `pusher:connection_established`, `pusher_internal:subscription_succeeded`, `member_added`, `member_removed` and `pusher:pong` now carry `data` as a JSON-encoded string, as the Pusher protocol specifies. Native mobile SDKs (Swift, Android, Flutter) expect this; pusher-js accepts both. Error events still carry an object.
 - Client events count toward `pusher_messages_published_total` (and the dashboard's throughput chart).
 - The server no longer answers a client's `pusher:pong` with another pong, or a WebSocket ping with an extra `pusher:pong`.
@@ -62,7 +75,8 @@
 - **Dashboard:** Alpine.js and Chart.js are compiled into the binary instead of loaded from CDNs (Tailwind's CDN is gone), and pages are served with a Content-Security-Policy. The dashboard works offline, and a compromised CDN can't read the admin key.
 - `prometheus` 0.14 (`protobuf` 3.7.2; 2.28 had RUSTSEC-2024-0437).
 
-### Fixed
+### Fixes
+- Channel and connection counters decrement with a saturating `fetch_update`, so a duplicate unsubscribe can no longer wrap them below zero.
 - A subscriber joining a channel just as its last subscriber left could stay attached to the removed channel and silently receive nothing (about 7% of such joins under churn in the new stress test).
 - With an SSE or dashboard stream open, or a client that never finished sending a request, `SIGTERM` never finished: graceful shutdown waited for the response until the service manager killed the process.
 - A client could hold a connection open forever by connecting and sending nothing, or half a request (slowloris), outside every connection cap. Request headers must now arrive within 30 seconds, and idle keep-alive connections are closed after 30 seconds.
@@ -81,11 +95,7 @@
 - `GET /version` reports `git_sha` and `build_time` (via `build.rs`; Docker builds take `--build-arg GIT_SHA=…`).
 - Docs: README config defaults (`channel_capacity` 128, `client_message_buffer` 32), the rate-limit metric name (`pusher_rate_limit_hits_total`), memory-per-connection figures, the `/apps/{id}/auth` description, and remaining multi-node wording.
 
-## Previous release (single-instance focus)
-
-**Single-instance focus and security hardening.** rust-socket now targets one instance on a VPS; the multi-node Redis adapter is gone.
-
-### Breaking
+### Single-instance and security defaults
 - **Redis adapter removed.** The `redis` config block (and `REDIS_ENABLED` / `REDIS_URL`) is ignored. Run a single instance.
 - **`POST /apps/{id}/auth` must be signed** like any other REST call. Unsigned requests get `403`.
 - **REST signature checks are stricter:** `auth_timestamp` is required, `auth_key` must match the app key, and `body_md5` is required for non-empty bodies.
@@ -93,7 +103,7 @@
 - **Debug Console publish/sign are opt-in** via `admin.debug_console` (default `false`), admin key only.
 - **Dashboard Settings page removed**, along with the "New app" / "Delete app" controls. They called the app-mutation API that no longer exists; manage apps in `apps.d/`.
 
-### Fixed
+### Correctness and security fixes
 - REST signatures now cover every query parameter, so `GET /apps/{id}/channels?filter_by_prefix=…&info=…` from the official Pusher libraries verifies.
 - `batch_events` is no longer capped at the single-event body size; it accepts up to 10 events, each with its own `max_event_payload_kb` limit, and validates the whole batch before publishing any of it.
 - Event `data` larger than `max_event_payload_kb` is rejected with `413`.
@@ -105,143 +115,6 @@
 - Channel auth signatures on subscribe are compared in constant time.
 - The Debug Console's sign/publish work again (they called endpoints that had been removed).
 
-### Added
+### Deployment
 - `deploy/`: a single-VPS kit (Docker Compose + Caddy with automatic HTTPS, or systemd + nginx), hardened config, and a [Connect your app](/guide/connect-your-app) guide.
 - `trusted_proxies` — resolve the real client IP from `X-Forwarded-For` / `X-Real-IP` when behind nginx / Caddy, so `max_connections_per_ip` and the dashboard see real IPs.
-
-## v0.5.0
-
-**Pulse-style operational telemetry.** A full Horizon/Pulse-equivalent observability layer is now built into the dashboard. Everything is in-memory, bounded, and zero new external dependencies (besides `sysinfo` for cross-platform CPU/RSS readings).
-
-### New dashboard tabs
-- **Throughput** — stacked area chart of messages-per-second per app, with `1m / 1h / 24h` window selector. Backed by 1 Hz server-side bucketing (60 × 1s, 60 × 1m, 24 × 1h). Refreshes on page load — no more zero-filled charts after restart.
-- **Events** — live tail of the last 1000 published events with source label (`rest` / `client` / `redis`), app filter, channel filter, pause button, payload size column.
-- **Errors** — last 500 errors classified by kind (`auth_failure`, `rate_limit`, `payload_too_large`, `app_limit_reached`, `global_limit_reached`, `webhook_failed`, `webhook_overflow`, `subscribe_failed`, `invalid_json`, `message_dropped`). Includes a kind breakdown summary and per-kind/per-app filters.
-- **Active Connections** — paginated list of every live socket: `socket_id`, app, client IP, age, current subscription count.
-
-### Overview enhancements
-- **Process card**: live CPU%, RSS in MB, open file-descriptor count (Linux/macOS) via `sysinfo`. PID, version, uptime.
-- **Top Channels** widget: ranked by subscribers or by cumulative message activity.
-
-### New admin API endpoints
-| Endpoint | Purpose |
-|---|---|
-| `GET /dashboard/api/recent-events?limit&app_id&channel` | Last N events |
-| `GET /dashboard/api/recent-errors?limit&app_id&kind` | Last N errors + kind breakdown |
-| `GET /dashboard/api/top-channels?by=subs\|activity&app_id&limit` | Top-N channels |
-| `GET /dashboard/api/connections?limit&offset&app_id` | Paginated live connection list |
-| `GET /dashboard/api/throughput?window=1m\|1h\|24h` | Rolling per-app throughput buckets |
-| `GET /dashboard/api/process` | Extended with CPU%, RSS, FD count |
-
-### Architecture
-- New `src/observability/` module: `Recorder` (events + errors ring buffers), `ConnectionRegistry` (per-socket metadata DashMap), `ProcessSampler` (sysinfo wrapper), `ThroughputHistory` (3-tier rolling buckets sampled at 1 Hz).
-- Instrumentation hooks at every error path in the connection actor, REST publish, Redis listener, webhook delivery.
-- `ws_handler` now uses `ConnectInfo<SocketAddr>` for client IP capture (`main.rs` switches to `into_make_service_with_connect_info`).
-- `Channel` struct gains a `messages_published: AtomicU64` field for activity ranking.
-
-### Memory cost
-At full scale (1M connections): events ring ~250 KB, errors ring ~75 KB, connection registry ~150 MB (the bulk — bounded by connection count, not retention), throughput history ~250 KB. Connection registry is unbounded by design — operators expect the dashboard to show *who* is connected.
-
----
-
-## v0.4.0
-
-**Operational hardening** — graceful shutdown, runtime app management, load shedding, and security fixes.
-
-### Operations
-- WebSocket-aware graceful shutdown: on SIGTERM/SIGINT every connection now receives a Pusher `error(4200)` "please reconnect" frame, the writer drains its outbound queue, and the socket emits a clean Close frame. The drain window is bounded by `shutdown_grace_period_secs` (default 30 s).
-- New connections accepted *during* the drain window are refused with `503 Service Unavailable` and `Retry-After: 1`.
-- Runtime app management via the dashboard API: `POST /dashboard/api/apps` to add a tenant, `DELETE /dashboard/api/apps/{id}` to remove one. No restart required. Existing connections for a removed app continue until natural close; new upgrades and REST publishes are rejected immediately.
-
-### Capacity & load shedding
-- New `max_total_connections` config caps process-wide concurrent WebSockets (default `0` = unlimited). Reservations are made before per-app counters so a CAS race can't oversubscribe the OS file-descriptor budget.
-- WebSocket upgrades past the global cap return `503 Service Unavailable` + `Retry-After: 5` *before* allocating per-connection state.
-
-### Security
-- Admin dashboard key comparison is now constant-time (`constant_time_eq`) — closes a timing side-channel on `/dashboard/api/*`.
-- `admin.key` supports `${ENV_VAR}` indirection, so the secret can stay out of `config.json` on disk.
-
-### Observability
-- New `pusher_webhook_queue_overflows_total{app_id}` counter + warn log when webhook back-pressure causes a job to be dropped (previously silent).
-- New `pusher_connections_shed_total{reason}` counter for capacity- and shutdown-driven rejections (`global_cap`, `upgrade_refused`, `shutting_down`).
-- `GET /stats` now reads from the live `AppRegistry` instead of the immutable startup config snapshot, so it reflects runtime add/remove/update.
-
-### Performance
-- Heartbeat ping frame is now a single shared `Arc<str>` (`once_cell::Lazy`) instead of being reallocated per heartbeat per connection — saves ~1 M small allocations per minute at full scale.
-- Connection cleanup now drains the writer task with a bounded timeout (was `abort()`), so the shutdown frame and any queued messages actually reach the client.
-
----
-
-## v0.3.0
-
-**Production hardening release** — security fixes, correctness improvements, and observability additions.
-
-### Security
-- `auth_timestamp` is now validated within a ±600 second window to prevent replay attacks
-- `body_md5` is independently verified against the raw request body (body substitution prevention)
-- Inbound WebSocket frames are now size-limited to `max_event_payload_kb`
-
-### Correctness
-- `max_presence_members` config is now enforced on subscribe (previously ignored)
-- Connection limit rejection now sends `pusher:error(4004)` before closing the socket
-- `channel_occupied` webhook now fires only on the 0→1 subscriber transition (not on every subscribe)
-- `channel_vacated` webhook now fires when the last subscriber leaves a channel
-- `ChannelManager::unsubscribe` returns `bool` (vacated) for caller-driven lifecycle logic
-
-### Observability
-- New `pusher_connections_rejected_total` Prometheus counter
-- `log_format: "json"` config option for structured log output (Loki, Datadog, CloudWatch)
-- `X-Request-ID` header is now generated on every request and propagated to responses
-
-### Performance
-- Webhook delivery is now concurrent — a semaphore-capped pool (default 16) instead of a single serial task
-- Configurable via `webhook_concurrency`
-
----
-
-## v0.2.0
-
-**Codebase restructure** — 18 flat files reorganised into 6 semantic domain modules.
-
-### Breaking changes (internal)
-- `app_manager.rs` → `app/registry.rs`, `AppManager` → `AppRegistry`
-- `channel_manager.rs` → `channel/manager.rs`
-- `connection_registry.rs` → `connection/tracker.rs`, `ConnectionRegistry` → `ConnectionTracker`
-- `redis_adapter.rs` → `pubsub/redis.rs`
-- `webhook.rs` → `pubsub/webhook.rs`
-- All handlers moved from `handlers/` to `router/`
-
-### Added
-- `ConnectionActor` struct replaces 8-argument free functions
-- `spawn_bridge` isolated to `connection/bridge.rs`
-- `server::build()` assembles all state (was inline in `main.rs`)
-- `ChannelType::label()` as single source of truth for Prometheus label strings
-
-### Fixed
-- `ChannelsQuery` now uses `#[serde(flatten)]` instead of duplicating 5 auth fields
-- Double `channel_info()` call eliminated in `get_channels` handler
-- Redundant full-path import in `pubsub/redis.rs`
-
----
-
-## v0.1.0
-
-**Initial release** — 1M-scale foundation.
-
-### Added
-- Full Pusher WebSocket protocol (subscribe, unsubscribe, ping/pong, client events)
-- Public, private, and presence channels
-- HMAC-SHA256 channel auth (`/apps/{id}/auth`)
-- REST broadcast API (`/apps/{id}/events`, `/apps/{id}/batch_events`)
-- Channel introspection (`/apps/{id}/channels[/{name}[/users]]`)
-- Redis pub/sub adapter for horizontal scaling
-- Prometheus metrics (`/metrics`)
-- Per-connection GCRA rate limiting via `governor`
-- `mimalloc` global allocator
-- Manual Tokio runtime builder with configurable worker threads
-- Bounded webhook mpsc channel with `try_send` (slow clients dropped)
-- Exponential backoff + jitter on Redis reconnect
-- SSE fallback endpoint (`/sse/{key}/{channel}`)
-- Graceful shutdown on `SIGTERM` / `SIGINT`
-- `DashMap` with 1 024 shards for low contention at scale
-- `Arc<str>` zero-copy broadcast payloads
