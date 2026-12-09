@@ -170,10 +170,7 @@ impl ChannelManager {
                 }
             }
             // Saturating: an unbalanced unsubscribe must not wrap the count.
-            let prev = ch
-                .subscriber_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
-                .unwrap_or(0);
+            let prev = saturating_dec(&ch.subscriber_count, Ordering::AcqRel, Ordering::Acquire);
             debug!(
                 "unsubscribed socket={socket_id} channel={app_id}/{channel} remaining={}",
                 prev.saturating_sub(1)
@@ -195,7 +192,7 @@ impl ChannelManager {
         if vacant {
             metrics::CHANNELS_ACTIVE.with_label_values(&[app_id]).dec();
             if let Some(n) = self.app_counts.get(app_id) {
-                let _ = n.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
+                saturating_dec(&n, Ordering::Relaxed, Ordering::Relaxed);
             }
         }
 
@@ -503,6 +500,19 @@ pub struct ChannelInfo {
     pub occupied: bool,
     pub subscriber_count: usize,
     pub presence: Option<Vec<PresenceMember>>,
+}
+
+/// Decrement without wrapping below zero; returns the previous value.
+/// (Hand-rolled CAS loop: `fetch_update` is deprecated on newer toolchains.)
+fn saturating_dec(a: &std::sync::atomic::AtomicUsize, set: Ordering, fail: Ordering) -> usize {
+    let mut cur = a.load(Ordering::Relaxed);
+    while cur > 0 {
+        match a.compare_exchange_weak(cur, cur - 1, set, fail) {
+            Ok(prev) => return prev,
+            Err(actual) => cur = actual,
+        }
+    }
+    0
 }
 
 #[cfg(test)]
